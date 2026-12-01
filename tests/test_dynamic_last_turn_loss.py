@@ -8,6 +8,8 @@ from torchspec.data.utils import DataCollatorWithPadding, resolve_loss_mask
 # ── has_thinking_content detection ────────────────────────────────────
 
 
+# 从助手的非空 think 标签或 thinking/reasoning 别名找推理内容。空白、None、用户或 system 插入的标签都不算。
+# 多轮时，一条较早的助手消息也足以改变样本级决策。杂项类型与多模态正文作为容错输入。
 class TestHasThinkingContent:
     def test_think_tag_with_content(self):
         conv = [
@@ -150,6 +152,7 @@ class TestHasThinkingContent:
 # ── Collator reads pre-computed loss_mask from MooncakeDataset ────────
 
 
+# DataCollator 读取上游已算好的 [1, 12] mask，缺失时应报 KeyError。只检查取值接口，未测试批次拼接或实际 Mooncake 读取。
 class TestCollatorPrecomputedMask:
     def _make_collator(self):
         return DataCollatorWithPadding()
@@ -179,9 +182,12 @@ _HEADER = [10, 20]
 _END = [30, 40]
 
 
+# 在数据样本层统一解包静态 mask 或据 input_ids 计算动态 mask，成功时保存 loss_mask，
+# 监督为空则返回 None 让上游按自己的策略跳过或占位。
 class TestResolveLossMask:
     """Test that resolve_loss_mask computes, stores, and skips correctly."""
 
+    # RLE "2,3,2" 表示前两项不监督、接着三项监督、最后两项不监督；旁边 "10" 是十项全零的反例。
     def test_packed_loss_mask_nonzero(self):
         data = {"packed_loss_mask": "2,3,2"}
         mask = resolve_loss_mask(data)
@@ -217,6 +223,8 @@ class TestResolveLossMask:
             is None
         )
 
+    # 两轮各一个正文 token，全局 False 却有样本 True，所以只监督下标 7。
+    # 后一个测试反向设置，保护同样的优先级在 False 方向也成立。
     def test_dynamic_mask_per_sample_last_turn_only(self):
         ids = [10, 20, 1, 30, 40, 10, 20, 2, 30, 40]
         data = {
@@ -250,6 +258,7 @@ class TestResolveLossMask:
         assert mask is not None
         assert mask.tolist() == [0, 0, 1, 1, 0, 0, 0, 0, 1, 1, 0, 0]
 
+    # 到这里缺少每样本布尔决定时，auto 按全轮处理，不能把非空字符串 auto 隐式转成 True。
     def test_unresolved_auto_global_supervises_all_turns(self):
         ids = [10, 20, 1, 2, 30, 40, 10, 20, 3, 4, 30, 40]
         data = {"input_ids": torch.tensor(ids, dtype=torch.long)}
@@ -276,6 +285,7 @@ class TestResolveLossMask:
         assert mask is not None
         assert mask.tolist() == [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0]
 
+    # 仅有 input_ids 时检查回退仍给出有效 mask，此例不逐值检查其默认内容。
     def test_no_params_defaults_nonzero(self):
         data = {"input_ids": torch.tensor([1, 2, 3], dtype=torch.long)}
         assert resolve_loss_mask(data) is not None
@@ -298,6 +308,8 @@ _PLAIN_CONV = [
 ]
 
 
+# 固定返回四个 token 和中间两位的监督，隔离真实模板分词。
+# 后续 worker 测试只用正文差异验证 has_thinking 元数据是否透传。
 class _StubRenderer:
     """Minimal ConversationRenderer stand-in returning a fixed token stream."""
 
@@ -306,6 +318,8 @@ class _StubRenderer:
 
 
 class TestTokenizeWorkerAutoMetadata:
+    # 暂时设置真实 tokenizer worker 的进程局部状态，调用结束后恢复原状态。
+    # 显式布尔开关无需写自动判定元数据，auto 模式两种真值都要保留。
     def _run(self, conversation, last_turn_loss_only):
         from torchspec.data import dataset as dataset_mod
 
@@ -334,6 +348,8 @@ class TestTokenizeWorkerAutoMetadata:
         assert "has_thinking" not in self._run(_THINKING_CONV, True)
 
 
+# 图片占位符可能扩成不同数量的实际 token，缓存中的旧 mask 长度无法直接对应新序列。
+# 动态重算前先验收 auto 所需的 has_thinking；显式开关跳过这项元数据检查，纯文本仍保留已有 mask。
 class TestDropStaleMultimodalMasks:
     def _prompt(self, metadata=None):
         return {
@@ -346,6 +362,7 @@ class TestDropStaleMultimodalMasks:
     def test_mask_dropped_when_decision_recorded(self):
         from torchspec.data.dataset import _drop_stale_multimodal_masks
 
+        # False 表示已完成判定且无 reasoning，仍是有效元数据。删掉它与判定缺失具有不同含义。
         prompts = [self._prompt({"has_thinking": False})]
         _drop_stale_multimodal_masks(prompts, True, last_turn_loss_only="auto")
         assert "packed_loss_mask" not in prompts[0]

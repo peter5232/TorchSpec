@@ -9,6 +9,8 @@ from torchspec.data.parse import MiniMaxParser
 from torchspec.data.template import TEMPLATE_REGISTRY
 
 
+# 预留 MiniMax 角色、图片和工具标记的离散 ID，其余文本按简化扫描登记，MagicMock 只承载返回的 input_ids。
+# 测试实际 parser，不验证真实 BPE、特殊 token 属性或图像编码。
 class MockMiniMaxTokenizer:
     """Mock tokenizer that behaves like MiniMax-M2 tokenizer for testing."""
 
@@ -101,6 +103,7 @@ def minimax_template():
     return TEMPLATE_REGISTRY.get("minimax-m2")
 
 
+# 模型注册项定义 ai/user 的换行头、[e~[ 结束标记、图片占位与默认 system 文本。
 class TestMiniMaxTemplateRegistration:
     def test_template_registered(self):
         assert "minimax-m2" in TEMPLATE_REGISTRY.get_all_template_names()
@@ -118,6 +121,7 @@ class TestMiniMaxTemplateRegistration:
         )
 
 
+# 小对话检查输出可解析。显式 system 内容应替换默认自我介绍，未提供时使用模板默认。
 class TestMiniMaxParserBasic:
     def test_parser_initialization(self, mock_tokenizer, minimax_template):
         parser = MiniMaxParser(mock_tokenizer, minimax_template)
@@ -189,6 +193,7 @@ class TestMiniMaxParserSystemMessage:
 
         assert "MiniMax-M2.5" in formatted
 
+    # 生成提示停在 ai 角色头和已打开的 think 段，给接下来由模型生成的内容留位置。
     def test_generation_prompt(self, mock_tokenizer, minimax_template):
         parser = MiniMaxParser(mock_tokenizer, minimax_template)
         conversation = [
@@ -199,6 +204,7 @@ class TestMiniMaxParserSystemMessage:
         assert formatted.endswith("]~b]ai\n<think>\n")
 
 
+# 多轮只保留最新 think，前轮答案仍在上下文。单独的 reasoning_content 会转成带换行的标签区。
 class TestMiniMaxParserThinkingBlocks:
     def test_thinking_preserved_single_turn(self, mock_tokenizer, minimax_template):
         parser = MiniMaxParser(mock_tokenizer, minimax_template)
@@ -261,6 +267,7 @@ class TestMiniMaxParserThinkingBlocks:
         assert "<think>\nLet me think.\n</think>" in formatted
         assert "The answer." in formatted
 
+    # 现有测试只比较 mask.sum() > 0；未切出 reasoning 的 token 位置，不能把它当作逐位监督检查。
     def test_thinking_in_loss_mask(self, mock_tokenizer, minimax_template):
         parser = MiniMaxParser(mock_tokenizer, minimax_template)
         conversation = [
@@ -272,6 +279,8 @@ class TestMiniMaxParserThinkingBlocks:
         assert loss_mask.sum() > 0
 
 
+# 用户正文的 <image> 和结构化 image/image_url 都可转成视觉开始、pad、结束标记。
+# 助手正文中的形似占位符的文本不展开，两张图的控制符按图片数配对。
 class TestMiniMaxParserImageHandling:
     def test_image_placeholder_replacement(self, mock_tokenizer, minimax_template):
         parser = MiniMaxParser(mock_tokenizer, minimax_template)
@@ -342,6 +351,7 @@ class TestMiniMaxParserImageHandling:
         assert "Describe:" in formatted
 
 
+# 禁用展开则保留原占位，给下游引擎处理媒体；默认与显式打开相同，无图片文本不受影响。
 class TestMiniMaxParserMediaTokenPassthrough:
     """Tests for expand_media_tokens=False (sglang inference passthrough)."""
 
@@ -410,6 +420,8 @@ class TestMiniMaxParserMediaTokenPassthrough:
         assert fmt_expand == fmt_passthrough
 
 
+# 用单个函数调用、连续调用及工具结果验证格式序列，将 name 和参数序列化到 invoke/parameter，
+# 多条连续工具消息组成一个 tool 角色正文内的多个 response。没有调用任何工具。
 class TestMiniMaxParserToolCalls:
     def test_tool_call_formatted(self, mock_tokenizer, minimax_template):
         parser = MiniMaxParser(mock_tokenizer, minimax_template)
@@ -467,8 +479,10 @@ class TestMiniMaxParserToolCalls:
         assert formatted.count('<invoke name="get_weather">') == 2
         assert formatted.count("<response>") == 2
         # Consecutive tool messages share one header
+        # 两个 response 同处一个工具段，有此断言才能捉住每条工具结果都错误开新角色的情况。
         assert formatted.count("]~b]tool") == 1
 
+    # 参数本来就是字典时也要渲染成命名参数，避免只支持 JSON 字符串的输入。
     def test_tool_call_with_dict_arguments(self, mock_tokenizer, minimax_template):
         parser = MiniMaxParser(mock_tokenizer, minimax_template)
         conversation = [
@@ -490,6 +504,7 @@ class TestMiniMaxParserToolCalls:
         assert '<parameter name="x">1</parameter>' in formatted
         assert '<parameter name="y">hello</parameter>' in formatted
 
+    # 这里只检查至少有一个监督位置，工具段本身是否全零没有按下标断言。
     def test_tool_no_loss_mask(self, mock_tokenizer, minimax_template):
         parser = MiniMaxParser(mock_tokenizer, minimax_template)
         conversation = [
@@ -533,6 +548,7 @@ class TestMiniMaxParserToolCalls:
         assert "<response>result_b</response>" in formatted
 
 
+# 一轮多轮均应产出监督，last_turn_only 的监督数不得超过全部轮次。计数约束无法单独发现监督错轮或边界偏移。
 class TestMiniMaxParserLossMask:
     def test_loss_mask_only_on_assistant(self, mock_tokenizer, minimax_template):
         parser = MiniMaxParser(mock_tokenizer, minimax_template)
@@ -571,6 +587,7 @@ class TestMiniMaxParserLossMask:
         assert mask_last.sum() <= mask_all.sum()
 
 
+# 长对话设最大长度 100，检查 ID 和掩码各自不超上限。
 class TestMiniMaxParserTruncation:
     def test_truncation(self, mock_tokenizer, minimax_template):
         parser = MiniMaxParser(mock_tokenizer, minimax_template)
@@ -584,6 +601,7 @@ class TestMiniMaxParserTruncation:
         assert len(loss_mask) <= 100
 
 
+# 直接输入已包含角色控制符的字符串，parse 应返回 token 张量与非空监督。
 class TestMiniMaxParserPreformatted:
     def test_preformatted_text(self, mock_tokenizer, minimax_template):
         parser = MiniMaxParser(mock_tokenizer, minimax_template)
@@ -596,6 +614,7 @@ class TestMiniMaxParserPreformatted:
         assert loss_mask.sum() > 0
 
 
+# 只有 tool_calls 的 assistant 可令 content=None，必须能产生调用块且不会把 Python 的 None 字面量渲染进助手正文。
 class TestMiniMaxParserNullContent:
     def test_null_content_with_tool_calls(self, mock_tokenizer, minimax_template):
         parser = MiniMaxParser(mock_tokenizer, minimax_template)

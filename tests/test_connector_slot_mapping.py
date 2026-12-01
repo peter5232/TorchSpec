@@ -13,7 +13,9 @@ from torchspec.inference.engine.mooncake_hidden_states_connector import (
 )
 
 
+# 物理页的编号由引擎调度器分配。序列 position 按 block_ids 的顺序展开，物理 slot = 页号 × 每页 token 数 + 页内偏移。
 class TestSlotMappingFromBlockIds:
+    # 页号 5、页长 4，起点为 20；逐元素比较 int64 索引，保护页号乘页宽的换算。
     def test_single_block(self):
         result = _slot_mapping_from_block_ids(
             block_ids=[5],
@@ -24,6 +26,7 @@ class TestSlotMappingFromBlockIds:
         expected = torch.tensor([20, 21, 22, 23], dtype=torch.int64)
         assert torch.equal(result, expected)
 
+    # 页 2 与页 7 在物理上隔开，逻辑序列却连续。期望 [6, 7, 8, 21, 22, 23] 抓住把第二页误当作相邻页的错误。
     def test_multiple_blocks(self):
         result = _slot_mapping_from_block_ids(
             block_ids=[2, 7],
@@ -34,6 +37,7 @@ class TestSlotMappingFromBlockIds:
         expected = torch.tensor([6, 7, 8, 21, 22, 23], dtype=torch.int64)
         assert torch.equal(result, expected)
 
+    # 需要 5 个 token 但预留了 8 个 slot，结果只取前 5，避免把最后页的未使用位置当成真实 token。
     def test_partial_last_block(self):
         result = _slot_mapping_from_block_ids(
             block_ids=[0, 1],
@@ -44,6 +48,7 @@ class TestSlotMappingFromBlockIds:
         expected = torch.tensor([0, 1, 2, 3, 4], dtype=torch.int64)
         assert torch.equal(result, expected)
 
+    # 页号 10 在 3 前，期望索引先大后小。按页号排序会打乱原序列。
     def test_non_contiguous_blocks(self):
         result = _slot_mapping_from_block_ids(
             block_ids=[10, 3],
@@ -66,6 +71,7 @@ class TestSlotMappingFromBlockIds:
         expected = torch.tensor([3, 4, 5, 6, 7], dtype=torch.int64, device="cuda:0")
         assert torch.equal(result, expected)
 
+    # 两页仅容纳 32 个 token，而完整 prompt 有 200 个。断言检查触发跳过所需的长度条件，生产保存钩子未在该例执行。
     def test_chunked_prefill_partial_skip(self):
         """With fewer blocks than needed, num_slots < num_tokens — the
         chunked prefill guard in save_kv_layer should skip this request."""
@@ -80,6 +86,7 @@ class TestSlotMappingFromBlockIds:
         )
         assert slot_mapping.shape[0] < num_tokens
 
+    # 13 页足以容纳 200 个 token，函数会把展开结果截到需求长度。这里检查达到保存门槛，不检查实际写入。
     def test_chunked_prefill_full_store(self):
         """With enough blocks, num_slots >= num_tokens — store proceeds."""
         block_ids = list(range(13))
@@ -99,6 +106,8 @@ class TestSlotMappingFromBlockIds:
         indices within the KV cache's flat size."""
         block_ids = [3, 7]
         actual_page_size = 16
+        # HMA 配置的 block_size 和此张量的物理页宽可以不同。把 1056 当宽度会让页 3 起始 slot 变成 3168，
+        # 而真实页宽 16 给出的起点是 48。此例只演示索引范围，没有构造真实混合注意力模型。
         wrong_block_size = 1056
         num_tokens = 20
 
@@ -119,6 +128,7 @@ class TestSlotMappingFromBlockIds:
         assert wrong.max().item() > 3000
 
 
+# 用 PyTorch 高级索引基准验证从 [页, head, 页内 token, head_dim] 收集成 [token, head, head_dim]。
 class TestExtractFromKvCache:
     def test_basic_extraction(self):
         num_pages, page_size, num_heads, head_size = 4, 3, 2, 4
@@ -128,6 +138,7 @@ class TestExtractFromKvCache:
         slot_mapping = torch.tensor([0, 1, 5], dtype=torch.int64)
         result = _extract_from_kv_cache(kv_cache, slot_mapping, num_tokens=3)
 
+        # 用整除找页，用取模找页内偏移。slot=5 且页宽 3 时取页 1 内偏移 2，两个 head 都保留。
         expected = kv_cache[
             slot_mapping // page_size,
             :,
@@ -149,6 +160,7 @@ class TestExtractFromKvCache:
             device=torch.device("cpu"),
         )
         result = _extract_from_kv_cache(kv_cache, slot_mapping, num_tokens)
+        # 仅检查 shape 会漏掉跨页时的错位。随后抽查页 3 的开头与末尾、页 7 的前两个 token，覆盖跨页与截断。
         assert result.shape == (num_tokens, num_heads, head_size)
 
         assert torch.equal(result[0], kv_cache[3, :, 0])

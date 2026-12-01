@@ -18,6 +18,7 @@ class MockArgs:
     aux_hidden_states_layers: Optional[list] = None
 
 
+# HFEngine 是由工厂放进 Ray 的普通 Python 类，这里直接导入并在本地构造。依赖缺失时跳过，不下载 HF 权重。
 def _import_hf_engine():
     """Import HFEngine, skipping test if dependencies unavailable."""
     try:
@@ -38,6 +39,7 @@ def _get_engine_module():
         pytest.skip(f"HFEngine module import failed (missing deps): {e}")
 
 
+# 构造阶段只保留配置、rank 与可选 GPU 基址，runner 仍为空；多个 rank 的编号应逐个直通。
 class TestHFEngineInit:
     """Tests for HFEngine initialization."""
 
@@ -74,6 +76,7 @@ class TestHFEngineInit:
         assert engine.base_gpu_id is None
 
 
+# 未设置 runner 与注入 runner 分别给出 False/True。这里的健康标志没有发模型请求。
 class TestHFEngineHealthCheck:
     """Tests for HFEngine health check."""
 
@@ -97,6 +100,7 @@ class TestHFEngineHealthCheck:
         assert engine.health_check() is True
 
 
+# rank 和 GPU 基址由同一个对象暴露，initialized 反映是否已挂接 runner。
 class TestHFEngineStatus:
     """Tests for HFEngine status reporting."""
 
@@ -128,6 +132,7 @@ class TestHFEngineStatus:
         assert status["base_gpu_id"] == 4
 
 
+# 初始化前没有存储配置；设置后应返回原配置对象，为上层传递同一初始化信息。
 class TestHFEngineMooncakeConfig:
     """Tests for HFEngine mooncake configuration."""
 
@@ -154,6 +159,8 @@ class TestHFEngineMooncakeConfig:
         assert engine.get_mooncake_config() is mooncake_config
 
 
+# 把 HFRunner.from_pretrained 替换成记录器，分别覆盖无 Mooncake 和透传真实配置对象的分支。
+# 有存储配置时也替换 master 可达性检查，不连接网络。
 class TestHFEngineSetup:
     """Tests for HFEngine init() method."""
 
@@ -207,6 +214,7 @@ class TestHFEngineSetup:
         call_kwargs = mock_engine_class.from_pretrained.call_args[1]
         assert call_kwargs["mooncake_config"] is mooncake_config
 
+    # Ray 所见全局设备 2 在 actor 的可见集合被映射到本地 0；映射和 set_device 都是替身，验证它们的衔接。
     def test_init_sets_cuda_device_with_base_gpu_id(self):
         """Test init() sets CUDA device when base_gpu_id is provided."""
         HFEngine = _import_hf_engine()
@@ -228,6 +236,8 @@ class TestHFEngineSetup:
         mock_set_device.assert_called_once_with(0)
 
 
+# 构造未 init 应报错。已 init 的例把 [1,2,3] 和 RLE "0,3" 传给假 runner，检查参数与返回协议。
+# 测试没有执行模型前向或实际存储。
 class TestHFEngineGenerate:
     """Tests for HFEngine generate() method."""
 
@@ -273,6 +283,7 @@ class TestHFEngineGenerate:
         assert result == [{"result": "data"}]
 
 
+# 有 runner 时向其发 shutdown 并清除引用；没有 runner 也能结束。实际显存与客户端释放不在这项覆盖内。
 class TestHFEngineShutdown:
     """Tests for HFEngine shutdown() method."""
 

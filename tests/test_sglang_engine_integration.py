@@ -35,6 +35,7 @@ import torch  # noqa: E402
 from transformers import AutoConfig  # noqa: E402
 
 # ---------------------------------------------------------------------------
+# 由脚本设置 Mooncake 地址的缺省值，允许已有环境覆盖。这个文件是命令行 GPU 实验，主函数需要实际 SGLang 与可用的 store。
 # Mooncake env setup
 # ---------------------------------------------------------------------------
 try:
@@ -53,6 +54,7 @@ _MC_PORT = os.environ["MOONCAKE_MASTER_PORT"]
 os.environ.setdefault("MOONCAKE_MASTER_SERVER", f"{LOCAL_IP}:{_MC_PORT}")
 
 
+# 模型层数 N 对应默认捕获编号 [1,N//2-1,N-4]。这里 SGLang 单独回传最后隐藏状态，不把最终层重复并入辅助特征。
 def get_aux_layer_ids(model_path: str) -> tuple[list[int], int, int]:
     """Replicate SglEngine's aux layer resolution: default Eagle3 layers (no final layer).
 
@@ -67,6 +69,8 @@ def get_aux_layer_ids(model_path: str) -> tuple[list[int], int, int]:
     return aux_ids, cfg.hidden_size, num_layers
 
 
+# 真实 Engine 打开 aux hidden states 与 Mooncake 发布，关闭 radix cache、CUDA graph 与 chunked prefill。
+# TP 指单副本用多少 GPU，参数和本地单测注入的虚拟 Engine 不同。
 def create_engine(model_path: str, tp_size: int, aux_layer_ids: list[int]):
     import sglang as sgl
 
@@ -87,6 +91,8 @@ def create_engine(model_path: str, tp_size: int, aux_layer_ids: list[int]):
     return engine
 
 
+# 按 [T,H_aux]、[T]、[T,H] 准备 Mooncake 读取规格，搬到 CPU 检查 shape 并保存 .pt。
+# 打印 norm/mean/std 仅帮助人工检查，没有逐值的数值对照。
 def fetch_and_dump(
     mooncake_store,
     key: str,
@@ -172,6 +178,7 @@ def run_test_input_ids(
         seq_len = len(input_ids_list[i])
 
         assert meta.get("hidden_states") is None, "hidden_states should be None when using mooncake"
+        # 预分词请求已知 T，检查 RPC 元数据有存储键且隐藏状态不内联。再按首个键取出真实张量。
         assert len(store_keys) > 0, f"Request {data_ids[i]}: no mooncake store keys returned"
 
         key = store_keys[0]
@@ -191,6 +198,7 @@ def run_test_input_ids(
     print(f"\n✓ {test_name} passed")
 
 
+# 原始文本路径由引擎分词，测试从 prompt_tokens 元数据读取 T，避免用字符数猜 token 数。
 def run_test_text_prompts(
     engine,
     mooncake_store,
@@ -239,6 +247,8 @@ def run_test_text_prompts(
     print(f"\n✓ {test_name} passed")
 
 
+# 默认依次验证短 token ID、较长 token ID 和文本请求，并用真实客户端生成转储。
+# 脚本没有测试训练模块、采样质量或相对于其他引擎的数值等价。
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--model", default="Qwen/Qwen3-8B")
@@ -288,6 +298,7 @@ def main():
 
     engine = create_engine(args.model, args.tp, aux_layer_ids)
 
+    # 在构建 SGLang 后才导入原生存储包装，保留 CUDA 绑定初始化顺序，避免把导入顺序当作一般性的后端规范。
     # Import Mooncake after SGLang. In the CUDA 13 + mooncake-transfer-engine
     # stack, importing mooncake.store before SGLang can segfault while torch's
     # pybind dispatch bindings initialize.

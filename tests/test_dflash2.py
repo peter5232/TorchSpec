@@ -51,6 +51,7 @@ from torchspec.training.trainer_actor import _trainer_class_for_config
 ROOT = Path(__file__).resolve().parents[1]
 
 
+# 只替换 Mooncake 导入时需要的类，随后还原 sys.modules；不启动对象存储。导出测试再用 __new__ 跳过真实 trainer 初始化。
 def _load_dflash2_trainer():
     mooncake = ModuleType("mooncake")
     mooncake.__path__ = []
@@ -72,6 +73,7 @@ def _load_dflash2_trainer():
                 sys.modules[name] = module
 
 
+# 用 H=4、V=8、块长 2 的字典覆盖配置边界；绝大多数组合不需要权重或 GPU。
 def _tiny_config_kwargs(**overrides):
     config = {
         "hidden_size": 4,
@@ -91,6 +93,7 @@ def _tiny_config_kwargs(**overrides):
     return config
 
 
+# 训练用小模型 H=16、V=32，教师有 12 层但只取 [1,9]。K=4，卷积宽 2，selector 用 rank 4 与 top-k 4。
 def _make_config(
     hidden_size=16,
     vocab_size=32,
@@ -137,6 +140,7 @@ def _make_model(selector_loss_alpha=0.4):
     )
 
 
+# CPU 合成 B=2、S=12、两路 [2,12,16] 教师上下文。token 采样排除最后一个保留的 mask token；默认跳过前两位置的监督。
 def _batch(seed=0, all_masked=False):
     generator = torch.Generator().manual_seed(seed)
     batch_size, sequence_length, hidden_size, vocab_size = 2, 12, 16, 32
@@ -157,6 +161,7 @@ def _batch(seed=0, all_masked=False):
 
 
 class TestDFlash2Config(unittest.TestCase):
+    # 三个 decoder 层都应选择 K3 MLA，配置的两层滑窗加一层 full 留给逐层 mask，而非决定投影类型。
     def test_mla_mode_builds_k3_mla_attention(self):
         from torchspec.models.draft.dspark import K3DSparkMLAAttention
 
@@ -183,6 +188,7 @@ class TestDFlash2Config(unittest.TestCase):
             all(isinstance(layer.self_attn, K3DSparkMLAAttention) for layer in model.layers)
         )
 
+    # is_causal=False 显式覆盖类型默认值；前两层窗口为 2048，最后一层无限窗，三层都双向读允许的块内键。
     def test_mixed_layer_types_build_per_layer_mask_policies(self):
         config = DFlash2Config(
             **_tiny_config_kwargs(
@@ -207,6 +213,7 @@ class TestDFlash2Config(unittest.TestCase):
             ],
         )
 
+    # 读仓库真实 JSON；用空 trainer 类验证分派解析，未创建 ray、vLLM 或 SGLang 会话。
     def test_repository_config_dispatches_to_dflash2(self):
         config_path = ROOT / "torchspec" / "config" / "dflash2_draft_config.json"
         self.assertTrue(config_path.is_file())
@@ -222,6 +229,7 @@ class TestDFlash2Config(unittest.TestCase):
         with mock.patch.dict("sys.modules", {"torchspec.training.dflash2_trainer": trainer_module}):
             self.assertIs(_trainer_class_for_config(config), trainer_class)
 
+    # 对比 smoke YAML 的捕获层列表、block size 和教师层数量，保证张量拼接形状相符；不运行该部署。
     def test_ci_config_dispatches_to_dflash2_with_matching_capture_layers(self):
         config_path = ROOT / "configs" / "ci" / "vllm_qwen3_8_27b_dflash2_2gpu_smoke.yaml"
         config = load_config(str(config_path))
@@ -245,6 +253,7 @@ class TestDFlash2Config(unittest.TestCase):
         self.assertEqual(draft_config.selector_rank, 256)
         self.assertEqual(draft_config.selector_top_k, 16)
 
+    # 旧 architecture 必须仍落到精确的 DFlashConfig，不能因继承关系走 DFlash2 trainer。
     def test_legacy_dflash_dispatch_is_unchanged(self):
         config = AutoDraftModelConfig.from_dict(
             {
@@ -268,6 +277,8 @@ class TestDFlash2Config(unittest.TestCase):
         with mock.patch.dict("sys.modules", {"torchspec.training.dflash_trainer": trainer_module}):
             self.assertIs(_trainer_class_for_config(config), trainer_class)
 
+    # 发布格式顶层 num_target_layers=12 指教师总深度，嵌套 target_layer_ids=[1,9] 决定实际拼接 2 路。
+    # 显式 layer_types 选择滑窗，即使 use_sliding_window=False，且保持 is_causal=False。
     def test_official_nested_config_semantics(self):
         config = AutoDraftModelConfig.from_dict(
             _tiny_config_kwargs(
@@ -321,6 +332,7 @@ class TestDFlash2Config(unittest.TestCase):
             {"is_causal": False, "sliding_window": 2048},
         )
 
+    # 目标深度 12、草稿深度 2 推导 [1,9]，H=16 时 context_proj 接 32 维；还检验没有 block_size 时默认 16。
     def test_missing_target_layer_ids_are_derived_from_target_depth(self):
         config = DFlash2Config(
             **_tiny_config_kwargs(
@@ -378,6 +390,8 @@ class TestDFlash2Config(unittest.TestCase):
                     "qwen3_dflash2",
                 )
 
+    # 逐类造不受支持的激活、分组/核、词表、RoPE、层类型、窗口及非法浮点参数。
+    # 0 的 logit softcap 是“关闭”的特例；负数与 NaN 不是合法关闭值。
     def test_invalid_config_is_rejected(self):
         with self.assertRaisesRegex(ValueError, "conv_kernel_size"):
             DFlash2Config(**_tiny_config_kwargs(conv_kernel_size=3))
@@ -450,6 +464,7 @@ class TestDFlash2Config(unittest.TestCase):
             ).final_logit_softcapping
         )
 
+    # 同为两层但拿 [1,8] 代替 [1,9] 应拒绝，避免形状正确而教师特征语义错；匹配后可继续，USP 仍显式不支持。
     def test_explicit_capture_layers_must_match_dflash2_config(self):
         from torchspec.train_entry import _validate_and_configure_dflash
 
@@ -475,6 +490,7 @@ class TestDFlash2Config(unittest.TestCase):
             _validate_and_configure_dflash(args, config)
 
 
+# 两个连续长 3 的块，H=4 且每组两通道，核长 2，只能读当前槽和同块上一槽。
 class TestDFlashGroupedConv(unittest.TestCase):
     def setUp(self):
         self.conv = DFlashGroupedConv(
@@ -490,6 +506,8 @@ class TestDFlashGroupedConv(unittest.TestCase):
             self.conv.base_kernel[1, 0].fill_(2)
             self.conv.base_kernel[1, 1].fill_(3)
 
+    # base_kernel [2,2,4] 索引前后/延迟/通道；线性产生前后×延迟×组共 8 个系数。
+    # 动态项仅取当前槽的第 0 通道。prepare 对当前和移位值分别乘 0.1x 与 1+0.2x，块首的移位为 0。
     def test_parameter_schema_and_block_boundary(self):
         self.assertEqual(self.conv.base_kernel.shape, (2, 2, 4))
         self.assertEqual(self.conv.kernel_projection.weight.shape, (8, 4))
@@ -513,6 +531,7 @@ class TestDFlashGroupedConv(unittest.TestCase):
         torch.testing.assert_close(finish_kernel[..., 1, 0], 0.5 * position_scale[..., 0])
         torch.testing.assert_close(finish_kernel[..., 1, 1], 0.6 * position_scale[..., 0])
 
+        # 后卷积仍接 prepare 保存的动态核，输入换成 prepared。前后两组各自共享增量系数，而基础核值为 2、3。
         finished = self.conv.finish(prepared, finish_kernel)
         shifted = torch.zeros_like(prepared)
         shifted[:, 1:3] = prepared[:, 0:2]
@@ -526,6 +545,7 @@ class TestDFlashGroupedConv(unittest.TestCase):
         ) * shifted[..., 2:]
         torch.testing.assert_close(finished, expected)
 
+    # 只改第一块最后一行，prepare 的本行应变，前两行和第二块必须精确不变。
     def test_output_is_causal_within_each_block(self):
         with torch.no_grad():
             self.conv.kernel_projection.weight.copy_(
@@ -544,6 +564,8 @@ class TestDFlashGroupedConv(unittest.TestCase):
 
 
 class TestCandidateSelector(unittest.TestCase):
+    # 两个位置、每位置 2 个候选。用 rank=2 定值码本显式造 [1,2,2,2] 格子，每行对应可达前驱。
+    # 从 anchor ID=1 开始按上一位置选出的候选索引取一行，再用 argmax 决定下个前驱，比较生产单前驱打分。此处没有运行服务。
     def test_scores_match_public_inference_lattice_rows(self):
         selector = CandidateSelector(hidden_size=2, vocab_size=4, rank=2, top_k=2)
         with torch.no_grad():
@@ -573,6 +595,7 @@ class TestCandidateSelector(unittest.TestCase):
             selector.successor_codebook[public_candidate_ids],
         )
 
+        # 首槽用前驱 1、hidden=[2,3]，对 ID 1/3 得 33.7/69.4，故下槽以 ID 3 为前驱。
         previous_indices = torch.zeros(1, dtype=torch.long)
         selected_tokens = []
         realized_rows = []
@@ -594,6 +617,7 @@ class TestCandidateSelector(unittest.TestCase):
         self.assertTrue(torch.equal(candidate_ids, public_candidate_ids))
         self.assertTrue(torch.allclose(scores, torch.stack(realized_rows, dim=1), atol=1e-6))
 
+    # logits 的前二是 ID 1 与 2，gold 0 未入选，须替换分数较低的 2，保留集合 {0,1}；gold 已入选时不重复插入。
     def test_training_candidates_replace_the_weakest_candidate_with_gold(self):
         selector = CandidateSelector(hidden_size=2, vocab_size=4, rank=2, top_k=2)
         hidden = torch.ones(1, 1, 2)
@@ -631,6 +655,8 @@ class TestDFlash2Forward(unittest.TestCase):
         torch.manual_seed(7)
         self.model = _make_model()
 
+    # 一块 4 槽，槽 0 仅提供真实前驱，后槽以真实前一标签计算秩 1 修正。前两有效槽候选分数分别为 [4.5,1] 与 [7,6]，gold 均为后者。
+    # 按权重 1 和 0.5 加和，selector 日志分母为 1.5；辅助分子再乘 0.4。
     def test_selector_loss_uses_teacher_forced_transitions_and_prefix_mask(self):
         config = _make_config(
             hidden_size=4,
@@ -684,10 +710,12 @@ class TestDFlash2Forward(unittest.TestCase):
         self.assertTrue(torch.allclose(component_numerator, expected_numerator, atol=1e-6))
         self.assertEqual(component_denominator.item(), 1.5)
 
+        # 换成 [0,1,0,1] 后连续前缀规则屏蔽最后一槽，损失只剩第一项。
         gap_weights = torch.tensor([[[0.0, 1.0, 0.0, 1.0]]])
         gap_numerator, _ = model._extra_training_loss(hidden, logits, targets, gap_weights)
         self.assertTrue(torch.allclose(gap_numerator, 0.4 * first_ce, atol=1e-6))
 
+    # 实跑小模型 CPU 前后向（无 BlockMask 的 SDPA fallback）。除了 attention/MLP 卷积整体，专查后核侧 base[1] 与投影后半行有梯度，selector 三组权重也要接通。
     def test_gradients_reach_convolutions_and_selector(self):
         torch.manual_seed(13)
         result = self.model(**_batch(seed=2))
@@ -720,6 +748,7 @@ class TestDFlash2Forward(unittest.TestCase):
         self.assertTrue(has_gradient(draft.context_proj.parameters()))
         self.assertIsNone(draft.embed_tokens.weight.grad)
 
+    # 全屏蔽时总损失、全局合并用分子分母以及 selector 日志的二元组都为零。
     def test_all_masked_batch_has_zero_losses(self):
         loss, _, _, _, _, components, loss_terms = self.model(**_batch(all_masked=True))
 
@@ -730,6 +759,7 @@ class TestDFlash2Forward(unittest.TestCase):
         self.assertEqual(selector_numerator.item(), 0.0)
         self.assertEqual(selector_denominator.item(), 0.0)
 
+    # [1,1,16] 输入投到 32 列，先乘倍率 2，再以 0.5*tanh(x/0.5) 压到上限附近；顺序会影响输出。
     def test_logit_scale_and_softcap_are_applied(self):
         self.model.draft_model.config.output_multiplier = 2.0
         self.model.draft_model.config.final_logit_softcapping = 0.5
@@ -741,12 +771,15 @@ class TestDFlash2Forward(unittest.TestCase):
         linear = F.linear(hidden, lm_head) * 2.0
         self.assertTrue(torch.allclose(logits, torch.tanh(linear / 0.5) * 0.5))
 
+    # selector 系数必须是正有限数，0、NaN 和正负无穷均拒绝。
     def test_selector_loss_cannot_be_disabled(self):
         for alpha in (0.0, float("nan"), float("inf"), float("-inf")):
             with self.subTest(alpha=alpha):
                 with self.assertRaisesRegex(ValueError, "must be positive"):
                     _make_model(selector_loss_alpha=alpha)
 
+    # S=8、anchor=5、窗口 3。slot 0 见 context key 4，slot 2 的位置已走到 7，key 4 落出窗口。
+    # 追加列从 8 起编码块槽，slot 2 可见 8、10，因果屏蔽未来槽 11。
     def test_causal_sliding_mask_truth_table(self):
         mask = _create_dflash_mask_mod(
             anchor_positions=torch.tensor([[5]]),
@@ -765,6 +798,7 @@ class TestDFlash2Forward(unittest.TestCase):
 
 
 class TestDFlash2Export(unittest.TestCase):
+    # 真实写本地 config.json 和 pytorch_model.bin，核对 model_type=qwen3、教师深度 12、嵌套捕获层号以及 context_proj→fc 的权重。
     def test_config_exports_official_dflash2_schema(self):
         config = _make_config()
         model = DFlash2DraftModel(config)
@@ -800,6 +834,7 @@ class TestDFlash2Export(unittest.TestCase):
             target_depth,
         )
 
+    # 输入 embedding 倍率 2 的服务配置只允许显式 vLLM 导出，否则拒绝；检查产物字段传递。
     def test_nonunit_embedding_scale_requires_vllm_export(self):
         config = _make_config()
         config.input_embedding_scale = 2.0
@@ -811,6 +846,8 @@ class TestDFlash2Export(unittest.TestCase):
         exported = _fixup_export_config(config.to_dict(), export_for_vllm=True)
         self.assertEqual(exported["dflash_config"]["input_embedding_scale"], 2.0)
 
+    # 分别模拟负责写盘的 DP rank 0 和跟随 rank 1；假造 all_gather_object 收到 disk full。
+    # rank 0 保留 OSError，rank 1 得 RuntimeError；替身只验证错误传播控制流，不运行真实 Gloo。
     def test_serving_write_errors_reach_every_rank(self):
         trainer_class = _load_dflash2_trainer()
         model = DFlash2DraftModel(_make_config())
@@ -851,6 +888,8 @@ class TestDFlash2Export(unittest.TestCase):
                 all_gather.assert_called_once()
                 self.assertEqual(writer.call_count, 1 if dp_rank == 0 else 0)
 
+    # 只替换 DCP 读取，余下配置、前缀移除、键重命名和 safetensors 写读都走生产代码。
+    # 排除教师 embedding，并逐键逐值对照所有其它权重。
     def test_fsdp_conversion_writes_official_serving_artifact(self):
         model = DFlash2DraftModel(_make_config())
         source_state = model.state_dict()
@@ -889,6 +928,7 @@ class TestDFlash2Export(unittest.TestCase):
             with self.subTest(key=key):
                 torch.testing.assert_close(saved_state[key], expected_tensor)
 
+    # 给模拟 DCP 分别删键/加未知键，须在创建输出目录前拒绝。
     def test_fsdp_conversion_rejects_incomplete_dflash2_state(self):
         model = DFlash2DraftModel(_make_config())
         state = model.state_dict()
@@ -914,6 +954,7 @@ class TestDFlash2Export(unittest.TestCase):
                         _convert_fsdp_to_hf(str(config_path), "checkpoint", str(output_dir))
                 self.assertFalse(output_dir.exists())
 
+    # 源缺 embedding 时提供目标模型路径，断言调用正确加载键；替身没有读取教师 embedding 数值。
     def test_fsdp_conversion_allows_explicit_embedding_override(self):
         model = DFlash2DraftModel(_make_config())
         state = model.state_dict()
@@ -942,6 +983,7 @@ class TestDFlash2Export(unittest.TestCase):
             "target-model", embedding_key="model.embed_tokens.weight"
         )
 
+    # 要求裁剪词表时在 DCP 读取前就失败，避免片面的转换产物。
     def test_fsdp_conversion_rejects_dflash2_vocab_pruning_before_load(self):
         model = DFlash2DraftModel(_make_config())
 

@@ -1,3 +1,5 @@
+# 多节点在线服务示例：每节点运行一份启动命令，node_rank不同但DIST_INIT_ADDR相同。
+# TP16是整份模型的总并行度，HTTP端口12346与分布式初始化端口是不同用途。
 # Example to launch a sglang server for multi-node inference with Kimi-K2.5 Eagle3 model.
 export SGLANG_DISABLE_CUDNN_CHECK=1
 
@@ -7,6 +9,7 @@ export GLOO_SOCKET_IFNAME=${GLOO_SOCKET_IFNAME:-enp27s0np0}
 export NCCL_DEBUG=${NCCL_DEBUG:-WARN}
 export TP_SOCKET_IFNAME=${TP_SOCKET_IFNAME:-enp27s0np0}
 
+# NNODES可改但下方tensor-parallel-size仍固定16；改变节点数不能假定TP总数会自动重算。
 NNODES=${NNODES:-2}
 NODE_RANK=${NODE_RANK:-0}
 LOCAL_IP=${LOCAL_IP:-$(ip route get 1 | awk '{for(i=1;i<=NF;i++) if($i=="src") print $(i+1)}')}

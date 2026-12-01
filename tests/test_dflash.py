@@ -27,6 +27,7 @@ from torchspec.models.draft.dflash import (
 )
 
 
+# GQA 默认 4 个 Q 头、2 个 KV 头；num_target_layers 是采集路数，target_num_hidden_layers 是教师总深度。
 def _make_config(
     H=128,
     intermediate=512,
@@ -55,6 +56,7 @@ def _make_config(
     )
 
 
+# 真实小型 CPU FP32 模型，冻结 embedding。默认 H=64、V=128、K=4、N=4，教师 head 在测试内随机合成。
 def _make_dflash_model(
     H=64,
     V=128,
@@ -86,6 +88,7 @@ def _make_dflash_model(
     )
 
 
+# 验证 H/V、采集路数、家族标识与不绑定权重；序列化回读只抽查 H 和采集路数。
 class TestDFlashConfig(unittest.TestCase):
     def test_config_attributes(self):
         config = _make_config(H=128, V=256, num_target_layers=5)
@@ -103,6 +106,7 @@ class TestDFlashConfig(unittest.TestCase):
         self.assertEqual(restored.num_target_layers, config.num_target_layers)
 
 
+# 教师深度 36 时单路选 18，多路在 1…33 等距，五路步长 8 得 [1,9,17,25,33]。
 class TestBuildTargetLayerIds(unittest.TestCase):
     def test_single_layer(self):
         ids = build_target_layer_ids(1, 36)
@@ -127,6 +131,7 @@ class TestBuildTargetLayerIds(unittest.TestCase):
                 self.assertGreater(ids[i], ids[i - 1])
 
 
+# 直接调用骨干，Q 来自草稿 [2,8,64]，K/V 还读教师上下文 [2,16,64]，输出同草稿形状。
 class TestDFlashDraftModel(unittest.TestCase):
     def setUp(self):
         torch.manual_seed(42)
@@ -161,6 +166,7 @@ class TestDFlashDraftModel(unittest.TestCase):
 
         self.assertEqual(out.shape, (B, draft_len, H))
 
+    # 直接传 [2,8,64] noise_embedding 跳过查表；两种入口各自测 shape，没有用相同值核对输出。
     def test_forward_with_noise_embedding(self):
         """Forward should accept pre-computed noise_embedding instead of draft_input_ids."""
         B, draft_len, ctx_len = 2, 8, 16
@@ -182,6 +188,7 @@ class TestDFlashDraftModel(unittest.TestCase):
 
         self.assertEqual(out.shape, (B, draft_len, H))
 
+    # 两路 [2,16,64] 拼成 [2,16,128]，context_proj/norm 还原为 [2,16,64]。
     def test_extract_context_feature(self):
         B, seq_len = 2, 16
         H = self.config.hidden_size
@@ -206,6 +213,7 @@ class TestDFlashDraftModel(unittest.TestCase):
             else:
                 self.assertTrue(param.requires_grad, f"{name} should be trainable")
 
+    # Q/K norm 权重都是单头宽 16，与 Q/KV 头数无关。
     def test_has_q_norm_and_k_norm(self):
         """DFlashAttention should have q_norm and k_norm (Qwen3 requirement)."""
         for layer in self.model.layers:
@@ -217,6 +225,7 @@ class TestDFlashDraftModel(unittest.TestCase):
             self.assertEqual(attn.k_norm.weight.shape[0], attn.head_dim)
 
 
+# 生产采样器始终给 N 个槽，keep 指明哪些真实有效。
 class TestAnchorSampling(unittest.TestCase):
     def setUp(self):
         self.model = _make_dflash_model(block_size=8, num_anchors=4)
@@ -232,6 +241,7 @@ class TestAnchorSampling(unittest.TestCase):
         self.assertEqual(keep_mask.shape, anchors.shape)
         self.assertTrue(keep_mask.dtype == torch.bool)
 
+    # 这里断言槽单调，但当前共享采样器会随机回绕。121 个候选、步长 9 时若 offset≥94，断言不会成立。
     def test_sorted_order(self):
         B, seq_len = 1, 128
         loss_mask = torch.ones(B, seq_len)
@@ -256,6 +266,7 @@ class TestAnchorSampling(unittest.TestCase):
                 if keep_mask[b, a]:
                     self.assertGreaterEqual(anchors[b, a].item(), 32)
 
+    # 10、20 都没有相邻监督后继，当前规则实际无有效锚点；断言只要求不超过两个。
     def test_block_keep_mask_tracks_validity(self):
         """When fewer valid positions than num_anchors, keep_mask should mark invalid ones."""
         B, seq_len = 1, 64
@@ -270,6 +281,7 @@ class TestAnchorSampling(unittest.TestCase):
         valid_count = keep_mask.sum(dim=1)
         self.assertLessEqual(valid_count[0].item(), 2)
 
+    # 监督 [4,8,9,20] 中只有 8 同时满足 a 与 a+1，四槽里恰有一个 True。
     def test_requires_adjacent_supervision(self):
         loss_mask = torch.zeros(1, 32)
         loss_mask[:, [4, 8, 9, 20]] = 1.0
@@ -282,6 +294,7 @@ class TestAnchorSampling(unittest.TestCase):
         self.assertEqual(keep_mask.sum().item(), 1)
         self.assertEqual(anchors[keep_mask].item(), 8)
 
+    # S=4、K=8 时仍返回 [1,2] 占位且 keep 全 False。后面的全零监督用例覆盖长度足够却没有候选。
     def test_short_sequence_graceful_fallback(self):
         """Sequences too short for anchor sampling return all-False keep_mask (zero loss)."""
         B = 1
@@ -301,6 +314,7 @@ class TestAnchorSampling(unittest.TestCase):
         self.assertFalse(keep_mask.any(), "keep_mask should be all-False for all-zero loss_mask")
 
 
+# 上下文是 0…S−1，块坐标由 anchor+offset 得到，连续内存槽的 RoPE 坐标可以跳跃。
 class TestPositionIds(unittest.TestCase):
     def setUp(self):
         self.model = _make_dflash_model(block_size=8)
@@ -332,6 +346,7 @@ class TestPositionIds(unittest.TestCase):
         torch.testing.assert_close(draft_ids, expected)
 
 
+# S=16、K=4；KV 前 16 列是教师上下文，后面每四列是一块。默认块内双向，块间互不可见。
 class TestDFlashMaskMod(unittest.TestCase):
     def test_block_internal_visibility(self):
         """Within a block, all positions should see each other (bidirectional)."""
@@ -372,6 +387,7 @@ class TestDFlashMaskMod(unittest.TestCase):
         for ki in range(4):
             self.assertFalse(mask_mod(0, 0, 4, ctx_len + ki))
 
+    # anchor=8 只能看教师列 0…7；真实锚点 token 由块首 embedding 提供。
     def test_context_causal(self):
         """Block i should see context tokens BEFORE its anchor position."""
         block_size, ctx_len = 4, 16
@@ -393,6 +409,7 @@ class TestDFlashMaskMod(unittest.TestCase):
         for kv in range(8, ctx_len):
             self.assertFalse(mask_mod(0, 0, 0, kv))
 
+    # 第二块 keep=False 屏蔽其四个查询的全部键；第一块可见首键作为对照。
     def test_invalid_block_sees_nothing(self):
         """Invalid blocks (block_keep_mask=False) should see nothing."""
         block_size, ctx_len = 4, 16
@@ -415,6 +432,8 @@ class TestDFlashMaskMod(unittest.TestCase):
         self.assertTrue(mask_mod(0, 0, 0, 0))  # sees context
 
 
+# 真实 CPU 模型在 [B,N,K] 上收集标签和权重；位置评估仍按未衰减的有效数统计。
+# CPU 使用不带 BlockMask 的 SDPA fallback；块隔离的真值另由上面的谓词测试核对。
 class TestDFlashModelForward(unittest.TestCase):
     def setUp(self):
         torch.manual_seed(42)
@@ -430,6 +449,7 @@ class TestDFlashModelForward(unittest.TestCase):
         )
         self.model.eval()
 
+    # 两路特征各 [1,32,64]，三条逐槽指标长度均为 K=4；基础模型的附加分量字典为空。
     def test_forward_produces_loss_and_acc(self):
         B, seq_len = 1, 32
         input_ids = torch.randint(0, self.V, (B, seq_len))
@@ -458,6 +478,7 @@ class TestDFlashModelForward(unittest.TestCase):
         numerator, denominator = loss_terms
         torch.testing.assert_close(loss, numerator / denominator)
 
+    # 用真实反传保证至少一个可训练参数有非零梯度，未逐项要求所有参数。
     def test_loss_requires_grad(self):
         """Loss should be differentiable through the draft model."""
         B, seq_len = 1, 32
@@ -486,6 +507,7 @@ class TestDFlashModelForward(unittest.TestCase):
                     break
         self.assertTrue(grad_found, "No gradient flowed to draft model parameters")
 
+    # 前半屏蔽也会改变锚点候选；此测试两次都只检查有限值，未锁定逐标签损失。
     def test_loss_mask_at_label_positions(self):
         """Loss mask should be gathered at label positions (SpecForge pattern).
 
@@ -524,6 +546,7 @@ class TestDFlashModelForward(unittest.TestCase):
         self.assertTrue(torch.isfinite(loss_full))
         self.assertTrue(torch.isfinite(loss_half))
 
+    # 本地复算 exp(-(k−1)/7) 的取值。槽 0 的公式值仍是 1，靠实际目标中的额外掩码排除。
     def test_loss_decay_weights(self):
         """Loss decay should follow exp(-(k-1)/gamma) for block_size=16, gamma=7.0."""
         model = _make_dflash_model(block_size=16, num_anchors=2)
@@ -542,6 +565,8 @@ class TestDFlashModelForward(unittest.TestCase):
         self.assertAlmostEqual(decay[0, 0, 2].item(), math.exp(-1.0 / 7.0), places=5)
         self.assertAlmostEqual(decay[0, 0, 15].item(), math.exp(-14.0 / 7.0), places=5)
 
+    # 输入 [0.8,0.5,0.25] 平滑到 [0.9,0.75,0.625]，前缀积 [0.9,0.675,0.421875] 反向累和即权重。
+    # 这里的权重与梯度分离，下一项的首槽为零仍能靠平滑给末槽非零权重。
     def test_dpace_position_weights_match_formula(self):
         confidences = torch.tensor([[[0.8, 0.5, 0.25]]], requires_grad=True)
 
@@ -566,6 +591,7 @@ class TestDFlashModelForward(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "dflash_dpace_alpha"):
             _make_dflash_model(loss_objective="dpace", dpace_alpha=1.5)
 
+    # 另实跑 D-PACE 模型，确认权重 detach 后 CE 仍接到可训练参数。
     def test_dpace_loss_requires_grad(self):
         """D-PACE should be differentiable through CE but not through dynamic weights."""
         B, seq_len = 1, 32
@@ -599,6 +625,7 @@ class TestDFlashModelForward(unittest.TestCase):
         )
         self.assertTrue(grad_found, "No gradient flowed to draft model parameters")
 
+    # 本地复算 anchor+[0,1,2,3] 标签；下一测试也用本地张量说明槽 0 权重为零，两者未调用生产 forward。
     def test_label_alignment_same_position(self):
         """Labels at positions anchor+0..anchor+block_size-1 (same-position prediction)."""
         device = torch.device("cpu")
@@ -628,6 +655,7 @@ class TestDFlashModelForward(unittest.TestCase):
             self.assertEqual(anchor_weight[0, 0, i].item(), 1.0)
 
 
+# 跳过 trainer 初始化，替换 optimizer 和 collective 来检查聚合公式，不启动 FSDP。
 class TestDFlashTrainerAggregation(unittest.TestCase):
     class _DummyOptimizer:
         def get_learning_rate(self):
@@ -643,6 +671,7 @@ class TestDFlashTrainerAggregation(unittest.TestCase):
         trainer.optimizer = TestDFlashTrainerAggregation._DummyOptimizer()
         return trainer
 
+    # 两批中间预测槽各有 2、8 个 token，合并 loss=(5×2+2×8)/10=2.6，accuracy=(1×2+.25×8)/10=.4。
     @staticmethod
     def _step_metrics(loss_key: str, acc_key: str, count_key: str) -> list[dict]:
         return [
@@ -658,6 +687,7 @@ class TestDFlashTrainerAggregation(unittest.TestCase):
             },
         ]
 
+    # 总 accuracy=11/24，展示 loss 还乘人工 gamma=1 的权重；连续接受长度近似 .5+.5×.4+.5×.4×.5=.8。
     @staticmethod
     def _expected_avg_loss() -> float:
         counts = [10.0, 10.0, 4.0]
@@ -713,6 +743,7 @@ class TestDFlashTrainerAggregation(unittest.TestCase):
         self.assertAlmostEqual(metrics["eval/avg_loss"], self._expected_avg_loss(), places=6)
         self.assertAlmostEqual(metrics["eval/simulated_acc_len"], 0.8, places=6)
 
+    # 模拟远端分母 2 与本地 2 相加得 4；累积 4 步、DP 为 2，参数梯度 8×(2×4)/4=16。
     def test_global_loss_normalization_scales_accumulated_gradients(self):
         from torchspec.training import dflash_trainer as trainer_module
 
@@ -746,6 +777,7 @@ class TestDFlashTrainerAggregation(unittest.TestCase):
         torch.testing.assert_close(parameter.grad, torch.tensor([16.0]))
 
 
+# 初始化替身只核对是否请求 norm。CUDA forward 组截获交给模型的 [1,3,4] 隐藏，没有运行骨干。
 class TestDFlashVerifierNorm(unittest.TestCase):
     """``last_hidden_states_prenorm`` support on the DFlash path."""
 
@@ -793,6 +825,7 @@ class TestDFlashVerifierNorm(unittest.TestCase):
         self.assertFalse(mock_load.call_args.kwargs["load_norm"])
         self.assertIsNone(trainer.verifier_norm)
 
+    # 用真实 CUDA RMSNorm 及 0.5…1.5 缩放，收到的末层状态必须是 norm 演算值。
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA not available")
     def test_forward_normalizes_last_hidden_states(self):
         trainer = self._make_trainer(prenorm=True)
@@ -824,6 +857,7 @@ class TestDFlashVerifierNorm(unittest.TestCase):
             seen["last_hidden_states"], trainer.verifier_norm(last_hidden_states)
         )
 
+    # 无 norm 时保留原张量身份；后面的纯 CE 对照即使输入提供末层也会传 None。
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA not available")
     def test_forward_leaves_last_hidden_states_untouched_without_a_norm(self):
         trainer = self._make_trainer(prenorm=False)
@@ -876,6 +910,7 @@ class TestDFlashVerifierNorm(unittest.TestCase):
         self.assertIsNone(seen["last_hidden_states"])
 
 
+# CPU Adam 在一批合成数据短训，锚点仍抽样。最后 loss 低于第一步，未要求单调或验证服务接受率。
 class TestMiniTrainingLoop(unittest.TestCase):
     """Smoke test: forward → backward → optimizer step should not crash and loss should decrease."""
 
@@ -913,6 +948,7 @@ class TestMiniTrainingLoop(unittest.TestCase):
         self.assertLess(losses[-1], losses[0], "Loss did not decrease over 10 training steps")
         self.assertTrue(all(math.isfinite(v) for v in losses), "Non-finite loss encountered")
 
+    # 做两次各除 2 的 backward，只检查梯度存在且有限；没有 optimizer.step 或全局等价对照。
     def test_gradient_accumulation(self):
         """Two half-LR steps with accumulated gradients should produce finite grads."""
         torch.manual_seed(42)
@@ -951,6 +987,7 @@ class TestMiniTrainingLoop(unittest.TestCase):
         self.assertTrue(has_grad)
 
 
+# 检查 AutoDraftModelConfig 的配置类型，实际不创建 TrainerActor。
 class TestTrainerActorDispatch(unittest.TestCase):
     """Verify that TrainerActor dispatches to the correct trainer class."""
 
@@ -1004,6 +1041,7 @@ class TestTrainerActorDispatch(unittest.TestCase):
         self.assertNotIsInstance(config, DFlashConfig)
 
 
+# 教师替身只提供层数。显式五层保留，默认 28 层得 [1,13,24]，空列表拒绝。
 class TestTargetModelGeneralization(unittest.TestCase):
     """Verify that eagle3_target_model supports configurable layer counts."""
 
@@ -1070,6 +1108,8 @@ class TestTargetModelGeneralization(unittest.TestCase):
             mock.set_aux_hidden_states_layers([])
 
 
+# B=2、S=1024、H=3584 增加两层 BF16 特征，原始数据多 2×1024×3584×2×2 字节。
+# 这里只断言容量变大和非零，无实际分配或对齐精确值断言。
 class TestMooncakeBufferSizing(unittest.TestCase):
     """Verify mooncake buffer sizing adapts to layer count."""
 
@@ -1093,6 +1133,7 @@ class TestMooncakeBufferSizing(unittest.TestCase):
         self.assertGreater(size, 0)
 
 
+# 真实计算器把教师深度 28 的采集范围 1…25 等距分成 [1,7,13,19,25]。
 class TestDFlashAuxLayerIds(unittest.TestCase):
     """Verify DFlash aux layer ID computation."""
 
@@ -1111,6 +1152,7 @@ class TestDFlashAuxLayerIds(unittest.TestCase):
         self.assertEqual(ids, [1, 7, 13, 19, 25])
 
 
+# 测试体重写“缺省推导、显式保留”分支，只有计算层号的 helper 是生产函数；未调用 train_entry。
 class TestTrainEntryDFlashIntegration(unittest.TestCase):
     """Verify train_entry DFlash config auto-sets aux layer IDs."""
 
@@ -1163,6 +1205,7 @@ class TestTrainEntryDFlashIntegration(unittest.TestCase):
         self.assertEqual(args.aux_hidden_states_layers, [1, 5, 10, 15, 20])
 
 
+# 默认 K=16、N=512、教师特征 5 路、gamma=7；OmegaConf dotlist 覆盖成 8 槽、3 路与 D-PACE alpha=0.3。
 class TestDFlashTrainingConfig(unittest.TestCase):
     """Verify DFlash parameters are present in TrainingConfig."""
 
@@ -1202,6 +1245,7 @@ class TestDFlashTrainingConfig(unittest.TestCase):
         self.assertAlmostEqual(merged.training.dflash_dpace_alpha, 0.3)
 
 
+# 真实 CPU 小模型重复训练同一合成批次，覆盖 S=128、K=8、五教师层及部分监督，属于过拟合 smoke。
 class TestDFlashTrainingQuality(unittest.TestCase):
     """Comprehensive training quality validation for DFlash."""
 
@@ -1266,6 +1310,7 @@ class TestDFlashTrainingQuality(unittest.TestCase):
         losses, _ = self._train_steps(model, *data, steps=20)
         self.assertLess(losses[-1], losses[0])
 
+    # 比较 100 步的首尾各五步平均，降低锚点随机性；固定 seed，未使用验证集。
     def test_accuracy_improves(self):
         """Accuracy should improve over training when overfitting on a small batch.
 
@@ -1282,6 +1327,7 @@ class TestDFlashTrainingQuality(unittest.TestCase):
             avg_last5, avg_first5, f"Accuracy did not improve: {avg_first5:.4f} → {avg_last5:.4f}"
         )
 
+    # 各张量梯度 L2 范数平方累加后开根，十步只要求有限且大于零。
     def test_gradient_norms_are_healthy(self):
         """Gradient norms should stay finite and non-zero during training."""
         torch.manual_seed(42)
@@ -1317,6 +1363,7 @@ class TestDFlashTrainingQuality(unittest.TestCase):
         losses, _ = self._train_steps(model, *data, steps=15)
         self.assertLess(losses[-1], losses[0])
 
+    # S=64 的两条样本分别屏蔽前 16/32 位置的监督。断言 loss 有限且下降，未验证 K/V padding 行。
     def test_loss_mask_with_padding(self):
         """Model should handle sequences with partial padding via loss_mask."""
         torch.manual_seed(42)
@@ -1338,6 +1385,7 @@ class TestDFlashTrainingQuality(unittest.TestCase):
         self.assertLess(losses[-1], losses[0])
 
 
+# 这组只创建 DFlash。参数数比较本模型的冻结/可训练集合；五路特征使 context_proj 从 320 维映到 64 维。
 class TestDFlashVsEagle3Architecture(unittest.TestCase):
     """Structural comparison between DFlash and Eagle3 architectures."""
 
@@ -1371,6 +1419,7 @@ class TestDFlashVsEagle3Architecture(unittest.TestCase):
         self.assertEqual(model.context_proj.in_features, expected_input_dim)
         self.assertEqual(model.context_proj.out_features, H)
 
+    # 实际用整数 token 训练 CE，此断言只核对 loss 非负和准确率范围，不能单独辨别 CE 与 KL。
     def test_dflash_uses_ce_loss_not_kl(self):
         torch.manual_seed(42)
         H, V = 64, 128
@@ -1394,6 +1443,7 @@ class TestDFlashVsEagle3Architecture(unittest.TestCase):
         self.assertGreaterEqual(acc.item(), 0.0)
         self.assertLessEqual(acc.item(), 1.0)
 
+    # 3×4 个草稿槽一次输出 [1,12,64]；没有传块掩码或跑串行参考。
     def test_dflash_block_parallel_vs_sequential(self):
         torch.manual_seed(42)
         H, V = 64, 128
@@ -1424,6 +1474,7 @@ class TestDFlashVsEagle3Architecture(unittest.TestCase):
         )
 
 
+# 读取实际 YAML 运行值及草稿 JSON 的 H=4096、草稿 5 层、教师 36 层等字段，不启动服务。
 class TestDFlashConfigYAML(unittest.TestCase):
     """Verify the DFlash training config YAML loads correctly."""
 
@@ -1483,6 +1534,7 @@ class TestDFlashConfigYAML(unittest.TestCase):
         self.assertEqual(config.target_num_hidden_layers, 36)
 
 
+# 真实 collator 接收两条长度 32/48 的 [1,S,384] 隐藏并允许无 target/last_hidden_states；只核对三项存在性。
 class TestDFlashHotfixes(unittest.TestCase):
     """Tests for incremental correctness fixes (tensor schema, collator, validation)."""
 
@@ -1507,6 +1559,7 @@ class TestDFlashHotfixes(unittest.TestCase):
         self.assertIsNone(batch["target"])
         self.assertIsNone(batch["last_hidden_states"])
 
+    # 16 槽要求至少 32 监督 token，10 拒绝；两个测试都只重算不等式，未调用生产 train_entry。
     def test_min_loss_tokens_validation(self):
         """min_loss_tokens < 2 * block_size should be caught."""
         from argparse import Namespace
@@ -1533,6 +1586,7 @@ class TestDFlashHotfixes(unittest.TestCase):
         self.assertGreaterEqual(min_loss, 2 * block_size)
 
 
+# 两批分母 10/30，CE 应为 (20+120)/40=3.5；等权平均局部均值会得 3.0。
 class TestExtraLossComponentAggregation(unittest.TestCase):
     class _DummyOptimizer:
         def get_learning_rate(self):
@@ -1626,6 +1680,7 @@ class TestExtraLossComponentAggregation(unittest.TestCase):
         self.assertAlmostEqual(metrics["eval/l1_loss"], self._POOLED_L1, places=6)
         self.assertAlmostEqual(metrics["eval/confidence_loss"], self._POOLED_CONF, places=6)
 
+    # 归约替身模拟远端 (10,10)，全局 CE=(140+10)/(40+10)=3.0，未测通信。
     def test_components_pooled_across_ranks(self):
         from torchspec.training import dflash_trainer as trainer_module
 
@@ -1653,6 +1708,7 @@ class TestExtraLossComponentAggregation(unittest.TestCase):
         self.assertNotAlmostEqual(out["train/ce_loss"], 2.25, places=2)
 
 
+# 开启 L1 时，标签 j 用教师末层 [B,S,H] 的 j−1 行投影，与草稿 softmax 分布取 L1。
 class TestDFlashL1Loss(unittest.TestCase):
     """Opt-in L1 distribution-distillation term (ce_loss_alpha / l1_loss_alpha)."""
 
@@ -1707,6 +1763,7 @@ class TestDFlashL1Loss(unittest.TestCase):
         self.assertTrue(self._model(l1_alpha=0.5).uses_target_hidden_states)
         self.assertFalse(self._model(l1_alpha=0.0).uses_target_hidden_states)
 
+    # 实际把显式 (1,0) 跑了两次，检验相同 seed 与可省末层，未单独核对默认值或 CE 数学。
     def test_default_is_pure_ce(self):
         """ce_alpha=1, l1_alpha=0 (defaults) reproduces the plain-CE loss, and
         needs no last_hidden_states."""
@@ -1720,6 +1777,7 @@ class TestDFlashL1Loss(unittest.TestCase):
         # explicit (1.0, 0.0) == implicit default
         self.assertAlmostEqual(run(1.0, 0.0), run(1.0, 0.0), places=6)
 
+    # 0.1 CE+0.9 L1 实际反传，位置日志仍记录 CE；另有固定 seed 对照检验打开 L1 改变损失。
     def test_l1_forward_finite_and_grad(self):
         torch.manual_seed(0)
         model = self._model(ce_alpha=0.1, l1_alpha=0.9)

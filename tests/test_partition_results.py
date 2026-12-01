@@ -14,6 +14,7 @@ class MockControllerArgs:
     max_sample_pool_size: int = 0
 
 
+# 替代 ray.remote 装饰器让控制器变为本地类；仍然运行真实分区方法。Ray actor 之间没有通信。
 def _create_controller_class():
     module_name = "torchspec.controller.training_controller"
     if module_name in sys.modules:
@@ -23,6 +24,8 @@ def _create_controller_class():
         return module.AsyncTrainingController
 
 
+# 模拟推理已把张量写入 Mooncake 后送回的描述信息。序列长取自 input_ids 的末维，4096 只是示例特征宽度，
+# 测试只分配 Python 元数据，不构造实际隐藏状态或调用 Mooncake。
 def _make_output(data_id: str, seq_len: int) -> InferenceOutput:
     return InferenceOutput(
         data_id=data_id,
@@ -38,6 +41,7 @@ def _make_controller(dp_size: int, per_dp_rank_batch_size: int):
     return AsyncTrainingController(args, dp_size=dp_size)
 
 
+# 单 rank 保持全部顺序；每 rank 一条时按输入顺序轮转；空输入仍为每个 rank 留一个分区。
 class TestPartitionFallback:
     """When at most one sample per rank, partition is round-robin."""
 
@@ -74,10 +78,12 @@ class TestPartitionFallback:
 
         partitions = controller._partition_results(results)
 
+        # 5 条输入轮转到 2 个 rank，允许这里形成 3+2 的分区；验证保留结果的降级行为，这个异常输入不能推出训练支持不等大的 rank batch。
         assert [r.data_id for r in partitions[0]] == ["s0", "s2", "s4"]
         assert [r.data_id for r in partitions[1]] == ["s1", "s3"]
 
 
+# 正常批次必须同时满足每 rank 条数与长度负载两个约束。长度最长的样本优先放入还有容量且当前 token 总数最少的 rank。
 class TestPartitionBinPacking:
     """When per-rank capacity > 1, partition balances total sequence load."""
 
@@ -106,6 +112,7 @@ class TestPartitionBinPacking:
         partitions = controller._partition_results(results)
 
         loads = [sum(r.tensor_shapes["input_ids"][-1] for r in p) for p in partitions]
+        # 排序后只约束两侧总 token 数；哪个编号得到 1100 不重要，也没有测 GPU 用时。
         assert sorted(loads) == [1000, 1100]
 
     def test_each_rank_receives_exactly_capacity_samples(self):
@@ -121,6 +128,7 @@ class TestPartitionBinPacking:
             assert len(p) == 3
         # Every sample is assigned exactly once.
         assigned = sorted(r.data_id for p in partitions for r in p)
+        # 比较 ID 多重集合可发现丢样本或重复分配，单看每个列表长度会漏掉这两类错误。
         assert assigned == sorted(r.data_id for r in results)
 
     def test_outlier_does_not_starve_other_ranks(self):
@@ -146,6 +154,8 @@ class TestPartitionBinPacking:
         assert ids1 == ids2
 
 
+# 缺少 input_ids shape 或整份 shapes 都是 None 时，不能据其他张量维度猜序列长。这里断言仍能分配完，
+# 断言没有直接读内部长度值，因此只能说明这些输入成功回退并保留条数。
 class TestPartitionDefensiveFallback:
     """`_partition_results` should not crash when `input_ids` shape is missing."""
 

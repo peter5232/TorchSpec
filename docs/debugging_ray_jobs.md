@@ -1,3 +1,5 @@
+> **中文阅读入口：Ray 作业、日志与初始化排查。** 从[原理与源码导读](reading-guide/zh/startup-resources-walkthrough.md)建立阅读顺序，再查[配套细节](reading-guide/zh/deployment-scripts-walkthrough.md)。下文保留原有说明；具体配置和支持边界请对照当前源码。
+
 # Debugging Ray Jobs in TorchSpec
 
 Reference for diagnosing stuck, slow, or failing distributed training runs.

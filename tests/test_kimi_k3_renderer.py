@@ -7,6 +7,8 @@ from torchspec.data.renderers import RENDERER_REGISTRY, K3Renderer
 from torchspec.models.ops.loss_mask import compute_assistant_loss_mask
 
 
+# 替代模型自定义 tokenizer 的 special_tokens 和 apply_chat_template。正文字符转成 1000+ord(c)，
+# 控制符使用单独整数，方便验证角色边界，不能说明真实 XTML 转义或 BPE 切分的细节。
 class StubK3Tokenizer:
     """Stand-in for the checkpoint's ``trust_remote_code`` tokenizer.
 
@@ -38,6 +40,7 @@ class StubK3Tokenizer:
     def _text_ids(text: str) -> list[int]:
         return [1000 + ord(char) for char in text]
 
+    # 记录透传入参后生成 [角色头、可选名字、SEP、正文、CLOSE、EOM]。名字只加在有 name 的助手头中。
     def apply_chat_template(self, messages, **kwargs) -> list[int]:
         self.calls.append({"messages": messages, **kwargs})
         token_ids: list[int] = []
@@ -67,6 +70,7 @@ def _body_indices(token_ids: list[int], text: str) -> list[int]:
     return list(range(start, start + len(body_ids)))
 
 
+# 用真实 renderer 注册表查询 kimi-k3 并实例化，检查保留当前目标 tokenizer 的身份。
 def test_kimi_k3_renderer_is_registered_and_created_with_tokenizer():
     tokenizer = StubK3Tokenizer()
 
@@ -77,6 +81,7 @@ def test_kimi_k3_renderer_is_registered_and_created_with_tokenizer():
     assert renderer.tokenizer is tokenizer
 
 
+# 匹配头包含最外层 SEP，因此助手正文从 SEP 后开始。EOM 终止监督，无需再跳过额外 token。
 def test_kimi_k3_assistant_match_tokens_include_outer_sep():
     renderer = K3Renderer(StubK3Tokenizer())
 
@@ -101,6 +106,7 @@ def test_training_matcher_reproduces_k3_mask_after_media_expansion():
         last_turn_only=True,
     )
     assistant_start = input_ids.index(StubK3Tokenizer.ASSISTANT_HEADER[0], 1)
+    # 在真正助手头之前插入四个人工媒体 token，让后续位置平移。没有跑视觉模型，比较的是两条 mask 计算对平移后的表现。
     expanded_ids = [
         *input_ids[:assistant_start],
         910,
@@ -119,6 +125,7 @@ def test_training_matcher_reproduces_k3_mask_after_media_expansion():
         skip_after_header=skip_after_header,
     ).tolist()
 
+    # 逐位置比较 renderer 的语义 mask 和训练动态匹配，并显式检查插入的媒体位置均不参与监督。
     assert dynamic_mask == renderer.compute_loss_mask(
         expanded_ids,
         last_turn_only=True,
@@ -126,6 +133,8 @@ def test_training_matcher_reproduces_k3_mask_after_media_expansion():
     assert dynamic_mask[assistant_start : assistant_start + 4] == [0, 0, 0, 0]
 
 
+# 工具描述与原消息一并交给 tokenizer，要求返回 token 列表且不预先 padding/truncation。
+# 此例记录请求参数，没有测试远端 tokenizer 是否按这些参数实现渲染。
 def test_render_delegates_all_xtml_work_to_remote_tokenizer():
     tokenizer = StubK3Tokenizer()
     renderer = K3Renderer(tokenizer)
@@ -158,6 +167,7 @@ def test_render_delegates_all_xtml_work_to_remote_tokenizer():
     supervised = {i for i, value in enumerate(loss_mask) if value}
     answer_indices = _body_indices(input_ids, "answer")
     expected = set(answer_indices)
+    # 助手正文之后的 CLOSE 也监督，EOM 始终排除。比较监督下标集合可直接看出边界错一位。
     expected.add(max(answer_indices) + 1)
     assert supervised == expected
     assert all(
@@ -167,6 +177,7 @@ def test_render_delegates_all_xtml_work_to_remote_tokenizer():
     )
 
 
+# 没有样本级思考配置时透传 None，让 tokenizer 使用它自己的默认 effort。
 def test_rows_without_a_generation_config_leave_the_effort_to_the_tokenizer():
     tokenizer = StubK3Tokenizer()
     renderer = K3Renderer(tokenizer)
@@ -185,6 +196,7 @@ def test_rows_without_a_generation_config_leave_the_effort_to_the_tokenizer():
     assert all(call["thinking_effort"] is None for call in tokenizer.calls)
 
 
+# 打开 thinking 后把允许的 effort 原样交给 tokenizer。关闭模式则明确 False 且 effort 为 None。
 @pytest.mark.parametrize("thinking_effort", ["low", "high", "max"])
 def test_render_preserves_enabled_generation_effort(thinking_effort):
     tokenizer = StubK3Tokenizer()
@@ -234,6 +246,8 @@ def test_render_preserves_disabled_generation_mode():
     assert call["thinking_effort"] is None
 
 
+# 参数化输入包括缺失布尔字段、thinking/effort 组合不合法、两种 effort 值不一致或值不在允许范围。
+# 异常文本约束是哪条配置规则生效。
 @pytest.mark.parametrize(
     ("generation_config", "match"),
     [
@@ -283,6 +297,7 @@ def test_render_rejects_invalid_generation_config(generation_config, match):
         )
 
 
+# 虽然可以关闭 thinking，但当前样本确有 reasoning 文字时拒绝悄悄丢掉该监督内容。
 def test_disabled_generation_rejects_nonempty_reasoning():
     renderer = K3Renderer(StubK3Tokenizer())
 
@@ -305,6 +320,7 @@ def test_disabled_generation_rejects_nonempty_reasoning():
         )
 
 
+# 有 name 的最后助手段仍属同一角色；按实际正文索引验证全轮模式和末轮模式各位的掩码。
 def test_last_turn_only_keeps_only_the_last_semantic_assistant_span():
     renderer = K3Renderer(StubK3Tokenizer())
     messages = [
@@ -342,6 +358,7 @@ def test_last_turn_is_selected_before_right_truncation():
         == StubK3Tokenizer.ASSISTANT_HEADER
     )
 
+    # 故意在最后助手头出现前截断。先确定真正的最后一轮再右裁，mask 因此全 0，不应回退到前一轮。
     truncated_ids, truncated_mask = renderer.render(
         messages,
         max_seq_length=last_header,
@@ -352,6 +369,7 @@ def test_last_turn_is_selected_before_right_truncation():
     assert sum(truncated_mask) == 0
 
 
+# 用户正文包含看似助手头的字符串；替身把它编码成普通字符 ID，测试 renderer 没把它当作助手语义 span。
 def test_user_control_token_literals_do_not_create_assistant_supervision():
     renderer = K3Renderer(StubK3Tokenizer())
 
@@ -364,6 +382,7 @@ def test_user_control_token_literals_do_not_create_assistant_supervision():
     assert sum(loss_mask) == 0
 
 
+# 0、负数、None 与浮点数均应在 renderer 入口拒绝，不让无效长度进入裁剪逻辑。
 @pytest.mark.parametrize("max_seq_length", [0, -1, None, 1.5])
 def test_max_seq_length_must_be_a_positive_integer(max_seq_length):
     renderer = K3Renderer(StubK3Tokenizer())

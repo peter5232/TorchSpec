@@ -9,6 +9,7 @@ from torchspec.models.draft.keymap import to_export_keys
 from torchspec.training.checkpoint import load_initial_dflash_weights
 
 
+# 构造 H=16、V=32 的单层 DFlash2，供临时 safetensors 回读；两个教师特征层是 [1,3]，block=16。
 def model():
     return DFlash2DraftModel(
         DFlash2Config(
@@ -30,6 +31,7 @@ def model():
     )
 
 
+# 用本地模型生成模拟发布权重：移除 embedding、卷积和 selector，共享参数加 0.125，让加载后的变化可逐元素核对。
 def plain_weights(draft):
     return to_export_keys(
         {
@@ -43,6 +45,7 @@ def plain_weights(draft):
     )
 
 
+# 共享 backbone 应精确变为旧值+0.125；教师单独初始化的 embedding 及缺失的新增模块保留接收端初值。
 def test_shared_weights_loaded_new_modules_retained(tmp_path):
     draft = model()
     before = {k: v.clone() for k, v in draft.state_dict().items()}
@@ -61,6 +64,7 @@ def test_shared_weights_loaded_new_modules_retained(tmp_path):
             assert torch.equal(after[key], before[key])
         else:
             assert torch.equal(after[key], before[key] + 0.125)
+    # 新卷积的基础核只保留 offset=0 的单位系数，动态核初始化为零，因此前后卷积各自是恒等映射。用 [1,16,16] 的一整个块分别调用 prepare 和 finish，两侧均应精确等于 x。
     conv = draft.layers[0].attention_conv
     x = torch.randn(1, 16, 16)
     prepared, kernel = conv.prepare(x)
@@ -71,6 +75,8 @@ def test_shared_weights_loaded_new_modules_retained(tmp_path):
 @pytest.mark.parametrize(
     "fault", ["missing_backbone", "bad_shape", "unexpected", "partial_dflash2"]
 )
+# 四类拒绝分别是缺 backbone 键、fc 首维缩为 1、未知键，以及只提供 selector 的一个子权重。
+# 新增模块只能整组存在或整组省略，这里的异常类型是该入口的 ValueError。
 def test_reject_incomplete_or_incompatible_weights(tmp_path, fault):
     draft = model()
     weights = plain_weights(draft)
@@ -90,6 +96,7 @@ def test_reject_incomplete_or_incompatible_weights(tmp_path, fault):
         load_initial_dflash_weights(draft, str(path))
 
 
+# 保存包含全部新增参数的 checkpoint（embedding 仍可缺），验证 selector 的 predecessor codebook 从发布端恢复；这里只逐值核对这一项。
 def test_complete_dflash2_checkpoint_loads_selector(tmp_path):
     draft = model()
     weights = to_export_keys(

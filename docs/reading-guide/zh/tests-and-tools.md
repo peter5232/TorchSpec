@@ -153,3 +153,7 @@ GPU 调用异步，纯 Python 墙钟计时如果不等待 CUDA 完成可能只�
 - [test_vllm_pp_equivalence.py](../../../tests/test_vllm_pp_equivalence.py): 没有 test_ 命名函数；阅读文件的命令行/main 入口与集成运行条件。
 - [test_vocab_mapping.py](../../../tests/test_vocab_mapping.py): `test_packed_loss_mask_format`；`test_multi_turn_packed_loss_mask`；`test_only_masked_tokens_counted`。共 12 个 test_ 函数/方法定义（参数化可能产生更多用例）。
 - [utils.py](../../../tests/utils.py): 测试共用工具；跟随具体测试调用阅读。
+
+## 逐文件补充阅读
+
+[模型测试](model-tests-walkthrough.md)与[系统测试](system-tests-walkthrough.md)提供本仓库测试文件的具体阅读路径，标明实际断言与环境要求。[部署脚本](deployment-scripts-walkthrough.md)覆盖 shell 入口；[配置索引](configuration-catalog.md)解释具体 YAML/JSON；[补丁导读](patches-walkthrough.md)连接外部后端实现。不要把纯 CPU 的参考公式比较当作融合 CUDA 内核已验证。

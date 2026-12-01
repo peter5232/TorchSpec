@@ -55,6 +55,8 @@ class _DummyArgs:
     ploss_weights = None
 
 
+# 两个累积步各有三个草稿展开深度。第一步 depth 0 有 10 个有效 token，第二步只有 2 个，
+# 而第二步 depth 1、2 都无有效 token。准确率和接受率需要以有效数作为各深度分母。
 def _step_metrics() -> list[dict]:
     return [
         {
@@ -72,6 +74,9 @@ def _step_metrics() -> list[dict]:
     ]
 
 
+# 绕过 trainer 构造，原意是只测单 rank 的累积指标；dist.get_rank 固定为 0，all_reduce 原样返回。
+# 当前 fixture 未设置 draft_model，而生产 _aggregate_metrics 先访问 draft_model.modules()；
+# 静态对照可见两条非空 train 聚合用例会在数学断言前触发 AttributeError。保留原行为，不视为通过证据。
 class TestEagle3TrainerAggregation(unittest.TestCase):
     @staticmethod
     def _make_trainer():
@@ -96,6 +101,7 @@ class TestEagle3TrainerAggregation(unittest.TestCase):
         # depth0: correct = 0.5*10 + 1.0*2 = 7, counts = 12 -> acc = 7/12
         # depth1: correct = 0.25*8 + 0.0*0 = 2, counts = 8  -> acc = 0.25
         # depth2: correct = 0.5*2  + 0.0*0 = 1, counts = 2  -> acc = 0.5
+        # 先由比值还原正确数 5+2，再除以 10+2。深度间平均发生在各深度最终比值计算之后。
         self.assertAlmostEqual(metrics["train/acc_0"], 7.0 / 12.0, places=6)
         self.assertAlmostEqual(metrics["train/acc_1"], 0.25, places=6)
         self.assertAlmostEqual(metrics["train/acc_2"], 0.5, places=6)
@@ -112,6 +118,7 @@ class TestEagle3TrainerAggregation(unittest.TestCase):
 
         # vloss (already correctly count-weighted inside Eagle3Model.forward)
         # is unaffected: plain mean across accumulation steps, then AVG across ranks.
+        # vloss 测试输入两步相同，检查传回的损失与各深度汇总。该输入不能区分按步和按 token 加权 vloss。
         self.assertAlmostEqual(metrics["train/ploss_0"], 1.0, places=6)
         self.assertAlmostEqual(metrics["train/ploss_1"], 2.0, places=6)
         self.assertAlmostEqual(metrics["train/ploss_2"], 4.0, places=6)
@@ -136,6 +143,8 @@ class TestEagle3TrainerAggregation(unittest.TestCase):
         self.assertNotAlmostEqual(metrics["train/acc_0"], naive_mean, places=3)
 
 
+# 沿用同一组数，把两个训练累积步解释为两个 eval cache chunk，监督数不等时得到同一组加权指标。
+# 同样以 no-op 替代集体归约，无真实 eval forward。
 class TestEagle3TrainerEvalAggregation(unittest.TestCase):
     @staticmethod
     def _make_trainer():
@@ -180,6 +189,7 @@ _DRAFT_CONFIG = {
 }
 
 
+# 单层、宽 64 的真实 BF16 草稿在临时目录生成发布格式的 safetensors，再走 trainer 初始化入口验证来源优先级。
 class TestInitModelInitialDraft(unittest.TestCase):
     """``init_model`` with ``initial_draft_model_path`` set, FSDP2 and the optimizer stubbed out."""
 
@@ -201,6 +211,7 @@ class TestInitModelInitialDraft(unittest.TestCase):
         save_file(to_export_keys(model.state_dict()), str(directory / "model.safetensors"))
         return model, directory
 
+    # 目标模型文件只写 embedding 权重 [128, 64]，随机种子与发布草稿不同，便于观察哪份权重被选中。
     def _write_target(self):
         directory = self.root / "target"
         directory.mkdir()
@@ -209,6 +220,8 @@ class TestInitModelInitialDraft(unittest.TestCase):
         save_file({"model.embed_tokens.weight": embedding}, str(directory / "model.safetensors"))
         return embedding, directory
 
+    # 替换 rank、barrier、FSDP 包装与下发、BF16 优化器和训练 checkpoint 恢复。
+    # 测试仍执行生产模型构造与 safetensors 读取，但不涉及分片参数、GPU 训练或恢复旧的 optimizer state。
     def _run_init_model(self, initial_draft_model_path, target_dir):
         trainer = object.__new__(Eagle3Trainer)
         trainer.args = Namespace(
@@ -245,6 +258,7 @@ class TestInitModelInitialDraft(unittest.TestCase):
             trainer.init_model(AutoDraftModelConfig.from_dict(dict(_DRAFT_CONFIG)), str(target_dir))
         return trainer
 
+    # 逐张量检查非 embedding 权重沿用发布草稿，另查 embedding 来自目标文件且被冻结。
     def test_published_draft_is_loaded_and_target_embedding_wins(self):
         published, published_dir = self._publish_draft()
         target_embedding, target_dir = self._write_target()
@@ -260,6 +274,7 @@ class TestInitModelInitialDraft(unittest.TestCase):
         self.assertTrue(torch.equal(trainer.draft_model.embed_tokens.weight, target_embedding))
         self.assertFalse(trainer.draft_model.embed_tokens.weight.requires_grad)
 
+    # 同样提供目标 embedding，但不指定发布草稿作为初始权重。只抽查 head 和已发布 head 不同，属于未误加载的对照。
     def test_unset_path_leaves_the_draft_freshly_initialized(self):
         published, _ = self._publish_draft()
         _, target_dir = self._write_target()
@@ -271,6 +286,7 @@ class TestInitModelInitialDraft(unittest.TestCase):
             torch.equal(trainer.draft_model.lm_head.weight, expected["lm_head.weight"])
         )
 
+    # 明确指定不存在的发布目录是输入错误，不允许悄悄回退成随机初始化。
     def test_bad_path_fails_before_training_starts(self):
         _, target_dir = self._write_target()
 

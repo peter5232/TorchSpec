@@ -1,3 +1,5 @@
+# 中文阅读：K3 DSpark五层辅助特征、CE/L1/confidence目标；每教师16卡分为TP8×PP2，累积16提高完整更新窗口样本数。
+# 配置字段和运行入口见 docs/reading-guide/zh/configuration-catalog.md。
 # Kimi-K3 DSpark draft training — 8-node setup
 #
 # Node layout (40 GPUs across 8 nodes):
@@ -13,6 +15,7 @@
 # Usage:
 #   python -m torchspec.train_entry --config configs/vllm_kimi_k3_dspark_stage1.yaml
 
+# 目标模型路径提供教师权重；draft_model_config（若指定）决定学生几何，不是教师配置的别名。
 model:
   target_model_path: ???  # set to your Kimi-K3 checkpoint (local dir or HF hub id)
   draft_model_config: configs/draft_models/kimi_k3_dspark_mla.json
@@ -22,6 +25,7 @@ model:
   lm_head_key: language_model.lm_head.weight
   norm_key: language_model.model.norm.weight
 
+# 有类型的预分词数据直接校验 token 和已有 mask。原始对话走 K3 renderer 生成 token 与监督区间。
 dataset:
   train_data_path: ???  # set to your dataset path (HF hub id, local dir, or jsonl)
   eval_data_path: ???  # set to your eval dataset path, or null to skip eval
@@ -37,6 +41,8 @@ dataset:
   # DSpark needs at least two complete seven-token diffusion blocks.
   min_loss_tokens: 14
 
+# 训练资源、microbatch与累积共同决定完整更新窗口；参数分片策略不改变样本单位。
+# 本文件普通完整窗口：2×4个训练rank × 每rank 1样本 × 累积16 = 128样本；CLI覆盖后应重算。
 training:
   max_seq_length: 32768
   seed: 42
@@ -76,6 +82,7 @@ training:
   load_path: null
   continual_training: false
 
+# 这是教师供料侧；TP/PP共同执行一份模型，batch/pool水位控制生产节奏而非训练梯度累积。
 inference:
   inference_engine_type: vllm
   inference_num_gpus: 32
@@ -108,6 +115,7 @@ inference:
       enforce_eager: true
       kv_cache_memory_bytes: 34359738368
 
+# global_segment_size 是客户端贡献给对象池的容量，local_buffer_size 用于接收，host_buffer_size 用于写入 staging。GB 按 1024³ 字节解析。
 mooncake:
   master_server_address: null
   metadata_server: null

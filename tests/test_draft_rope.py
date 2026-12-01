@@ -55,6 +55,7 @@ YARN = {
 }
 
 
+# 从 JSON 原文提取声明供比对，防止让配置对象自身决定期望值，进而掩盖字段迁移时丢失 theta 的问题。
 def _declared_theta(raw):
     """The base a config file asks for, from wherever the file happens to put it."""
     block = raw.get("rope_parameters") or raw.get("rope_scaling") or {}
@@ -62,6 +63,8 @@ def _declared_theta(raw):
     return nested if nested is not None else raw.get("rope_theta")
 
 
+# DFlash 的独立 config 仍用顶层值，Transformers 5 的 LlamaConfig 把值移进 rope_parameters。
+# 分别检查 50000、1000000，以及无声明时默认 10000 或显式请求 None。
 class TestResolveRopeTheta(unittest.TestCase):
     def test_prefers_top_level_attribute(self):
         cfg = DFlashConfig(rope_theta=50000.0)
@@ -80,6 +83,7 @@ class TestResolveRopeTheta(unittest.TestCase):
         self.assertEqual(resolve_rope_theta(cfg), 10000.0)
         self.assertIsNone(resolve_rope_theta(cfg, default=None))
 
+    # 手工制造顶层 10000 与内层 1000000 的冲突。相同 shape 仍会生成不同位置频率，因此要求报错。
     def test_conflicting_values_are_refused(self):
         cfg = LlamaConfig(rope_theta=1000000.0)
         cfg.rope_theta = 10000.0  # stale legacy value left beside the block
@@ -87,6 +91,7 @@ class TestResolveRopeTheta(unittest.TestCase):
             resolve_rope_theta(cfg)
 
 
+# 遍历仓库真实草稿 JSON，经生产 AutoDraftModelConfig 读回后核对原始声明；无声明的子测试走 skip。
 class TestShippedDraftConfigs(unittest.TestCase):
     """Every config in configs/draft_models/ must resolve to the base it declares."""
 
@@ -102,6 +107,8 @@ class TestShippedDraftConfigs(unittest.TestCase):
                 self.assertEqual(resolve_rope_theta(cfg), float(declared))
 
 
+# 直接构造三种 attention，确保解析出的值真正交给 rotary_emb。
+# Llama YaRN、DeepSeek MLA YaRN、DFlash 分别需使用 1000000、50000、1000000；不执行 attention forward。
 class TestAttentionUsesResolvedTheta(unittest.TestCase):
     """Each rotary construction path must reach the resolved base, not the default."""
 

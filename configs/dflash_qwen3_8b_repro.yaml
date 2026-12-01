@@ -1,3 +1,5 @@
+# 中文阅读：DFlash复现实验参数：3卡REPLICATE训练、1卡教师、累积2；文件名不意味着换硬件/数据后复现了原报告数值。
+# 配置字段和运行入口见 docs/reading-guide/zh/configuration-catalog.md。
 # DFlash reproduction config for Qwen3-8B on 4x B200
 #
 # GPU allocation (4x B200):
@@ -5,11 +7,13 @@
 #   - 3 GPUs for training (REPLICATE)
 #   - global_batch = micro_batch_size × dp_size × accum = 1 × 3 × 2 = 6
 
+# 目标模型路径提供教师权重；draft_model_config（若指定）决定学生几何，不是教师配置的别名。
 model:
   target_model_path: Qwen/Qwen3-8B
   trust_remote_code: true
   draft_model_config: torchspec/config/dflash_draft_config.json
 
+# 读取对话的数据键与模板。普通文本在本地分词和生成监督 mask，attention 可见性由模型决定。
 dataset:
   train_data_path: data/perfectblend_800k.jsonl
   eval_data_path: null
@@ -18,6 +22,8 @@ dataset:
   prompt_key: conversations
   min_loss_tokens: 32
 
+# 训练资源、microbatch与累积共同决定完整更新窗口；参数分片策略不改变样本单位。
+# 本文件普通完整窗口：1×3个训练rank × 每rank 1样本 × 累积2 = 6样本；CLI覆盖后应重算。
 training:
   attention_backend: flex_attention
   micro_batch_size: 1
@@ -46,6 +52,7 @@ training:
   dflash_loss_decay_gamma: 7.0
   dflash_num_target_layers: 5
 
+# SGLang 适配器要求 PP=1，依据每节点分配卡数和 nnodes 计算副本 TP。batch/pool 水位控制供料节奏。
 inference:
   inference_engine_type: sgl
   store_last_hidden_states: false
@@ -59,6 +66,7 @@ inference:
     tp_size: 1
     mem_fraction_static: 0.7
 
+# global_segment_size 是客户端贡献给对象池的容量，local_buffer_size 用于接收，host_buffer_size 用于写入 staging。GB 按 1024³ 字节解析。
 mooncake:
   master_server_address: null
   metadata_server: null

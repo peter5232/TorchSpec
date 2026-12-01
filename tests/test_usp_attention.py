@@ -12,6 +12,7 @@ from torchspec.models.draft.llama3_eagle import LlamaFlexAttention, LlamaUSPFlas
 from torchspec.utils.distributed import get_sp_rank, init_usp_groups
 
 
+# 两项真实测试需要至少 2 张 CUDA 卡、NCCL、flash_attn 和 yunchang；这里的探测只检查包能否找到。
 def _has_usp_runtime() -> bool:
     return (
         importlib.util.find_spec("flash_attn") is not None
@@ -19,6 +20,7 @@ def _has_usp_runtime() -> bool:
     )
 
 
+# 为本机多进程 rendezvous 向系统请求临时端口，关闭 socket 后交给 NCCL 启动流程。
 def _find_free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.bind(("127.0.0.1", 0))
@@ -42,6 +44,7 @@ def _build_config() -> LlamaConfig:
     )
 
 
+# 固定 CPU RNG，让各 rank 生成相同的两轮 [1,32,256] BF16 隐藏状态，再各取自己连续的 16 行。
 def _make_full_hidden_steps(
     *,
     num_steps: int,
@@ -64,6 +67,7 @@ def _make_full_hidden_steps(
     return steps
 
 
+# 将 rank 0 的 Flex 权重通过真实 collective 交给每个 USP 副本，控制后端对照的参数变量。
 def _broadcast_state_dict(rank: int, module: torch.nn.Module) -> dict[str, torch.Tensor]:
     state = None
     if rank == 0:
@@ -73,6 +77,7 @@ def _broadcast_state_dict(rank: int, module: torch.nn.Module) -> dict[str, torch
     return obj[0]
 
 
+# 两个真实 NCCL 进程分别跑一段序列，rank 0 同时跑无切分的 Flex 参考。输入宽 256 对应 embedding/hidden 拼接，输出宽 128。
 def _run_usp_vs_flex_worker(
     rank: int,
     world_size: int,
@@ -95,6 +100,8 @@ def _run_usp_vs_flex_worker(
     config = _build_config()
     hidden_size = config.hidden_size * 2
     flex_position_ids = torch.arange(global_seq_len, device=device, dtype=torch.long).unsqueeze(0)
+    # 纯 Ulysses 用 all-to-all 将 [1,16,8,16] 的 Q 换成 [1,32,4,16]，所以 position_ids 用全长 32。
+    # 纯 ring 不切头，使用各 rank 全局位置 [0…15] 或 [16…31]；因果前缀靠 ring 跨段获得。
     if sp_ulysses_size == world_size:
         usp_position_ids = flex_position_ids
     else:
@@ -145,6 +152,7 @@ def _run_usp_vs_flex_worker(
     usp_loss = torch.zeros((), device=device, dtype=torch.float32)
     flex_loss = torch.zeros((), device=device, dtype=torch.float32) if rank == 0 else None
     max_output_diff = 0.0
+    # 每 rank 按同一全局分母 2×1×32×128 缩放输出平方和；局部损失求和后等于全局均方。
     loss_scale = 1.0 / (num_steps * batch_size * global_seq_len * config.hidden_size)
 
     for step in range(num_steps):
@@ -172,6 +180,7 @@ def _run_usp_vs_flex_worker(
             )
             flex_loss = flex_loss + flex_out.float().square().sum() * loss_scale
             usp_out_full = torch.cat(gathered_usp_out, dim=1)
+            # 还原输出用于失败诊断，最大输出差本身没有独立阈值断言。
             step_output_diff = (usp_out_full.float() - flex_out.float()).abs().max().item()
             max_output_diff = max(max_output_diff, step_output_diff)
 
@@ -190,6 +199,7 @@ def _run_usp_vs_flex_worker(
             msg=f"USP loss mismatch (max output diff={max_output_diff:.6f})",
         )
 
+    # 投影权重各 rank 复制，梯度来自不同位置，需 SUM；输入本身是序列切片，因此梯度按序列维拼接。
     for proj_name in ("q_proj", "k_proj", "v_proj", "o_proj"):
         usp_grad = getattr(usp_attention, proj_name).weight.grad.detach().float().clone()
         dist.all_reduce(usp_grad, op=dist.ReduceOp.SUM)
@@ -226,6 +236,7 @@ def _run_usp_vs_flex_worker(
     dist.destroy_process_group()
 
 
+# 分别比较 (Ulysses=2,ring=1) 与 (1,2)，覆盖纯交换和纯环，不涉及两种并行同时使用。
 class TestUSPAttention(unittest.TestCase):
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA not available")
     @unittest.skipUnless(torch.cuda.device_count() >= 2, "Requires at least 2 CUDA devices")

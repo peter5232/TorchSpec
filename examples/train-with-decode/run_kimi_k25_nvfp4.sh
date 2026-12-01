@@ -1,4 +1,6 @@
 #!/bin/bash
+# 默认2卡训练+TP4推理，NVFP4目标模型路径和生成参数来自decode YAML。
+# 服务侧量化模式不等于训练参数/优化器也使用NVFP4；两条路径分别加载自己的模型状态。
 # Launch torchspec.train_entry for Kimi-K2.5 NVFP4 Eagle3 decode-mode training
 #
 # GPU allocation (default: 6 GPUs on single node):
@@ -50,6 +52,8 @@ echo "  Inference GPUs: $INFERENCE_GPUS (SglEngine TP=$INFERENCE_GPUS, NVFP4 qua
 echo "Extra args: $*"
 echo "=============================================="
 
+# 末尾 "$@" 作为更晚的dotlist覆盖值传入；脚本前面打印的GPU/配置值可能不是最终生效值。
+# 解析器以CWD处理部分本地路径；本脚本定位ROOT_DIR不等于已经cd到仓库根目录。
 python3 -m torchspec.train_entry \
     --config "$CONFIG_FILE" \
     training.training_num_gpus_per_node="$TRAIN_GPUS" \

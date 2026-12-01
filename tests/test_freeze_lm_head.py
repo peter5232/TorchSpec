@@ -64,6 +64,7 @@ def _build(**overrides):
     return AutoEagle3DraftModel.from_config(config, torch_dtype=torch.float32)
 
 
+# 本地 safetensors 只含 embedding/head，两个 [V,H] 矩阵分别随机初始化，可以检测误读权重键。
 def _publish_target(directory: Path, hidden_size: int = 64, vocab_size: int = 128) -> Path:
     """A minimal single-file HF target checkpoint carrying just the keys we read."""
     directory.mkdir(parents=True, exist_ok=True)
@@ -78,6 +79,7 @@ def _publish_target(directory: Path, hidden_size: int = 64, vocab_size: int = 12
     return directory
 
 
+# H=64、V=128 时冻结 head 让可训练集合精确减少 8192 个参数；attention、fc、norm 仍可训练。
 class TestFreezeLmHead(unittest.TestCase):
     def test_freeze_only_detaches_the_head(self):
         model = _build()
@@ -102,6 +104,7 @@ class TestFreezeLmHead(unittest.TestCase):
 
         self.assertEqual(before - trainable(), model.lm_head.weight.numel())
 
+    # 完整词表且隐宽一致，加载后与文件里的 lm_head.weight 逐值核对。
     def test_load_lm_head_copies_the_target_rows(self):
         target = _publish_target(_tmpdir(self) / "target")
         model = _build()
@@ -112,6 +115,7 @@ class TestFreezeLmHead(unittest.TestCase):
             expected = f.get_tensor("lm_head.weight")
         torch.testing.assert_close(model.lm_head.weight, expected)
 
+    # 目标 [128,32] 和草稿 [128,64] 不兼容；加载拒绝截断或补齐隐藏维。
     def test_load_lm_head_rejects_a_shape_mismatch(self):
         target = _publish_target(_tmpdir(self) / "target", hidden_size=32)
         model = _build()
@@ -119,6 +123,7 @@ class TestFreezeLmHead(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "does not match the draft lm_head"):
             model.load_lm_head(str(target))
 
+    # 草稿的 64 行由尚未建立的 t2d 选择，不能先随意复制教师头前 64 行。
     def test_load_lm_head_rejects_a_pruned_vocabulary(self):
         """A pruned head's rows follow t2d, which is not populated until after model init."""
         target = _publish_target(_tmpdir(self) / "target")
@@ -128,12 +133,14 @@ class TestFreezeLmHead(unittest.TestCase):
             model.load_lm_head(str(target))
 
 
+# 两条长度 5 的教师特征，末维取实际模型 fc.in_features，以匹配拼接后的输入。
 def _head_inputs(model, device="cpu"):
     """Aux hidden states shaped for ``project_hidden_states``."""
     width = model.fc.in_features
     return torch.randn(2, 5, width, device=device)
 
 
+# 用 logits 的平方均值反传。head 冻结后 norm/fc 仍收到梯度，另用未冻结 head 做正对照。
 class TestFrozenHeadGradients(unittest.TestCase):
     """The flag assertions above check declarations; these check autograd and the optimizer."""
 
@@ -161,6 +168,7 @@ class TestFrozenHeadGradients(unittest.TestCase):
     @unittest.skipUnless(
         torch.cuda.is_available(), "BF16Optimizer builds fused AdamW, which requires CUDA"
     )
+    # 需要 CUDA fused AdamW；三步后 head 数值精确不变，而且 norm 有变化，排除整张图都未更新。
     def test_optimizer_steps_leave_the_frozen_head_bitwise_unchanged(self):
         model = _build().cuda()
         model.freeze_embedding()
@@ -180,6 +188,7 @@ class TestFrozenHeadGradients(unittest.TestCase):
         self.assertFalse(torch.equal(model.norm.weight, norm_before))
 
 
+# 仅测路径解析，空 model 目录也满足这些断言，未验证 DCP 权重完整性。
 class TestResolveResumeModelDir(unittest.TestCase):
     """Seeding keys off a resolved checkpoint, not off the load_path string.
 
@@ -187,6 +196,7 @@ class TestResolveResumeModelDir(unittest.TestCase):
     "the head will arrive from a checkpoint" would freeze a randomly initialized head.
     """
 
+    # 生成七位补零的路径，例如 step=10 对应 iter_0000010；with_model 控制 model 子目录是否存在。
     def _checkpoint(self, step: int = 10, with_model: bool = True) -> Path:
         root = _tmpdir(self) / "run"
         (root / f"iter_{step:07d}").mkdir(parents=True)
@@ -225,6 +235,7 @@ class TestResolveResumeModelDir(unittest.TestCase):
 
         self.assertEqual(resolved, root / "iter_0000010" / "model")
 
+    # 删掉 tracker 后仍可直接用 ckpt_step=7 定位 model 子目录。
     def test_explicit_step_bypasses_the_tracker(self):
         root = self._checkpoint(step=7)
         (root / "latest_checkpointed_iteration.txt").unlink()
@@ -234,6 +245,7 @@ class TestResolveResumeModelDir(unittest.TestCase):
         self.assertEqual(resolved, root / "iter_0000007" / "model")
 
 
+# 默认关闭冻结；在结构化配置设置 True 后，应保留到 trainer 消费的扁平参数。
 class TestFreezeLmHeadConfig(unittest.TestCase):
     def test_flag_defaults_off_and_reaches_the_flat_args(self):
         config = OmegaConf.structured(Config)

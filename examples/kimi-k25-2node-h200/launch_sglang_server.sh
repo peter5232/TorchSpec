@@ -1,3 +1,5 @@
+# 独立启动SGLang HTTP服务，和TorchSpec内部创建离线Engine的训练入口不同。
+# TP8与多模态/工具解析服务参数用于在线请求；这里没有启动训练器或Mooncake特征供料。
 export SGLANG_DISABLE_CUDNN_CHECK=1
 
 python3 -m sglang.launch_server \

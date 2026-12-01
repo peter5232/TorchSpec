@@ -59,6 +59,7 @@ CE_A, L1_A, CF_A = 0.1, 0.9, 1.0
 ROOT = Path(__file__).resolve().parents[1]
 
 
+# CPU 小型 GQA 草稿 H=64、V=128、两路教师特征；Markov 低秩默认 16，confidence 可同时吃隐藏与前驱特征。
 def _make_dspark_config(
     H=64,
     V=128,
@@ -90,6 +91,7 @@ def _make_dspark_config(
     )
 
 
+# 真实 DSpark 包装，冻结 embedding、块宽 4、每样本 6 锚点；三项权重 CE/L1/confidence 为 0.1/0.9/1.0。
 def _make_dspark_model(
     block_size=4,
     num_anchors=6,
@@ -111,6 +113,7 @@ def _make_dspark_model(
     )
 
 
+# 固定 CPU RNG 产生两条长度 24 的 token 和两份 [2,24,64] 教师层；末层单列给分布目标。一般前 2 token 是 prompt。
 def _batch(B=2, S=24, H=64, V=128, num_target_layers=2, all_masked=False, seed=0):
     g = torch.Generator().manual_seed(seed)
     input_ids = torch.randint(0, V, (B, S), generator=g)
@@ -138,6 +141,7 @@ class TestDSparkConfig(unittest.TestCase):
         self.assertTrue(cfg.enable_confidence_head)
         self.assertFalse(cfg.fc_norm)
 
+    # 读仓库真实 smoke YAML 及草稿配置，确认 7 槽、512 锚点、5 层、256 秩、教师 64 层和 capture 层号一致；不启动该配置。
     def test_ci_config_uses_standard_dspark_shape(self):
         config_path = ROOT / "configs" / "ci" / "vllm_qwen3_8_27b_dspark_2gpu_smoke.yaml"
         config = load_config(str(config_path))
@@ -155,6 +159,7 @@ class TestDSparkConfig(unittest.TestCase):
             draft_config.target_layer_ids,
         )
 
+    # 三份 [2,5,16] 输入尺度为 1/15/20，pre-hook 记录实际 fc 输入 [2,5,48]，按三块切回并逐块对照各自 RMSNorm。
     def test_optional_fc_norm_normalizes_each_target_layer_before_projection(self):
         cfg = _make_dspark_config(H=16, num_target_layers=3, fc_norm=True)
         model = DSparkDraftModel(cfg).to(dtype=torch.float32)
@@ -175,6 +180,7 @@ class TestDSparkConfig(unittest.TestCase):
         for norm, raw, actual in zip(model.fc_norm, hidden_states, normalized_chunks, strict=True):
             torch.testing.assert_close(actual, norm(raw))
 
+    # confidence 接启用的 Markov 特征时，输入宽为 H+R=80；markov_rank=0 且 confidence 关闭时两个头都缺省。
     def test_draft_model_heads(self):
         cfg = _make_dspark_config(H=64, markov_rank=16)
         m = DSparkDraftModel(cfg)
@@ -192,7 +198,10 @@ class TestDSparkConfig(unittest.TestCase):
         self.assertIsNone(m.confidence_head)
 
 
+# 真模型 CPU 计算，用合成教师数据测返回协议、目标和梯度。
+# 骨干调用无 BlockMask 的 SDPA fallback，独立 head 测试不依赖 attention。
 class TestDSparkForward(unittest.TestCase):
+    # 当前返回七项。分量是记录用的 detached (分子,分母)，逐槽指标宽 K；训练用的可加项另返回。
     def test_returns_loss_terms_with_detached_components(self):
         m = _make_dspark_model()
         out = m(**_batch())
@@ -208,6 +217,7 @@ class TestDSparkForward(unittest.TestCase):
         numerator, denominator = loss_terms
         torch.testing.assert_close(loss, numerator / denominator)
 
+    # 三项先分别沿 [B,N,K] 加权求和，再按系数相加并除同一分母；验证日志可还原本地目标。
     def test_internal_loss_identity(self):
         # The reported loss is a purely local ratio now, so the combined loss must
         # equal the alpha-weighted sum of the logged components on every rank —
@@ -224,6 +234,7 @@ class TestDSparkForward(unittest.TestCase):
             torch.allclose(loss, recomputed, atol=1e-4), f"{loss.item()} vs {recomputed.item()}"
         )
 
+    # 全零监督使各分子、记录分母均为 0；loss 由分母下界保护返回 0，不表示聚合方可以直接除零。
     def test_all_masked_is_zero(self):
         m = _make_dspark_model()
         loss, _, _, _, _, comps, _ = m(**_batch(all_masked=True))
@@ -233,6 +244,7 @@ class TestDSparkForward(unittest.TestCase):
             # Zero denominator too, so the trainer's pooling must guard it.
             self.assertAlmostEqual(denominator.item(), 0.0, places=5)
 
+    # DSpark 的 anchor=4、K=4 对应标签 x5…x8，槽 0 也预测新 token。两条长全监督序列检查四槽计数均正。
     def test_next_token_convention_all_slots_supervised(self):
         # Fix 1: every within-block slot predicts a real token (B predictions),
         # unlike DFlash where slot 0 is the masked anchor. With a long fully
@@ -246,6 +258,7 @@ class TestDSparkForward(unittest.TestCase):
             (count_per_position > 0).all(), f"some slot unsupervised: {count_per_position.tolist()}"
         )
 
+    # Markov 输出、confidence 和 context 投影都应接到梯度；embedding 仍保持冻结。
     def test_grad_flow_and_frozen_embedding(self):
         m = _make_dspark_model()
         loss, *_ = m(**_batch(seed=2))
@@ -258,6 +271,7 @@ class TestDSparkForward(unittest.TestCase):
         self.assertIsNotNone(draft.context_proj.weight.grad)
         self.assertIsNone(draft.embed_tokens.weight.grad)  # frozen
 
+    # 关闭 L1 与 confidence 后不需要教师末层，Markov 仍可用真实前驱偏置 CE。
     def test_ce_only_without_target(self):
         # ce-only (l1=0, no confidence) must run without last_hidden_states.
         m = _make_dspark_model(
@@ -272,6 +286,7 @@ class TestDSparkForward(unittest.TestCase):
         self.assertTrue(torch.isfinite(loss))
 
 
+# Markov 将 [2,3,4] 前驱 ID 查成秩 8，再投到词表 50 并逐元素加 [2,3,4,50] logits；confidence 一次线性出每槽一个标量。
 class TestHeadMath(unittest.TestCase):
     def test_vanilla_markov_is_bigram_bias(self):
         torch.manual_seed(0)
@@ -292,6 +307,7 @@ class TestHeadMath(unittest.TestCase):
         self.assertEqual(out.shape, (2, 3, 4))
 
 
+# 真实 predicate 决定 trainer 是否准备教师 norm。任一个启用并带权重的 L1/confidence 项均需要教师分布；只有配置系数没有对应 head 时不需要。
 class TestDSparkTargetHiddenStates(unittest.TestCase):
     """The predicate the trainer reads to decide whether to load the verifier norm."""
 
@@ -355,6 +371,7 @@ K3_ROPE_PARAMETERS = {
 }
 
 
+# K3 版本走 MLA 双来源 KV。配置同时给旧顶层 10000 与嵌套 50000，验证 K3 构造器归一化后使用新的底数。
 def _make_k3_config(H=64, V=128, **over):
     base = dict(
         hidden_size=H,
@@ -400,6 +417,7 @@ def _make_k3_model(block_size=4, num_anchors=6, **cfg_kw):
     )
 
 
+# 规范化会补齐 YaRN 缺省项；显式 rope_scaling 优先于 rope_parameters，两字段在所测 Transformers 版本共享字典对象。
 class TestK3DSparkConfig(unittest.TestCase):
     def test_rope_parameters_normalized_into_rope_scaling(self):
         cfg = _make_k3_config()
@@ -432,6 +450,7 @@ class TestK3DSparkConfig(unittest.TestCase):
 
 
 class TestK3DSparkModel(unittest.TestCase):
+    # 核对发布格式需要的键和几何，不加载公开模型。4 头、Dqk=24、Dv=16、Q/KV 中间秩 32/16，K 压缩另带 8 维共享 rotary。
     def test_mla_layout_matches_published_checkpoint(self):
         m = K3DSparkModel(_make_k3_config())
         sd = m.state_dict()
@@ -458,6 +477,7 @@ class TestK3DSparkModel(unittest.TestCase):
         self.assertEqual(sd["layers.0.self_attn.kv_b_proj.weight"].shape, (4 * (16 + 16), 16))
         self.assertEqual(sd["layers.0.self_attn.o_proj.weight"].shape, (64, 4 * 16))
 
+    # 旋转表只覆盖 8 维 rope，分数缩放却按 Dqk=24 且乘 mscale²；两者不应使用同一个维度。
     def test_yarn_rope_and_softmax_scale(self):
         m = K3DSparkModel(_make_k3_config())
         attn = m.layers[0].self_attn
@@ -467,6 +487,7 @@ class TestK3DSparkModel(unittest.TestCase):
         expected = (mscale * mscale) / math.sqrt(24)
         self.assertAlmostEqual(attn.softmax_scale, expected, places=8)
 
+    # 同配置直接合成 50000 和 10000 的频率表。除了 base 字段，还验证 inv_freq 数值确实取前者。
     def test_yarn_rope_uses_config_theta(self):
         # The shared yarn branch omitted base=, so it silently fell back to 10000
         # and every RoPE-enabled K3 run trained on the wrong rotary frequencies
@@ -490,10 +511,12 @@ class TestK3DSparkModel(unittest.TestCase):
         torch.testing.assert_close(attn.rotary_emb.inv_freq, reference(50000.0).inv_freq)
         self.assertFalse(torch.allclose(attn.rotary_emb.inv_freq, reference(10000.0).inv_freq))
 
+    # 发布布局没有 gate 权重，打开 mla_use_output_gate 时明确报错。
     def test_output_gate_unsupported(self):
         with self.assertRaises(NotImplementedError):
             K3DSparkModel(_make_k3_config(mla_use_output_gate=True))
 
+    # 两层 MLA 草稿通过同一 DSpark wrapper 求三项合成损失，检查 Q 压缩、KV 展开、输出投影和 Markov 的梯度。
     def test_forward_backward_through_dspark_wrapper(self):
         m = _make_k3_model()
         loss, acc, lpp, app, cpp, comps, loss_terms = m(**_batch())
@@ -512,6 +535,7 @@ class TestK3DSparkModel(unittest.TestCase):
         self.assertIsNone(draft.embed_tokens.weight.grad)  # frozen
 
 
+# 对照 Qwen3DSparkModel、DSparkDraftModel 两种 architecture 别名与 K3DSparkModel；DSparkConfig 继承 DFlashConfig，因此训练分派顺序有意义。
 class TestDispatch(unittest.TestCase):
     def test_json_resolves_to_dspark_config(self):
         cfg = AutoDraftModelConfig.from_dict(

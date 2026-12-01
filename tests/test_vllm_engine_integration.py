@@ -30,6 +30,7 @@ import torch
 from transformers import AutoConfig
 
 # ---------------------------------------------------------------------------
+# CLI 脚本需先设置存储连接环境，再建立真实 vLLM 引擎与连接器；保留已有值。pytest 收集并不代表已执行这些命令行步骤。
 # Mooncake env setup (must happen before any vLLM import)
 # ---------------------------------------------------------------------------
 try:
@@ -47,6 +48,8 @@ os.environ.setdefault("MOONCAKE_LOCAL_HOSTNAME", LOCAL_IP)
 os.environ.setdefault("MOONCAKE_MASTER_SERVER", f"{LOCAL_IP}:51135")
 
 
+# 沿用初始化的槽号换算：辅助层编号 +1，追加 N 对应末层执行完、最终 norm 之前的捕获。
+# 返回宽度和层数供调用者解释 T×H 张量。
 def get_aux_layer_ids(model_path: str) -> list[int]:
     """Replicate VllmEngine's aux layer resolution: default Eagle3 layers + final layer.
 
@@ -68,6 +71,8 @@ def get_aux_layer_ids(model_path: str) -> list[int]:
     return aux_ids, cfg.hidden_size, num_layers
 
 
+# 真实 LLM 启用 extract_hidden_states 和 MooncakeHiddenStatesConnector。关闭 prefix cache/CUDA graph，
+# 可选小的 max_num_batched_tokens 让单个 prompt 跨多轮预填充。
 def create_engine(
     model_path: str,
     tp_size: int,
@@ -118,6 +123,7 @@ def create_engine(
     return engine
 
 
+# 首轮引擎的 worker 释放后才用同一批卡建 chunked-prefill 引擎；这里执行真实 engine core shutdown 与 CUDA 清理。
 def shutdown_engine(engine) -> None:
     """Release vLLM worker processes before creating another engine."""
     if engine is None:
@@ -135,6 +141,8 @@ def shutdown_engine(engine) -> None:
     time.sleep(2)
 
 
+# 通过存储客户端按目标形状取真实数据，检查 [T,H_aux]、[T]、[T,H] 再把 CPU 张量存盘。
+# 统计量仅打印，未校验模型准确度或 PP 一致性。
 def fetch_and_dump(
     mooncake_store,
     key: str,
@@ -192,6 +200,7 @@ def fetch_and_dump(
     return tensors
 
 
+# 给 token ID 时比对输入与返回 T；给文本时使用引擎的 prompt_token_ids 长度。请求元数据用来定位存储对象。
 def run_test(
     engine,
     mooncake_store,
@@ -222,6 +231,7 @@ def run_test(
                 f"seq_len mismatch: got {seq_len}, expected {expected_seq_lens[i]}"
             )
 
+        # 本流程是诊断脚本：缺传输参数时仅打印 WARNING 后继续，最终输出成功不能单独证明每条请求都发布。
         if kv_params is None:
             print(f"  WARNING: Request {data_ids[i]}: no kv_transfer_params!")
             continue
@@ -401,6 +411,8 @@ def main():
     )
 
     # Sequences longer than 128 tokens will require multiple prefill chunks.
+    # 用 200 和 400 tokens 超过每轮 128 token 的预算，促使调度切多轮。断言完整序列长度和最终读取的 shape，
+    # 没有直接观察到每个 chunk 的实际边界或发布次数。
     chunked_input_ids = [
         list(range(1, 201)),  # 200 tokens → 2 chunks
         list(range(300, 700)),  # 400 tokens → 4 chunks

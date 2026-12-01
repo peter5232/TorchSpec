@@ -1,3 +1,5 @@
+> **中文阅读入口：Ray actor、资源预留与集群连接。** 从[原理与源码导读](reading-guide/zh/startup-resources-walkthrough.md)建立阅读顺序，再查[配套细节](reading-guide/zh/engine-lifecycle-walkthrough.md)。下文保留原有说明；具体配置和支持边界请对照当前源码。
+
 # Ray Architecture in TorchSpec
 
 TorchSpec uses Ray as its distributed orchestration layer. All GPU workloads (inference, training, mooncake master) run as Ray actors, coordinated by a central controller.

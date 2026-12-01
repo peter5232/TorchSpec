@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# 运行真实教师→Mooncake→训练链，普通模式顺序运行三个算法，PP 模式比较两条短轨迹。
+# 记录有限正 loss 和连续步号证明短链路有输出，不证明长期收敛、服务接受率或吞吐最优。
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -109,6 +111,7 @@ echo "CI_MODEL=${model}"
 echo "CI_MODEL_REVISION=${model_revision}"
 echo "CI_MODEL_SNAPSHOT=${model_snapshot}"
 
+# 每个lane独立日志/cache，额外dotlist在公共参数之后传递；不是复用上一lane的训练模型。
 run_lane() {
   local lane="$1"
   local config="$2"
@@ -215,6 +218,7 @@ PY
   echo "CI_LANE_COMPLETE=${lane}"
 }
 
+# TP/PP各跑一次，再用最差一步相对loss差比较；通过阈值只覆盖这些固定输入和训练步。
 if [[ "${ci_mode}" == "pp_convergence" ]]; then
   run_lane tp "${pp_convergence_config}" "" \
     inference.inference_num_gpus=2 \

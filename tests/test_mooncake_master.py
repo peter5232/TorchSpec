@@ -13,6 +13,8 @@ from torchspec.transfer.mooncake.utils import (
 )
 
 
+# 模拟可执行文件路径选择的优先级：显式构建目录、系统 PATH、仓库缺省输出路径。
+# 路径解析不会运行该二进制。
 class TestResolveMooncakeMasterBin:
     def test_uses_mooncake_build_dir_env(self, monkeypatch):
         monkeypatch.setenv("MOONCAKE_BUILD_DIR", "/custom/build")
@@ -32,6 +34,7 @@ class TestResolveMooncakeMasterBin:
         assert "build/mooncake-store/src/mooncake_master" in result
 
 
+# 测试替换 Popen、文件存在性及部分信号/进程接口。覆盖命令行拼装、早退报错与 actor 内的进程状态判断。
 class TestMooncakeMaster:
     """Tests for the MooncakeMaster class (tested as plain class, no Ray)."""
 
@@ -60,6 +63,7 @@ class TestMooncakeMaster:
         assert "--port=50051" in cmd
         assert "--http_metadata_server_port=8090" in cmd
         assert "--http_metadata_server_host=0.0.0.0" in cmd
+        # 服务端地址由节点 IP 与 RPC 端口拼成；HTTP 元数据端口独立对客户端下发。断言只看启动参数与返回字典。
         assert "--enable_http_metadata_server=true" in cmd
         assert info["master_addr"] == "10.0.0.1:50051"
         assert info["metadata_port"] == 8090
@@ -79,6 +83,7 @@ class TestMooncakeMaster:
             except FileNotFoundError:
                 pass
 
+    # 模拟启动后子进程即退出，要求报显式启动失败；打开 Popen 不等于服务 readiness。
     def test_start_raises_on_process_failure(self):
         actor = MooncakeMaster()
         mock_process = mock.MagicMock()
@@ -102,6 +107,7 @@ class TestMooncakeMaster:
             except RuntimeError as e:
                 assert "failed to start" in str(e)
 
+    # 用 Popen.poll 的结果代表进程状态；死进程和根本未启动都返回 False。这不是 HTTP 探活探针。
     def test_health_check_returns_true_when_running(self):
         actor = MooncakeMaster()
         mock_process = mock.MagicMock()
@@ -138,6 +144,7 @@ class TestMooncakeMaster:
             mock_killpg.assert_called_once_with(12345, mock.ANY)
         mock_process.wait.assert_called_once_with(timeout=5)
 
+    # 模拟 TERM 等待超时后给进程组更强的终止信号，这条用例检验两次调用次数，没有实际杀进程。
     def test_del_kills_on_timeout(self):
         actor = MooncakeMaster()
         mock_process = mock.MagicMock()
@@ -150,6 +157,7 @@ class TestMooncakeMaster:
             assert mock_killpg.call_count == 2  # SIGTERM then SIGKILL
 
 
+# 替换 Ray actor 创建与引用解析，验证启动成功写回地址、元数据端口和 actor 句柄，供 worker 初始化与后续清理。
 class TestLaunchMooncakeMaster:
     def _make_mock_ray_remote(self, mock_actor):
         """Create a mock for ray.remote that yields mock_actor at the end of the chain.
@@ -204,6 +212,7 @@ class TestLaunchMooncakeMaster:
         assert args.mooncake_metadata_port == 8090
         assert args._mooncake_master_actor is mock_actor
 
+    # 没有完整地址配置时用替身提供节点 IP 和选取的端口。只验证参数回填，不实际监听端口。
     def test_auto_resolves_addr_and_port(self):
         args = Namespace()
 
@@ -239,6 +248,7 @@ class TestLaunchMooncakeMaster:
         assert args.mooncake_master_server_address == "10.0.0.1:55000"
         assert args.mooncake_metadata_port == 8500
 
+    # 启动前解析不到可用二进制，或 actor 中的 start 异常时，封装返回 None。两例保留不同失败入口。
     def test_returns_none_when_binary_not_found(self):
         args = Namespace(mooncake_master_server_address="localhost:50051")
 
@@ -285,6 +295,8 @@ class TestLaunchMooncakeMaster:
         assert result is None
 
 
+# 这组真实创建临时 Shell 脚本并启动子进程，用持续 sleep 模拟存活。脚本替代 Mooncake 二进制，没有监听端口。
+# 固定端口用来核对返回地址的拼装，shutdown 实际终止该临时进程，finally 删除脚本。
 class TestMooncakeMasterIntegration:
     """Integration tests using a real subprocess (dummy script)."""
 

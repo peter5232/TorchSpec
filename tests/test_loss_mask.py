@@ -6,6 +6,8 @@ import torch
 from torchspec.models.ops.loss_mask import compute_assistant_loss_mask
 
 
+# 逐 token 搜索完整 header，随后把结束标记前的正文置 1；未找到结束标记时把正文标到序列末尾。
+# 它是易读的扫描基准，_check 同时用手写结果检查参考与生产实现，避免两者有同样的边界错误。
 def _reference_loss_mask(input_ids, assistant_header_ids, end_token_ids):
     """Reference implementation using Python loops for correctness checking."""
     header_len = len(assistant_header_ids)
@@ -44,6 +46,8 @@ def _check(input_ids, header_ids, end_ids, expected):
     assert torch.equal(result, expected_t), f"numba mismatch: {result.tolist()} != {expected}"
 
 
+# 此辅助函数比较 CUDA 输入经生产计算后得到的掩码值，比较前移回 CPU。
+# 现有文件没有调用它，也没有 test_ 命名，不能计入实际 pytest GPU 覆盖。
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
 def _check_gpu(input_ids, header_ids, end_ids, expected):
     ids = torch.tensor(input_ids, dtype=torch.long, device="cuda")
@@ -57,6 +61,7 @@ def _check_gpu(input_ids, header_ids, end_ids, expected):
 # ── Multi-token header, multi-token end ──────────────────────────────
 
 
+# 用 [10, 20] 和 [30, 40] 表示成对控制符，只有两者之间的正文 token 计入监督。
 class TestMultiTokenHeaderMultiTokenEnd:
     H = [10, 20]
     E = [30, 40]
@@ -84,6 +89,7 @@ class TestMultiTokenHeaderMultiTokenEnd:
     def test_header_immediately_followed_by_end(self):
         _check([10, 20, 30, 40], self.H, self.E, [0, 0, 0, 0])
 
+    # 第一轮完整而第二轮被截断：第一轮仍只标正文，末轮则从 header 之后一直标到末尾。
     def test_second_turn_no_end(self):
         _check([10, 20, 1, 30, 40, 10, 20, 2, 3], self.H, self.E, [0, 0, 1, 0, 0, 0, 0, 1, 1])
 
@@ -91,6 +97,7 @@ class TestMultiTokenHeaderMultiTokenEnd:
 # ── Single-token header, single-token end ────────────────────────────
 
 
+# 单 token 控制符检查同一契约，末尾未闭合和空答案仍有单独样例。
 class TestSingleTokenHeaderSingleTokenEnd:
     H = [10]
     E = [30]
@@ -111,6 +118,7 @@ class TestSingleTokenHeaderSingleTokenEnd:
 # ── Mixed: multi-token header + single-token end ────────────────────
 
 
+# header 与 end 长度不同，搜索位置必须分别按各自长度推进。下一组交换哪一端使用多 token。
 class TestMultiTokenHeaderSingleTokenEnd:
     def test_two_turns(self):
         _check([10, 20, 1, 2, 30, 10, 20, 3, 30], [10, 20], [30], [0, 0, 1, 1, 0, 0, 0, 1, 0])
@@ -127,6 +135,7 @@ class TestSingleTokenHeaderMultiTokenEnd:
 # ── Edge cases ───────────────────────────────────────────────────────
 
 
+# 控制符与正文范围独立：恰好是 header、残缺 header、游离结束符、相邻空轮次都不产生额外监督。
 class TestEdgeCases:
     H = [10, 20]
     E = [30, 40]
@@ -138,6 +147,7 @@ class TestEdgeCases:
         _check([10], self.H, [30], [0])
 
     def test_end_tokens_before_any_header(self):
+        # 没有进入助手正文前，完整结束标记也只是上下文，整条只有 token 1 对应掩码 1。
         _check([30, 40, 30, 40, 10, 20, 1, 30, 40], self.H, self.E, [0, 0, 0, 0, 0, 0, 1, 0, 0])
 
     def test_extra_end_tokens_between_turns(self):
@@ -176,6 +186,8 @@ class TestEdgeCases:
 # ── Long context (200k tokens) correctness ───────────────────────────
 
 
+# 随机正文 token 的取值避开控制符，固定种子构造 20 万 token 并逐位置比对扫描基准。
+# 这些是长序列正确性测试，未测复杂度、峰值内存或 GPU 吞吐。
 class TestLongContext:
     H = [128006, 77091, 128007, 271]
     E = [128009]
@@ -216,12 +228,14 @@ class TestLongContext:
         ref = _reference_loss_mask(ids_open, self.H, self.E)
         result = compute_assistant_loss_mask(ids_open, self.H, self.E)
         assert torch.equal(result, ref)
+        # 额外加了未闭合的助手轮，最后 100 个 token 都是正文，避免逐项比较两种实现时同样漏掉尾巴。
         assert result[-100:].sum() == 100
 
 
 # ── last_turn_only ───────────────────────────────────────────────────
 
 
+# 同一逻辑位置可选择所有轮或末轮。多个助手段时把之前正文变为 0，单轮保持正常；末轮若截断仍监督现有正文。
 class TestLastTurnOnly:
     H = [10, 20]
     E = [30, 40]
@@ -247,6 +261,7 @@ class TestLastTurnOnly:
         """Sequence cut mid-response — last turn has no end token."""
         ids = torch.tensor([10, 20, 1, 30, 40, 10, 20, 2, 3], dtype=torch.long)
         result = compute_assistant_loss_mask(ids, self.H, self.E, last_turn_only=True)
+        # 末轮开头两个 header token 仍为 0，前面各轮的正文也清零，只保留最后两项。
         assert result.tolist() == [0, 0, 0, 0, 0, 0, 0, 1, 1]
 
     def test_no_assistant_turns(self):

@@ -1,4 +1,6 @@
 #!/bin/bash
+# 与prefill训练不同，此入口让教师生成completion再构建监督；同时加载teacher与服务用draft。
+# 默认2卡训练+1卡推理；训练中更新draft的节奏由decode YAML控制，不是每次backward自动同步。
 # Train with SglEngine in decode mode (speculative decoding)
 #
 # GPU allocation (default: 3 GPUs total):
@@ -53,6 +55,8 @@ echo "  - Inference GPUs: $INFERENCE_GPUS (SglEngine TP=1, target + draft model)
 echo "Extra args: $*"
 echo "=============================================="
 
+# 末尾 "$@" 作为更晚的dotlist覆盖值传入；脚本前面打印的GPU/配置值可能不是最终生效值。
+# 解析器以CWD处理部分本地路径；本脚本定位ROOT_DIR不等于已经cd到仓库根目录。
 python3 -m torchspec.train_entry \
     --config "$CONFIG_FILE" \
     training.training_num_gpus_per_node="$TRAIN_GPUS" \

@@ -17,6 +17,7 @@ DEVICE = "cuda"
 BLOCK_SIZE = 128
 
 
+# 广播 qi:[Q,1] 与 ki:[1,KV] 手工物化逐元素可见性；这只检查谓词，稀疏块表另测。
 def dense_from_mod(Q_LEN, KV_LEN, mask_mod, batch_idx=0):
     """Materialise a (Q_LEN, KV_LEN) bool grid from a mask_mod or BlockMask."""
     qi = torch.arange(Q_LEN, device=DEVICE).unsqueeze(1)
@@ -27,6 +28,7 @@ def dense_from_mod(Q_LEN, KV_LEN, mask_mod, batch_idx=0):
     return fn(b, h, qi, ki).bool()
 
 
+# 用生产逐 token 规则和 PyTorch 通用 builder 作为块索引构造基准；默认 CUDA 与 128×128 块。
 def reference_block_mask(Q_LEN, KV_LEN, B=1, H=1):
     """create_block_mask using the production simplified mask_mod."""
     return create_block_mask(
@@ -43,6 +45,7 @@ def reference_block_mask(Q_LEN, KV_LEN, B=1, H=1):
 SHAPES = [(256, 256), (256, 768), (256, 1280), (1024, 4096)]
 
 
+# 以 Q=256、KV=768 为例，首轮是因果前缀，两轮后缀分别在 q+256、q+512 提供同槽键。
 class TestBuildEagle3BlockMask(unittest.TestCase):
     """Analytical builder must produce a mask equivalent to create_block_mask."""
 
@@ -53,6 +56,7 @@ class TestBuildEagle3BlockMask(unittest.TestCase):
                 ours = dense_from_mod(Q, KV, build_eagle3_block_mask(Q, KV, device=DEVICE))
                 self.assertTrue(torch.equal(ref, ours))
 
+    # 两份稀疏表进入同一个 flex kernel；BF16 前向检查 shape、无 NaN、最大差 <1e-5。
     def test_forward_matches_reference(self):
         torch.manual_seed(42)
         B, H, D = 1, 4, 64
@@ -67,6 +71,7 @@ class TestBuildEagle3BlockMask(unittest.TestCase):
                 self.assertFalse(ours.isnan().any())
                 self.assertLess((ref - ours).abs().max().item(), 1e-5)
 
+    # 用同 seed 重造 FP32 Q/K/V 输入，各对输出求和反传；分别比较三份梯度，最大差要求 <1e-4。
     def test_backward_gradients_match_reference(self):
         torch.manual_seed(42)
         B, H, D, Q, KV = 1, 4, 64, 256, 768
@@ -85,6 +90,7 @@ class TestBuildEagle3BlockMask(unittest.TestCase):
         for name, gr, go in [("q", gq_r, gq_o), ("k", gk_r, gk_o), ("v", gv_r, gv_o)]:
             self.assertLess((gr - go).abs().max().item(), 1e-4, f"grad mismatch on {name}")
 
+    # 8 个 Q 头共享 2 个 KV 头，H=1 的掩码广播给所有头；这里只检查输出 [1,8,256,64] 和无 NaN。
     def test_gqa_broadcast(self):
         """H=1 mask broadcasts over multi-Q-head GQA without NaN."""
         torch.manual_seed(0)
@@ -97,6 +103,7 @@ class TestBuildEagle3BlockMask(unittest.TestCase):
         self.assertEqual(out.shape, (B, Qh, Q, D))
         self.assertFalse(out.isnan().any())
 
+    # 该输入若物化 [4096,20480] 布尔网格，单份约 80 MiB；解析路径的 CUDA 分配峰值增量要求 <10 MiB。
     def test_memory_is_negligible(self):
         """Original create_block_mask costs ~112 GB at Q=49K; this must stay in MB."""
         Q, KV = 4096, 4096 * 5
@@ -114,6 +121,7 @@ class TestBuildEagle3BlockMask(unittest.TestCase):
         with self.assertRaises(AssertionError):
             build_eagle3_block_mask(256, 384, device=DEVICE)
 
+    # 每一行只读 count 个有效 index，忽略用于对齐的尾部位置，再用集合排除排列顺序的影响。
     def _visited_blocks(self, num, idx):
         """Return set of (row, col) block pairs from a (B,H,rows,W) num/idx pair."""
         rows = num.shape[-1]
@@ -123,6 +131,8 @@ class TestBuildEagle3BlockMask(unittest.TestCase):
                 seen.add((r, idx[0, 0, r, c].item()))
         return seen
 
+    # 分别比较前向和反向方向的 FULL/PARTIAL 集合。首轮严格下三角整块是 FULL，首轮边界和后缀同槽块是 PARTIAL。
+    # 256×128 时一个查询块覆盖两个首轮边界 KV 块；这来自矩形几何，不能套方块索引。
     def test_full_and_partial_blocks_match_create_block_mask(self):
         """Analytical builder must emit the same {full,partial} block split as
         create_block_mask -- this is what FA4 BlockSparseTensorsTorch consumes."""
@@ -164,6 +174,7 @@ class TestBuildEagle3BlockMask(unittest.TestCase):
                     self._visited_blocks(ours.full_q_num_blocks, ours.full_q_indices),
                 )
 
+    # CUDA Flex 实际消费 256×128 的矩形表，对比输出数值，不需要经过 FA4。
     def test_non_square_block_size_forward(self):
         """Q_BS != KV_BS (Blackwell case): output must match reference."""
         torch.manual_seed(123)
@@ -200,6 +211,7 @@ class TestBuildEagle3BlockMask(unittest.TestCase):
                 self.assertLess((ref - ours).abs().max().item(), 1e-5)
 
 
+# 对齐尺寸校验解析索引，短长 64/64 和非整轮 256/384 则校验回退谓词；前向另与通用 builder 比较。
 class TestEagle3BlockMaskDispatcher(unittest.TestCase):
     """Dispatcher picks analytical when shapes align, otherwise falls back."""
 
@@ -245,6 +257,7 @@ class TestEagle3BlockMaskDispatcher(unittest.TestCase):
                 self.assertLess((ref - disp).abs().max().item(), 1e-5)
 
 
+# 生产包装编译纯张量构造器，再包成 BlockMask。逐值检查四组 count/index，共八个张量。
 class TestCompiledTensorBuilder(unittest.TestCase):
     """build_eagle3_block_mask routes through torch.compile -- verify behaviour."""
 
@@ -274,6 +287,8 @@ class TestCompiledTensorBuilder(unittest.TestCase):
                 self.assertTrue(torch.equal(bm.full_q_num_blocks, e_full_q_num))
                 self.assertTrue(torch.equal(bm.full_q_indices, e_full_q_idx))
 
+    # 固定 Q=512，KV 依次变为 1024/1536/2048/2560；比较测试区间 Dynamo unique_graphs 增量，上限是 1。
+    # 这个断言约束这些长度的图数，未测任意形状或运行时延迟。
     def test_dynamic_true_does_not_recompile_across_growing_kv(self):
         """KV_LEN grows by Q_LEN every TTT step; dynamic=True must keep one graph."""
         Q = 512

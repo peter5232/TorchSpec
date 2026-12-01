@@ -1,4 +1,6 @@
 #!/bin/bash
+# 从外部 SGLang 的固定 commit 到已提交 HEAD 生成差异，覆盖仓库内对应 patch。
+# 先拒绝脏工作区，是为了避免以为尚未提交的修复也进了补丁；此脚本不负责应用或测试补丁。
 
 set -e
 
@@ -63,6 +65,7 @@ if [ "$has_uncommitted" = true ]; then
     exit 1
 fi
 
+# 只有固定基线和HEAD的差异进入文件；diffstat前言用于阅读，不代表补丁已对当前上游验证。
 mkdir -p "$SGLANG_PATCH_DIR"
 
 echo "Generating patch from $SGLANG_COMMIT to HEAD..."

@@ -18,6 +18,7 @@ from torchspec.training.data_fetcher import (
 )
 
 
+# 用标准库线程队列模拟需要 put/get 和 None 哨兵的 Ray 队列契约，不覆盖 Ray 序列化、对象存储或多进程等待。
 class MockRayQueue:
     """Mock Ray Queue using stdlib queue."""
 
@@ -41,6 +42,8 @@ class MockTargetOutput:
         return dict(self._tensors)
 
 
+# 接收区可在下一次 get 时覆写。用假 CUDA 张量区分 clone 前后身份，假 current_stream 记录一次同步。
+# 这不执行实际异步复制，断言也只证明同步被调用一次，未直接比对 clone 和 synchronize 的调用顺序。
 def test_clone_fragment_synchronizes_cuda_before_receive_buffer_reuse(monkeypatch):
     clone_stream = MagicMock()
     monkeypatch.setattr(torch.cuda, "current_stream", lambda device: clone_stream)
@@ -64,6 +67,8 @@ def test_clone_fragment_synchronizes_cuda_before_receive_buffer_reuse(monkeypatc
     clone_stream.synchronize.assert_called_once_with()
 
 
+# 用内存字典替代传输客户端；没提前写入的键会按 shape/dtype 合成张量。
+# 因此普通取数测试可核对批形状和 get 数量，但不能验证真实键不存在时的行为。
 class MockMooncakeStore:
     """Mock mooncake store that stores tensors or returns random ones."""
 
@@ -119,15 +124,18 @@ class MockMooncakeStore:
         self, key: str, has_last_hidden_states: bool = False, has_target: bool = True
     ):
         """Remove tensors from store (no-op for mock)."""
+        # 这个替身的删除只清理进程内登记的键，不模拟真实存储的硬钉住、延迟回收或跨进程可见性。
         self._data.pop(key, None)
 
 
+# 样本已有一维 batch 包装 [1,T]，再 stack 成 [B,1,T]。这是本文件的简化 collator，避免把这些断言当作生产 padding 布局。
 def simple_collator(samples: List[Dict]) -> Dict[str, torch.Tensor]:
     """Stack samples into batched tensors."""
     keys = samples[0].keys()
     return {k: torch.stack([s[k] for s in samples]) for k in keys}
 
 
+# 队列中放 TrainSample 描述而非 payload；两个字段各是长度 128 的整数序列，由存储替身在取数时提供。
 def make_sample(idx: int) -> TrainSample:
     return TrainSample(
         mooncake_key=f"sample_{idx}",
@@ -156,6 +164,7 @@ class TestMooncakeDataset:
             assert "labels" in s
             assert s["input_ids"].shape == (1, 128)
 
+    # 先入一个样本，再入 None。迭代器应恰好产出一个样本后终止，哨兵不被当作待获取的键。
     def test_stops_on_none_sentinel(self):
         ray_queue = MockRayQueue()
         store = MockMooncakeStore()
@@ -169,6 +178,7 @@ class TestMooncakeDataset:
 
         assert len(samples) == 1
 
+    # 用常数 2、8、12 区别各层的 BF16 [3,2] 数据，模拟 PP 分别发布逐层片段后的 manifest。
     def test_vllm_pp_manifest_reassembles_layers_after_commit(self):
         ray_queue = MockRayQueue()
         store = MockMooncakeStore()
@@ -231,11 +241,14 @@ class TestMooncakeDataset:
 
         assert len(samples) == 1
         sample = samples[0]
+        # 辅助特征沿最后一维拼成 [3,4]，末层 [3,2] 独立保存，input_ids 沿用原三项。
+        # 每片 get 一次。已提交由预构造元数据给出，没有等待真实跨 stage commit。
         assert torch.equal(sample["hidden_states"][0], torch.cat([layer_2, layer_8], dim=-1))
         assert torch.equal(sample["last_hidden_states"][0], layer_12)
         assert torch.equal(sample["input_ids"][0], input_ids)
         assert store.call_count == 3
 
+    # 没有完成位的逻辑样本不可读，即使已有 base key 文本与 shape，也不应当作普通完整样本。
     def test_vllm_pp_manifest_rejects_uncommitted_sample(self):
         dataset = MooncakeDataset(
             MockRayQueue(),
@@ -286,6 +299,8 @@ class TestMooncakeDataset:
         dataset = MooncakeDataset(ray_queue, store, torch.device("cpu"), min_loss_tokens=4)
         samples = list(dataset)
 
+        # 同一个 batch 的各 rank 必须走相同步数。掩码 sum=2 与 0 均低于 4，清零后仍各产一条，sum=6 的样本仍参与监督。
+        # 这里检查数据层保留计数，真实 FSDP collective 或反向梯度未执行。
         # Count preserved (lockstep): every dispatched sample yields one micro-batch.
         assert len(samples) == 3
         sub, valid, empty = samples
@@ -348,6 +363,8 @@ class TestMooncakeDataset:
             tensors, skipped = dataset._usp_get_sharded_item(neutralized_count=0)
             outputs.append((tensors, skipped))
 
+        # 完整掩码前四项全 0、后四项全 1。测试依次构造两个 SP rank 的本地 shard，断言两边都不跳过，
+        # 即只保留提示词的一侧也进同一个训练 step。无进程组，因此不直接验证通信顺序。
         rank0_tensors, rank0_skipped = outputs[0]
         rank1_tensors, rank1_skipped = outputs[1]
 
@@ -359,6 +376,7 @@ class TestMooncakeDataset:
         assert rank1_tensors["loss_mask"].any()
 
 
+# 检验默认每批 1 条、显式 4 条同批、以及 batch_size=2 时末批只一条仍会交给调用者。
 class TestCreateMooncakeDataloader:
     def test_default_batch_size_is_one(self):
         """Default batch_size=1 yields one sample at a time."""
@@ -431,6 +449,7 @@ class TestCreateMooncakeDataloader:
         assert batches[1]["input_ids"].shape == (1, 1, 128)
 
 
+# 验证包装器把 batch_size 交给真实 dataloader，分别统计三个单样本批和一批四个样本。
 class TestMooncakeDataFetcher:
     def test_default_batch_size_one(self):
         """Default batch_size=1 yields one sample at a time."""
@@ -476,6 +495,7 @@ class TestMooncakeDataFetcher:
         assert fetcher.batch_size == 4
 
 
+# 逐批请求到哨兵结束，对照 get 次数与样本数。一部分模拟延时用于触发等待路径，不用作性能指标。
 class TestSynchronousFetching:
     def test_fetches_samples_synchronously(self):
         """Verify samples are fetched one at a time synchronously."""
@@ -504,6 +524,8 @@ class TestSynchronousFetching:
         assert store.call_count == num_samples
 
 
+# 用本地循环缓存 eval 迭代器的前 N 条。既核对取 3 条的字段，也核对先消费 2 再消费 3 后累计 5。
+# 此处重建取数循环，未调用 trainer 的实际缓存方法或落盘协议。
 class TestCacheEvalSamples:
     """Tests that cache_eval_samples drains individual samples into a flat cache."""
 

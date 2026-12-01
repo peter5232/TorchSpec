@@ -23,6 +23,8 @@ _has_flash_attn = _flash_attn_func is not None
     _has_flash_attn and _has_cute_dsl,
     "flash_attn.cute or cutlass DSL not installed",
 )
+# 同权重对照 CUDA Flex 与 FA4/CuTe，输入 [2,S,1024]、残差宽 512；Q/KV 头数 8/2，使用 BF16。
+# 依赖 CuTe FA 和 CUTLASS DSL，测试真实 GPU kernel。
 class TestFlashAttentionMasked(unittest.TestCase):
     """Compare LlamaFlashAttentionMasked against LlamaFlexAttention.
 
@@ -80,12 +82,14 @@ class TestFlashAttentionMasked(unittest.TestCase):
             with self.subTest(seq_len=seq_len):
                 self._test_forward(seq_len)
 
+    # 用 120/200/400 触发 kernel 长度补齐；缓存保留补齐后的轮宽以维护同槽索引，返回输出裁回 S。
     def test_forward_pass_non_aligned(self):
         """128-snapping pad/slice path: seq_len not a multiple of 128."""
         for seq_len in [120, 200, 400]:
             with self.subTest(seq_len=seq_len):
                 self._test_forward(seq_len)
 
+    # 七轮分别追加 KV，在每一轮比较输出，绝对和相对容差均 0.015。
     def _test_forward(self, seq_len):
         flex_attn, masked_attn = self._make_modules()
         flex_attn.eval()
@@ -127,12 +131,15 @@ class TestFlashAttentionMasked(unittest.TestCase):
             with self.subTest(seq_len=seq_len):
                 self._test_backward(seq_len)
 
+    # 同样的三种非整块长度测反向，覆盖输出裁切后的梯度回传。
     def test_backward_pass_non_aligned(self):
         """128-snapping pad/slice path: gradients correct for non-aligned seq_len."""
         for seq_len in [120, 200, 400]:
             with self.subTest(seq_len=seq_len):
                 self._test_backward(seq_len)
 
+    # 跨轮输出按逐轮移位的 loss mask 取和，再平均七轮做反传；比较的是投影参数梯度。
+    # Q/K 容差较紧，V/O 允许更大差异以容忍 BF16 GQA 的累加顺序。
     def _test_backward(self, seq_len):
         from torchspec.utils.tensor import padding
 
@@ -192,6 +199,7 @@ class TestFlashAttentionMasked(unittest.TestCase):
     _has_flash_attn and _has_cute_dsl,
     "flash_attn.cute or cutlass DSL not installed",
 )
+# 以 Flex 为基准比较 FA4 生产入口；实际块稀疏选路仍取决于 GPU、模式和长度阈值，测试没有强制开关两条 FA4 路径。
 class TestFlashAttentionBlockSparse(unittest.TestCase):
     """Verify block-sparse iteration doesn't change FA4 outputs.
 
@@ -273,11 +281,13 @@ class TestFlashAttentionBlockSparse(unittest.TestCase):
                 msg=f"{msg} fwd mismatch at TTT step {i}",
             )
 
+    # 长度 4096 跑四轮，末轮 KV 有 16384 列；比较按实际后端执行的每轮输出。
     def test_long_sequence_forward(self):
         """Block-sparse at seq_len=4096: verify FA4 matches flex."""
         flex_attn, fa4_attn = self._make_modules()
         self._compare_fwd(flex_attn, fa4_attn, seq_len=4096, msg="Long seq")
 
+    # 同一长序列的四轮输出分别求和；Q/K/V/O 梯度按设定容差对照。
     def test_long_sequence_backward(self):
         """Block-sparse at seq_len=4096: verify gradients match."""
         flex_attn, fa4_attn = self._make_modules()
@@ -317,6 +327,8 @@ class TestFlashAttentionBlockSparse(unittest.TestCase):
                 msg=f"{proj_name} grad mismatch at seq_len=4096",
             )
 
+    # B=2、S=512，第一条全有效，第二条仅前 384 有效。
+    # 第一条完整比较数值，第二条实际仅断言输出无 NaN/Inf，没有比较其有效行数值。
     def test_padding_fwd_nonpadded_positions_match(self):
         """Variable-length batch: non-padded positions should match flex."""
         config = self._make_config()
@@ -370,6 +382,7 @@ class TestFlashAttentionBlockSparse(unittest.TestCase):
         self.assertFalse(torch.isnan(fa4_out[1]).any(), "NaN in FA4 padded output")
         self.assertFalse(torch.isinf(fa4_out[1]).any(), "Inf in FA4 padded output")
 
+    # 额外用 8 个 Q 头和 8 个 KV 头跑 S=256，验证每个 Q 头独占一份 KV 时输出仍与 Flex 一致。
     def test_mha_no_gqa(self):
         """MHA (num_heads == num_kv_heads): block-sparse still correct."""
         flex_attn, fa4_attn = self._make_modules(num_heads=8, num_kv_heads=8)

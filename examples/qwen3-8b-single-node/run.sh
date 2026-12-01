@@ -1,4 +1,7 @@
 #!/bin/bash
+# 通用单节点启动包装：首参数若是存在的文件则作为配置，否则保留给后续CLI覆盖解析。
+# 实际默认可见8卡，但请求2张训练卡+2张推理卡；每引擎2卡、TP=2，因此是一份TP教师而非两个独立副本。
+# 上面的英文布局简介可能与实际参数不同，以最后的 train_entry 参数及其覆盖顺序为准。
 # Train with SGLang/vLLM async inference (multi-GPU version)
 #
 # GPU allocation (default: 4 GPUs total):
@@ -39,6 +42,7 @@ fi
 
 # Derive the tp_size override block from the config's engine type ("sgl" -> "sglang").
 # `|| true` so a config without a literal inference_engine_type line falls back below instead of tripping set -e.
+# 这里grep原始YAML而非OmegaConf合并结果；带引号/插值或CLI切换engine时TP_BLOCK未必同步变化。
 ENGINE_TYPE=$(grep -oE "inference_engine_type:[[:space:]]*[a-zA-Z]+" "$CONFIG_FILE" | awk '{print $2}' || true)
 case "$ENGINE_TYPE" in
     sgl) TP_BLOCK=sglang ;;
@@ -70,6 +74,8 @@ if [[ "$TOTAL_GPUS" -lt $((TRAIN_GPUS + INFERENCE_GPUS)) ]]; then
 fi
 
 # TODO: unify tp_size config across sglang/vllm backends
+# 末尾 "$@" 作为更晚的dotlist覆盖值传入；脚本前面打印的GPU/配置值可能不是最终生效值。
+# 解析器以CWD处理部分本地路径；本脚本定位ROOT_DIR不等于已经cd到仓库根目录。
 python3 -m torchspec.train_entry \
     --config "$CONFIG_FILE" \
     training.training_num_gpus_per_node="$TRAIN_GPUS" \

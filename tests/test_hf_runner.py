@@ -9,6 +9,8 @@ from torchspec.config.mooncake_config import MooncakeConfig
 from torchspec.inference.engine.hf_runner import HFRunner
 
 
+# 替代原生传输类与服务，保留 setup/close 状态，put 给出形状、get 按描述合成零张量。
+# 此测试主要检查存储生命周期，与张量实际 round trip 无关。
 class MockMooncakeStore:
     """Mock mooncake store for testing."""
 
@@ -34,6 +36,7 @@ class MockMooncakeStore:
         }
 
 
+# 真实 HFRunner 接受初始化时配置或显式传参，显式配置优先。两边都缺配置时直接调用存储初始化应报错。
 class TestHFRunnerInitMooncakeStore:
     """Tests for mooncake store initialization in HFRunner."""
 
@@ -93,6 +96,7 @@ class TestHFRunnerInitMooncakeStore:
         except ValueError as e:
             assert "mooncake_config must be provided" in str(e)
 
+    # 替换目标权重加载与 CUDA 设备查询，测试 runner setup 会创建已配置的存储且置就绪。
     def test_setup_initializes_mooncake_store_if_configured(self):
         """Test setup() calls init_mooncake_store when config is provided."""
         mooncake_config = MooncakeConfig(
@@ -117,6 +121,7 @@ class TestHFRunnerInitMooncakeStore:
         assert engine.mooncake_store is not None
         assert engine._initialized
 
+    # 未配置的 setup 仍可结束，保持存储为空。下面已有客户端的正例验证对象身份保留。
     def test_setup_skips_mooncake_if_not_configured(self):
         """Test setup() doesn't init mooncake store when no config."""
         config = HFInferenceConfig(model_path="/fake/path")
@@ -162,11 +167,13 @@ class TestHFRunnerInitMooncakeStore:
 
         engine.shutdown()
 
+        # shutdown 调用已有客户端 close 后清空引用并取消 initialized。fake 客户端不会释放真实内存。
         assert mock_store._closed
         assert engine.mooncake_store is None
         assert not engine._initialized
 
 
+# 检查 schema 保存 master 地址与 hostname，省略配置则为 None，便于 runner 在 setup 决定是否启用。
 class TestHFInferenceConfigMooncakeConfig:
     """Tests for MooncakeConfig in HFInferenceConfig."""
 

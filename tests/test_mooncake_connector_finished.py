@@ -14,6 +14,8 @@ from torchspec.inference.engine.mooncake_hidden_states_connector import (
 )
 
 
+# 直接构造一份小 scheduler 状态：请求 req 有三个 token，隐藏状态用缓存组编号 1，模型抽取四个层号。
+# 不启动 vLLM scheduler，方法调用仍是实际 connector 逻辑。
 def _scheduler_connector() -> MooncakeHiddenStatesConnector:
     connector = MooncakeHiddenStatesConnector.__new__(MooncakeHiddenStatesConnector)
     connector._cache_layer_group_id = 1
@@ -29,6 +31,7 @@ def _scheduler_connector() -> MooncakeHiddenStatesConnector:
     return connector
 
 
+# 结束时返回延迟释放信号，并保存 token 与物理 block 列表。后续工作者取片段前页不能回收给别的请求。
 def test_request_finished_queues_completed_save_and_delays_blocks():
     connector = _scheduler_connector()
     request = SimpleNamespace(request_id="req", prompt_token_ids=[10, 20, 30])
@@ -43,6 +46,7 @@ def test_request_finished_queues_completed_save_and_delays_blocks():
     assert pending.block_ids == [7, 11]
 
 
+# 三个 KV cache group 的 block ID 特意不同，只应选择组 1 的 [7,11] 给 hidden-state 保存使用。
 def test_request_finished_all_groups_selects_hidden_state_group():
     connector = _scheduler_connector()
     request = SimpleNamespace(request_id="req", prompt_token_ids=[10, 20, 30])
@@ -52,6 +56,7 @@ def test_request_finished_all_groups_selects_hidden_state_group():
     assert connector._pending_saves["req"].block_ids == [7, 11]
 
 
+# 本轮待写项移动进 connector metadata，scheduler 本地待办清空。避免同一份请求被下一轮重复提交。
 def test_build_connector_meta_moves_pending_saves_to_worker():
     connector = _scheduler_connector()
     pending = _PendingSave("req", torch.tensor([1, 2]), [3])
@@ -64,11 +69,13 @@ def test_build_connector_meta_moves_pending_saves_to_worker():
     assert connector._pending_saves == {}
 
 
+# 只构造空 connector 测旧 per-layer 回调可返回，当前发布走请求完成后的待办。未运行 vLLM 回调调度。
 def test_save_kv_layer_is_noop_for_latest_vllm_lifecycle():
     connector = MooncakeHiddenStatesConnector.__new__(MooncakeHiddenStatesConnector)
     connector.save_kv_layer("cache_only_layers.93", MagicMock(), MagicMock())
 
 
+# CPU cache 模拟 [页, 本地层索引, 页内 token, 宽度]，选本地位置 0、1 写全局层 2、46 的对象，存储 I/O 替换为参数记录。
 def test_publish_pending_saves_pack_pipeline_fragments(monkeypatch):
     connector = MooncakeHiddenStatesConnector.__new__(MooncakeHiddenStatesConnector)
     connector._block_size = 3
@@ -91,12 +98,14 @@ def test_publish_pending_saves_pack_pipeline_fragments(monkeypatch):
         "req_layer46_hs",
         "req_layer46_ids",
     ]
+    # 一层三 token、每 token 两个值，保存 BF16 特征及独立 int64 ID。此例只核对给出的字段、类型与 ID。
     assert tensors[0].shape == (3, 2)
     assert tensors[0].dtype == torch.bfloat16
     assert tensors[1].tolist() == [10, 20, 30]
     assert tensors[2].dtype == torch.bfloat16
 
 
+# 即使 PP=1，只做 TP 时也按层生成 hs 与 ids 两个键，四层合计八个对象。这不是 TP collective 的实现测试。
 def test_pending_save_tensors_uses_layer_objects_for_tp():
     connector = MooncakeHiddenStatesConnector.__new__(MooncakeHiddenStatesConnector)
     connector._block_size = 3
@@ -140,6 +149,8 @@ def test_publish_pending_saves_splits_at_host_buffer_capacity(monkeypatch):
     connector._publish_pending_saves(pending)
 
     calls = connector._mooncake_store.put_raw_tensors.call_args_list
+    # 每个 hs 3×2×2=12 字节，ids 3×8=24 字节。60 字节缓冲把两请求共 144 字节分成 48、60、36，
+    # 块边界可落在某层 hs 和 ids 中间，所以消费者不能从一个键可见推断所有对象都齐。
     assert len(calls) == 3
     assert calls[0].args[0] == [
         "req0_layer2_hs",
@@ -167,6 +178,7 @@ def test_cache_layer_fragments_preserve_token_order_across_blocks():
         num_tokens=5,
     )
 
+    # 页序 [3,1] 不得按物理编号排序；第 1 页只取 2 个 token。用 stride 的元素数乘元素字节，独立算两个指针及长度。
     element_size = cache.element_size()
     assert ptrs == [
         cache.data_ptr() + (3 * cache.stride(0) + 2 * cache.stride(1)) * element_size,
@@ -175,6 +187,8 @@ def test_cache_layer_fragments_preserve_token_order_across_blocks():
     assert sizes == [3 * 2 * element_size, 2 * 2 * element_size]
 
 
+# 已注册 cache 可以按块段直接给存储层指针。隐藏状态键按每层 [12,8] 字节两段上报，ID 仍以张量另行提交。
+# 真实 RDMA 被替代，CPU 指针只为验证切片规划。
 def test_registered_cache_publish_uses_scatter_put_for_hidden_states():
     connector = MooncakeHiddenStatesConnector.__new__(MooncakeHiddenStatesConnector)
     connector._kv_cache = torch.empty((5, 4, 3, 2), dtype=torch.bfloat16)
@@ -200,6 +214,7 @@ def test_registered_cache_publish_uses_scatter_put_for_hidden_states():
     ]
 
 
+# PP 分支例只选择本地两层；这里用四层确认 TP-only 同样为每层组织两段 scatter put。
 def test_registered_cache_publish_uses_scatter_put_for_tp_hidden_states():
     connector = MooncakeHiddenStatesConnector.__new__(MooncakeHiddenStatesConnector)
     connector._kv_cache = torch.empty((5, 4, 3, 2), dtype=torch.bfloat16)
@@ -223,6 +238,8 @@ def test_registered_cache_publish_uses_scatter_put_for_tp_hidden_states():
     assert all_sizes == [[12, 8], [12, 8], [12, 8], [12, 8]]
 
 
+# 假 CUDA 张量声明 1024 个 BF16 元素，注册参数是地址 4096 与总长 2048 字节。
+# mock 客户端报告成功后设置可直传标志，无硬件注册。
 def test_tp_registers_hidden_state_cache_for_gpu_direct(monkeypatch):
     connector = MooncakeHiddenStatesConnector.__new__(MooncakeHiddenStatesConnector)
     connector._pp_size = 1
@@ -258,6 +275,7 @@ def test_build_connector_meta_includes_layer_manifest_for_tp():
 
     connector.build_connector_meta(scheduler_output)
 
+    # 清单为训练端提供层号、逻辑键和用途；2、46、90 用于拼接辅助特征，93 作为末层单独读取。
     assert connector._req_metadata["req"]["pp_layer_manifest"] == [
         {"layer_id": 2, "mooncake_key": "req_layer2", "role": "hidden_states"},
         {"layer_id": 46, "mooncake_key": "req_layer46", "role": "hidden_states"},
@@ -283,12 +301,16 @@ def test_get_finished_checks_errors_without_drain_before_pipeline_barrier(monkey
 
     finished_sending, finished_receiving = connector.get_finished(set())
 
+    # 生产代码的控制顺序是开始提交、探测现有错误、到达 PP barrier；不强制异步 put 完成。
+    # 两个断言分别约束 PP 完成信号和 flush 未调用，barrier 只是本地替身。
     assert events == ["put", "check", "barrier"]
     connector._mooncake_store.flush.assert_not_called()
     assert finished_sending == {"req"}
     assert finished_receiving is None
 
 
+# 本地提交失败也需先走 PP barrier，再抛原异常，减少同一 group 其他 stage 等不到对端的风险。
+# 测试使用假 group 检查回调，不能证明真实分布式故障时不会挂住。
 def test_get_finished_reaches_barrier_then_propagates_put_failure(monkeypatch):
     connector = MooncakeHiddenStatesConnector.__new__(MooncakeHiddenStatesConnector)
     connector._pp_size = 2
@@ -313,5 +335,6 @@ def test_get_finished_reaches_barrier_then_propagates_put_failure(monkeypatch):
     pp_group.barrier.assert_called_once_with()
 
 
+# 检查 connector 向引擎请求约定的 LBNHC 布局字符串，实际 CUDA cache 分配与布局转换未执行。
 def test_latest_vllm_hidden_state_layout_is_requested():
     assert MooncakeHiddenStatesConnector.get_required_kvcache_layout(MagicMock()) == "LBNHC"

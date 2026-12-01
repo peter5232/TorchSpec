@@ -1,3 +1,5 @@
+# 中文阅读：SGLang decode训练：生成新completion并周期更新服务用draft；speculative_num_steps与ttt_length属于不同执行侧。
+# 配置字段和运行入口见 docs/reading-guide/zh/configuration-catalog.md。
 # Configuration for train_entry.py with SglEngine in decode mode (speculative decoding)
 #
 # This extends the prefill-only SglEngine config to enable EAGLE3 speculative
@@ -13,15 +15,19 @@
 # Usage:
 #   python -m torchspec.train_entry --config configs/train_with_decode/sglang_qwen3_8b.yaml
 
+# 目标模型路径提供教师权重；draft_model_config（若指定）决定学生几何，不是教师配置的别名。
 model:
   target_model_path: Qwen/Qwen3-8B
   trust_remote_code: true
 
+# 这里提供生成用 prompt。训练监督区间由 decode 回包的 prompt/completion 长度重新构造。
 dataset:
   train_data_path: ../../examples/data/sample_conversations.jsonl
   chat_template: qwen
   prompt_key: conversations
 
+# 训练资源、microbatch与累积共同决定完整更新窗口；参数分片策略不改变样本单位。
+# 本文件普通完整窗口：1×2个训练rank × 每rank 2样本 × 累积1 = 4样本；CLI覆盖后应重算。
 training:
   attention_backend: flex_attention
   micro_batch_size: 2
@@ -38,6 +44,7 @@ training:
   ttt_length: 5
   warmup_ratio: 0.0
 
+# SGLang 适配器要求 PP=1，依据每节点分配卡数和 nnodes 计算副本 TP。batch/pool 水位控制供料节奏。
 inference:
   inference_engine_type: sgl
   inference_num_gpus: 1
@@ -51,6 +58,7 @@ inference:
     tp_size: 1
     mem_fraction_static: 0.7
 
+# 生成侧采样/草稿参数；只在decode训练路径使用，周期权重同步不等于每次optimizer.step立即刷新服务。
 decode:
   max_new_tokens: 512
   temperature: 1.0
@@ -62,6 +70,7 @@ decode:
   weight_sync_enabled: true
   weight_sync_interval: 15
 
+# global_segment_size 是客户端贡献给对象池的容量，local_buffer_size 用于接收，host_buffer_size 用于写入 staging。GB 按 1024³ 字节解析。
 mooncake:
   master_server_address: null
   metadata_server: null

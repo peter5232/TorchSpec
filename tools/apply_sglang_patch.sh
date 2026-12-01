@@ -1,4 +1,7 @@
 #!/bin/bash
+# 把已固定版本的 SGLang 源码恢复到基线，再应用 TorchSpec 的采集补丁；不是只读验证命令。
+# 执行会丢弃该外部 checkout 的已跟踪修改，并删除未跟踪文件；不会为旧修改建立备份。
+# 旧 Usage 中的路径参数没有被脚本读取，实际路径来自 sglang_lib.sh 的环境变量。
 
 # Apply the TorchSpec sglang patch onto a local sglang checkout.
 #
@@ -34,6 +37,7 @@ if ! git rev-parse "$SGLANG_COMMIT" > /dev/null 2>&1; then
 fi
 
 echo "Resetting to base commit $SGLANG_COMMIT..."
+# 先恢复tracked文件，再clean未跟踪内容，最后apply；apply失败也不会恢复清理前的工作区。
 git reset --hard "$SGLANG_COMMIT"
 git clean -fd
 

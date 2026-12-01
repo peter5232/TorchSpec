@@ -1,3 +1,5 @@
+> **中文阅读入口：教师特征捕获、层选择与外部后端接口。** 从[原理与源码导读](reading-guide/zh/teacher-inference-walkthrough.md)建立阅读顺序，再查[配套细节](reading-guide/zh/patches-walkthrough.md)。下文保留原有说明；具体配置和支持边界请对照当前源码。
+
 # Capturing Kimi-K3 Hidden States under AttnRes
 
 This is the background you need before touching Kimi-K3 auxiliary hidden-state

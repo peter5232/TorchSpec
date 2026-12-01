@@ -1,3 +1,5 @@
+# 中文阅读：HF教师基线；inference_batch_size=4仍由HFRunner逐样本前向，不意味着四条变长输入被pad为一个教师batch。
+# 配置字段和运行入口见 docs/reading-guide/zh/configuration-catalog.md。
 # Configuration for train_entry.py with HF backend inference
 #
 # GPU allocation:
@@ -9,15 +11,19 @@
 #   python -m torchspec.train_entry --config configs/hf_qwen3_8b.yaml
 #   ./examples/hf-quickstart/run.sh
 
+# 目标模型路径提供教师权重；draft_model_config（若指定）决定学生几何，不是教师配置的别名。
 model:
   target_model_path: Qwen/Qwen3-8B
   trust_remote_code: true
 
+# 读取对话的数据键与模板。普通文本在本地分词和生成监督 mask，attention 可见性由模型决定。
 dataset:
   train_data_path: ../examples/data/sample_conversations.jsonl
   chat_template: qwen
   prompt_key: conversations
 
+# 训练资源、microbatch与累积共同决定完整更新窗口；参数分片策略不改变样本单位。
+# 本文件普通完整窗口：1×2个训练rank × 每rank 2样本 × 累积1 = 4样本；CLI覆盖后应重算。
 training:
   attention_backend: flex_attention
   micro_batch_size: 2
@@ -34,6 +40,7 @@ training:
   ttt_length: 7
   warmup_ratio: 0.015
 
+# 一张教师卡上运行 HFRunner，按输入列表逐条前向。推理批大小控制请求打包。
 inference:
   inference_engine_type: hf
   inference_num_gpus: 1
@@ -43,6 +50,7 @@ inference:
   inference_buffer_threshold: 32
   inference_batch_size: 4
 
+# global_segment_size 是客户端贡献给对象池的容量，local_buffer_size 用于接收，host_buffer_size 用于写入 staging。GB 按 1024³ 字节解析。
 mooncake:
   master_server_address: null
   metadata_server: null

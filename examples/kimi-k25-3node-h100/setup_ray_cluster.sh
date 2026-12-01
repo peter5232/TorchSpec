@@ -1,4 +1,6 @@
 #!/bin/bash
+# 为训练与跨两节点教师提供Ray资源；head/worker是Ray身份，不是SGLang的node_rank。
+# 后端节点rank由推理工厂再次划分；NCCL/Gloo/TP网卡名需要在参与节点上各自有效。
 # Ray cluster setup for Kimi-K2.5 BF16 Eagle3 3-node training
 #
 # Node layout:
@@ -48,6 +50,7 @@ echo "Kimi-K2.5 BF16 3-Node Ray Cluster"
 echo "NODE_ROLE: $NODE_ROLE  LOCAL_IP: $LOCAL_IP"
 echo "=============================================="
 
+# 两种角色都会先ray stop --force，再start；会停止本机已有Ray服务，不会同时重启远端节点。
 case "$NODE_ROLE" in
   head)
     echo "=== Starting Ray HEAD node (training, 8 GPUs, GPU 0-7) ==="

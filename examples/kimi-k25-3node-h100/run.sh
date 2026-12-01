@@ -1,4 +1,6 @@
 #!/bin/bash
+# 假定已有24卡Ray集群：8卡训练，两个推理节点共同承载一份TP16教师。
+# INFERENCE_NODES描述一份教师跨几台机器，不是独立教师副本数量；具体设备位置由placement逻辑决定。
 # Launch torchspec.train_entry for Kimi-K2.5 BF16 Eagle3 3-node training
 #
 # Run this on the head node AFTER the Ray cluster is fully ready.
@@ -59,6 +61,8 @@ if ! ray status &>/dev/null; then
 fi
 
 echo "=== Launching training ==="
+# 末尾 "$@" 作为更晚的dotlist覆盖值传入；脚本前面打印的GPU/配置值可能不是最终生效值。
+# 解析器以CWD处理部分本地路径；本脚本定位ROOT_DIR不等于已经cd到仓库根目录。
 python3 -m torchspec.train_entry \
   --config "$CONFIG_FILE" \
   training.training_num_gpus_per_node="$TRAIN_GPUS" \

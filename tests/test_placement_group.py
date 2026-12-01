@@ -21,6 +21,7 @@ ray_pg_stub = types.ModuleType("ray.util.placement_group")
 ray_sched_stub = types.ModuleType("ray.util.scheduling_strategies")
 
 
+# 将 Ray 远程装饰与 placement group 类型换成轻量本地对象。真实资源预订与 actor 启动均不发生。
 def _remote(*args, **_kwargs):
     if args and len(args) == 1 and callable(args[0]):
         return args[0]
@@ -73,6 +74,7 @@ from torchspec.ray.placement_group import (  # noqa: E402
 )
 
 
+# 以一组默认训练/推理节点与 GPU 计数构造配置，各用例改动自己的拓扑参数，检查纯资源规划。
 def _make_args(**overrides):
     defaults = dict(
         placement_strategy="training_first",
@@ -90,6 +92,7 @@ def _make_args(**overrides):
     return Namespace(**defaults)
 
 
+# 每张 GPU 对应一个 bundle。两份来自第一个节点、第三份来自第二个节点，附加节点 IP 的 0.001 资源约束。
 def test_custom_ip_bundles_add_node_resources():
     bundles, selectors, node_groups = _build_custom_bundles(
         "training",
@@ -107,6 +110,7 @@ def test_custom_ip_bundles_add_node_resources():
     assert node_groups == [0, 0, 1]
 
 
+# 按节点标签时 selectors 与每个 bundle 一一对应；训练和推理的逻辑节点分组仍保持 [0,0,1]。
 def test_custom_label_bundles_add_bundle_label_selectors():
     bundles, selectors, node_groups = _build_custom_bundles(
         "inference",
@@ -141,6 +145,7 @@ def test_custom_bundles_validate_node_count():
         )
 
 
+# 先按用户给出的节点次序，再按同一节点的 GPU ID。不能依据 IP 字符串或异步探测返回顺序直接分配 rank。
 def test_custom_bundle_sort_preserves_user_node_order_then_gpu_id():
     gpu_ids = [
         ("10.0.0.2", 7),
@@ -154,6 +159,7 @@ def test_custom_bundle_sort_preserves_user_node_order_then_gpu_id():
     assert [info[0] for info in sorted_infos] == [3, 1, 2, 0]
 
 
+# 传了自定义节点约束但 strategy 未选 custom，以及约束条数与节点数不符，均应在等待 GPU 前明确拒绝。
 def test_create_placement_groups_requires_custom_strategy_for_custom_fields():
     args = _make_args(training_node_ips=["10.0.0.1"])
 
@@ -212,11 +218,13 @@ def test_create_placement_groups_custom_unified_uses_role_node_order():
     kwargs = create_pg.call_args.kwargs
     assert kwargs["bundles"][0]["node:10.0.0.1"] == 0.001
     assert kwargs["bundles"][2]["node:10.0.0.2"] == 0.001
+    # 统一 placement group 只创建一次，但训练与推理各用自己的 bundle 下标范围。两边局部 GPU 顺序可各从 0 开始。
     assert kwargs["node_group_indices"] == [0, 0, 1, 1]
     assert result["training"] == (fake_pg, [0, 1], [0, 1])
     assert result["inference"] == (fake_pg, [2, 3], [0, 1])
 
 
+# 允许训练占两份 bundle、推理只保留空下标和空 GPU 列表，无需给 CPU 回放占用推理卡。
 def test_create_placement_groups_custom_unified_allows_zero_inference_gpus():
     args = _make_args(
         placement_strategy="custom",
@@ -249,6 +257,7 @@ def test_create_placement_groups_custom_unified_allows_zero_inference_gpus():
     assert result["inference"] == (fake_pg, [], [])
 
 
+# colocate 两角色复用同一个训练拓扑和 GPU bundle 序列，负载大小不能按两套卡数叠加。
 def test_custom_colocate_uses_training_topology_for_inference_constraints():
     args = _make_args(
         placement_strategy="custom",
@@ -280,6 +289,7 @@ def test_custom_colocate_uses_training_topology_for_inference_constraints():
     assert result["inference"] == (fake_pg, list(range(8)), list(range(8)))
 
 
+# 仅推理则训练描述为空；下面逆向例验证训练独占时按训练 GPU 计数分配，不受双角色排序约定影响。
 def test_inference_only_placement_reserves_only_inference_gpus():
     args = _make_args(inference_num_gpus=2)
     fake_pg = MagicMock(name="pg")
@@ -324,6 +334,7 @@ def test_training_only_placement_ignores_role_ordering_strategy():
     assert result["inference"] == (fake_pg, [], [])
 
 
+# 单角色入口不能直接使用双角色 custom 策略，此分支必须报明确配置错误。
 def test_single_role_placement_rejects_custom_strategy():
     args = _make_args(
         inference_engine_type="offline",

@@ -1,3 +1,5 @@
+> **中文阅读入口：离线数据回放与在线消费契约的复用。** 从[原理与源码导读](reading-guide/zh/offline-walkthrough.md)建立阅读顺序，再查[配套细节](reading-guide/zh/system-tests-walkthrough.md)。下文保留原有说明；具体配置和支持边界请对照当前源码。
+
 # Offline Training
 
 Offline training lets you run target-model inference once, save the hidden

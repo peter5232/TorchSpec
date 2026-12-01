@@ -1,4 +1,6 @@
 #!/bin/bash
+# 假定已有16卡Ray集群，启动8卡训练和单节点TP8教师；本脚本不负责逐机器启动Ray。
+# defer_tokenization/多模态及RDMA参数还来自YAML，设备名与权重路径需要符合实际节点。
 # Launch torchspec.train_entry for Kimi-K2.5 BF16 Eagle3 2-node training
 #
 # Run this on the head node AFTER the Ray cluster is fully ready.
@@ -28,6 +30,7 @@ export HF_HOME="${HF_HOME:-$HOME/.cache/huggingface}"
 export TORCHSPEC_LOG_LEVEL=INFO
 
 # Match the Ray temp dir used by setup_ray_cluster.sh so ray.init(address="auto") works
+# 若未显式设RAY_ADDRESS，从约定temp-dir读取集群地址；另一个3节点run示例没有这段自动发现。
 RAY_TEMP_DIR="${RAY_TEMP_DIR:-/tmp/ray_torchspec_kimi25_$(id -u)}"
 if [ -z "${RAY_ADDRESS:-}" ]; then
   _cluster_file="$RAY_TEMP_DIR/ray_current_cluster"
@@ -68,6 +71,8 @@ if ! ray status &>/dev/null; then
 fi
 
 echo "=== Launching training ==="
+# 末尾 "$@" 作为更晚的dotlist覆盖值传入；脚本前面打印的GPU/配置值可能不是最终生效值。
+# 解析器以CWD处理部分本地路径；本脚本定位ROOT_DIR不等于已经cd到仓库根目录。
 python3 -m torchspec.train_entry \
   --config "$CONFIG_FILE" \
   training.training_num_gpus_per_node="$TRAIN_GPUS" \

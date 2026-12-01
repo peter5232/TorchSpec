@@ -13,6 +13,7 @@ def test_flash_attn_fwd_tolerates_trailing_returns():
     the rigid ``out, lse = _flash_attn_fwd(...)`` unpack. The fix unpacks with
     ``out, lse, *_rest`` so trailing returns are tolerated.
     """
+    # 四维输入按 [B,S,H,D]=[1,8,2,8] 排列；替身的 LSE 是 [B,H,S]=[1,2,8]。
     q = torch.randn(1, 8, 2, 8)
     k = torch.randn(1, 8, 2, 8)
     v = torch.randn(1, 8, 2, 8)
@@ -21,6 +22,8 @@ def test_flash_attn_fwd_tolerates_trailing_returns():
         # Mimic CUTE returning a trailing value beyond (out, lse).
         return torch.randn_like(q), torch.randn(1, 2, 8), "extra_return"
 
+    # 绕过 CUTE kernel 和稀疏表构造，只运行自定义 autograd 的 Python forward 包装。
+    # 第三个返回值故意使用字符串，能检查解包容忍尾部返回；shape 断言没有检验真实注意力数值或反传。
     with (
         patch.object(llama3_eagle, "_flash_attn_fwd", fake_fwd),
         patch.object(llama3_eagle, "_get_block_sparse", return_value=None),

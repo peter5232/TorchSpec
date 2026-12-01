@@ -79,12 +79,14 @@ def _tmpdir(test: unittest.TestCase) -> Path:
     return Path(directory.name)
 
 
+# 用不同随机种子建源和接收端，避免加载漏了一项却恰好与初始化相同；目标隐藏宽度都是 64。
 def _build(config_dict, seed):
     torch.manual_seed(seed)
     config = AutoDraftModelConfig.from_dict(dict(config_dict))
     return AutoEagle3DraftModel.from_config(config, torch_dtype=torch.float32)
 
 
+# 真实保存 safetensors，并先用生产导出键映射，模拟发布的命名布局。
 def _publish(model, directory: Path) -> Path:
     """Write *model* out the way ``tools/convert_to_hf.py`` does, under serving key names."""
     directory.mkdir(parents=True, exist_ok=True)
@@ -92,6 +94,8 @@ def _publish(model, directory: Path) -> Path:
     return directory
 
 
+# 用只有 w=[0,0] 的文件测试路径解析，文件、目录、~ 均定位同一个文件。
+# 空目录、不存在路径、bin 后缀应立即失败，避免训练误从随机权重开始。
 class TestResolveInitialDraftCheckpoint(unittest.TestCase):
     def setUp(self):
         self.tmpdir = _tmpdir(self)
@@ -127,6 +131,7 @@ class TestResolveInitialDraftCheckpoint(unittest.TestCase):
             resolve_initial_draft_checkpoint(str(other))
 
 
+# 分别加载 EAGLE3 和 DFlash 的发布键，以及原始训练键；逐键逐值核对参数与 buffer。
 class TestLoadInitialDraftWeights(unittest.TestCase):
     def setUp(self):
         self.tmpdir = _tmpdir(self)
@@ -146,6 +151,7 @@ class TestLoadInitialDraftWeights(unittest.TestCase):
         self.assertEqual(loaded_from, directory / "model.safetensors")
         self._assert_matches(fresh, published)
 
+    # DFlash 发布键 norm/fc 与 EAGLE 内部名同名，加载时需依接收模型还原 final_norm/context_proj。
     def test_loads_a_published_dflash_draft(self):
         # DFlash exports `final_norm` as `norm` and `context_proj` as `fc`, both of which are
         # names an Eagle3 draft uses internally.
@@ -168,6 +174,7 @@ class TestLoadInitialDraftWeights(unittest.TestCase):
 
         self._assert_matches(fresh, published)
 
+    # 普通全词表 EAGLE3 拒绝旧裁剪 checkpoint 中的 d2t/t2d，也不能直接填 64 行 head 到 128 行。
     def test_eagle3_rejects_a_pruned_checkpoint_for_a_full_vocab_draft(self):
         published = _build(_EAGLE3, seed=0)
         published.set_vocab_buffers(*TestVocabMappingGuard._mapping(list(range(0, 128, 2))))
@@ -176,6 +183,7 @@ class TestLoadInitialDraftWeights(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "unexpected=\\['d2t', 't2d'\\]"):
             load_initial_draft_weights(fresh, str(directory))
 
+    # EAGLE4 转换把旧 head 行恢复到 0、2、…、126，奇数行保留接收端初值；post-MLP norm 继承旧末层 norm。
     def test_upgrades_a_pruned_eagle3_draft_to_eagle4(self):
         # q/k/v together are no wider than hidden_size, so the eh_proj factoring is exact.
         small = {**_EAGLE3, "num_attention_heads": 2, "num_key_value_heads": 1, "head_dim": 16}
@@ -198,12 +206,16 @@ class TestLoadInitialDraftWeights(unittest.TestCase):
         head[0::2] = old["lm_head.weight"]
         self.assertTrue(torch.equal(new["lm_head.weight"], head))
         self.assertTrue(torch.equal(new["midlayer.post_mlp_layernorm.weight"], old["norm.weight"]))
+        # Q/K/V 行数为 32+16+16=64，与保留的 H 一致，因此 SVD 因子乘积可重建旧 [64,128] 矩阵。
+        # 这里比较投影矩阵本身，增加的归一化等结构仍可改变模型输出。
         qkv = [f"midlayer.self_attn.{p}_proj.weight" for p in "qkv"]
         torch.testing.assert_close(
             torch.cat([new[k] for k in qkv]) @ new["midlayer.eh_proj.weight"],
             torch.cat([old[k] for k in qkv]),
         )
 
+    # 两个共享专家的合并中间宽度为 2×64=128，恰与旧 dense MLP 匹配。
+    # 路由专家 down 初值全零，因此验证 [2,3,64] 上的 MLP 输出等于旧 MLP。
     def test_upcycles_a_dense_eagle3_draft_to_an_eagle4_moe(self):
         dense = {**_EAGLE3, "draft_vocab_size": 128}
         published = _build(dense, seed=0)
@@ -223,6 +235,7 @@ class TestLoadInitialDraftWeights(unittest.TestCase):
         x = torch.randn(2, 3, 64)
         torch.testing.assert_close(fresh.midlayer.mlp(x), published.midlayer.mlp(x))
 
+    # 测试架构不匹配整体拒绝；紧接着的测试单独删除 lm_head.weight，检查关键单项也不能漏装。
     def test_rejects_a_checkpoint_for_a_different_draft(self):
         published = _build(_DFLASH, seed=0)
         directory = _publish(published, self.tmpdir / "wrong")
@@ -242,6 +255,7 @@ class TestLoadInitialDraftWeights(unittest.TestCase):
             load_initial_draft_weights(_build(_EAGLE3, seed=1), str(directory))
 
 
+# 选中 [3,9,40,77] 时 d2t=[3,8,38,74]。只把末项换 78，形状完全一样却会改变 head 末行的 token 含义。
 class TestVocabMappingGuard(unittest.TestCase):
     """A seeded draft's lm_head rows are ordered by the mapping that produced them."""
 
@@ -280,6 +294,7 @@ class TestVocabMappingGuard(unittest.TestCase):
             draft.set_vocab_buffers(*self._mapping([3, 9, 40, 78]))
         self.assertIn("keep_initial_vocab_mapping", str(caught.exception))
 
+    # 文件恢复的 t2d 已有 False，证明不再是全 True 的占位值；guard 在新对象上仍拒绝替换。
     def test_guard_survives_a_load_from_a_pruned_published_draft(self):
         published = self._pruned_draft()
         published.set_vocab_buffers(*self._mapping([3, 9, 40, 77]))
@@ -293,6 +308,7 @@ class TestVocabMappingGuard(unittest.TestCase):
             fresh.set_vocab_buffers(*self._mapping([3, 9, 40, 78]))
 
 
+# 接收模型已拥有的键优先，未知键只在候选恰好存在时重命名；否则保留未知项给上层严格检查。
 class TestToInternalKeys(unittest.TestCase):
     def test_leaves_a_key_the_model_already_owns_alone(self):
         eagle3_keys = {"norm.weight", "fc.weight", "midlayer.self_attn.q_proj.weight"}
@@ -322,6 +338,8 @@ class TestToInternalKeys(unittest.TestCase):
                 self.assertEqual(sorted(to_internal_keys(exported, keys)), sorted(keys))
 
 
+# 检查初始路径从 YAML 到扁平参数的传递。相对值以启动 CWD 展开，并非 YAML 所在目录。
+# keep_initial_vocab_mapping 需要初始化或恢复路径；此组只验证配置约束，不读取实际权重。
 class TestConfigPlumbing(unittest.TestCase):
     def test_field_defaults_to_none_and_reaches_the_flat_args(self):
         config = OmegaConf.structured(Config)

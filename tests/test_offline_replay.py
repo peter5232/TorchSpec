@@ -32,6 +32,8 @@ def _args(tmp_path, **overrides):
     return Namespace(**values)
 
 
+# 构造 CPU [1,T] token、[1,T,6] 辅助隐藏状态、[1,T,2] 末层，target=None。
+# 离线文件存的是教师特征，生成它们的真实模型不参与本例。
 def _tensors(seq_len=4):
     return {
         "input_ids": torch.arange(seq_len, dtype=torch.int64).unsqueeze(0),
@@ -41,6 +43,7 @@ def _tensors(seq_len=4):
     }
 
 
+# 在临时目录写 train/eval 各一行，分别为 T=4/3 与 RLE 掩码 2,2 / 1,2，后续用真实文件重新打开。
 def _write_dataset(tmp_path):
     args = _args(tmp_path)
     writer = OfflineDataset(tmp_path, create=True, last_hidden_states_prenorm=False)
@@ -60,6 +63,8 @@ def _write_dataset(tmp_path):
     return args, writer
 
 
+# 重复 append 同一 split 的同一 ID 应返回 False，重开后仍只有一条。
+# 单个根 manifest 记录两个 split，载荷字段不允许出现旧 input_ids_cpu 别名。
 def test_offline_dataset_round_trip_and_resume(tmp_path):
     _args_obj, writer = _write_dataset(tmp_path)
 
@@ -83,6 +88,7 @@ def test_offline_dataset_round_trip_and_resume(tmp_path):
     assert "input_ids_cpu" not in record
 
 
+# DFlash 的示例允许没有 last_hidden_states/target。读取后确认必需的输入 ID 与辅助特征仍存在。
 def test_offline_dataset_accepts_dflash_hidden_states_only(tmp_path):
     writer = OfflineDataset(tmp_path, create=True, last_hidden_states_prenorm=False)
     tensors = _tensors()
@@ -101,6 +107,7 @@ def test_offline_dataset_accepts_dflash_hidden_states_only(tmp_path):
     assert "target" not in record
 
 
+# 一个 ID 已在 train 使用就不能再落 eval，因为回放按 ID 寻址。载荷没有 hidden_states 同样报错。
 def test_offline_dataset_rejects_cross_split_ids_and_missing_tensors(tmp_path):
     _args_obj, writer = _write_dataset(tmp_path)
 
@@ -121,6 +128,7 @@ def test_offline_dataset_rejects_cross_split_ids_and_missing_tensors(tmp_path):
         )
 
 
+# 替代实际 Mooncake put/flush，记录请求并用传入张量生成 shape/dtype 元数据。此替身没有传输、注册内存或等待进程。
 class _FakeMooncakeStore:
     def __init__(self):
         self.put_calls = []
@@ -147,6 +155,7 @@ class _FakeMooncakeStore:
         self.flush_count += 1
 
 
+# 直接装入真实 OfflineDataset 与 ID 索引，省略 Ray actor 初始化及日志。generate 仍走生产回放代码。
 def _make_replay_engine(tmp_path, args):
     from torchspec.inference.engine.offline_replay_engine import OfflineReplayEngine
 
@@ -173,9 +182,11 @@ def test_replay_engine_returns_live_engine_contract(tmp_path):
     assert output["metadata"]["source"] == "test"
     assert output["tensor_shapes"]["input_ids"] == (1, 4)
     assert len(engine._mooncake_store.put_calls) == 1
+    # 回放输出沿用 live 引擎的键、元数据和张量描述，并在返回前为本批调用 flush。只记录调用，不能验证跨进程可读。
     assert engine._mooncake_store.flush_count == 1
 
 
+# 没有对应 manifest ID 时必须标出缺失项，不能误读相邻样本或重新推理补数据。
 def test_replay_engine_rejects_unknown_data_id(tmp_path):
     args, _writer = _write_dataset(tmp_path)
     engine = _make_replay_engine(tmp_path, args)
@@ -184,6 +195,8 @@ def test_replay_engine_rejects_unknown_data_id(tmp_path):
         engine.generate(data_id="missing")
 
 
+# 真实保存 actor 方法接收本地队列的 TrainSample，fake store 返回 CPU 张量，fake dataset 记录 append，不写新文件。
+# 断言 ID 保留，消费完成后请求删除数据键。
 def test_saving_actor_consumes_normal_train_sample(tmp_path):
     from torchspec.offline.saving_actor import OfflineSavingActor
     from torchspec.training.data_fetcher import TrainSample
@@ -211,6 +224,8 @@ def test_saving_actor_consumes_normal_train_sample(tmp_path):
     actor.store.remove_eagle3_tensors.assert_called_once()
 
 
+# PP 元数据指向逐层 fragment，普通保存 actor 只会读取整份 base key。
+# 因此遇到 PP 标志直接拒绝，并且不能先读或删除任何键。
 def test_saving_actor_rejects_vllm_pp_sample():
     """PP writes per-layer fragments, never the base key the actor reads."""
     from torchspec.offline.saving_actor import OfflineSavingActor
@@ -243,6 +258,7 @@ def test_saving_actor_rejects_vllm_pp_sample():
     actor.store.remove_eagle3_tensors.assert_not_called()
 
 
+# 用真实 manifest 生成队列项，只需要 data_id、长度和 offline_replay 标记。eval 的 input_ids 仍为空，之后由回放引擎补齐。
 def test_controller_sources_manifest_ids_without_retokenizing(tmp_path):
     args, _writer = _write_dataset(tmp_path)
     args.inference_engine_type = "offline"
@@ -268,6 +284,7 @@ def test_controller_sources_manifest_ids_without_retokenizing(tmp_path):
     assert entry.input_ids is None
 
 
+# 替代对话数据读取，检查 train 使用原配置、eval 使用独立参数和 prompt_key，三条 eval 在 DP=2 中保留两条。
 def test_controller_common_loader_handles_online_train_and_eval(tmp_path):
     from torchspec.controller.training_controller import AsyncTrainingController
 
@@ -299,6 +316,7 @@ def test_controller_common_loader_handles_online_train_and_eval(tmp_path):
     assert eval_args.prompt_key == "eval_prompt"
 
 
+# 抓住被派发的 TrainSample 对象，检查最初 ID 源样本身份仍完整，否则无法把序列定位到离线文件。
 def test_controller_preserves_data_id_in_train_queue(tmp_path):
     from torchspec.controller.training_controller import AsyncTrainingController
     from torchspec.utils.types import InferenceOutput
@@ -325,6 +343,7 @@ def test_controller_preserves_data_id_in_train_queue(tmp_path):
     assert sample.data_id == "source-id"
 
 
+# Ray remote 由替身记录两个 actor 的资源声明，各 1 CPU、0 GPU。这里没有创建 Ray worker。
 def test_factory_creates_cpu_replay_actors(tmp_path):
     args, _writer = _write_dataset(tmp_path)
     args.offline_num_engines = 2
@@ -346,6 +365,8 @@ def test_factory_creates_cpu_replay_actors(tmp_path):
         assert call.kwargs["num_cpus"] == 1
 
 
+# 从真实 CLI 配置入口选 offline。检查固定 ID/掩码的数据路径覆盖了 defer_tokenization 与动态 mask 开关，
+# last_hidden_states_prenorm 留为 None 以交由离线数据元信息确定。
 def test_offline_training_is_selected_by_engine_type(tmp_path):
     from torchspec.config.train_config import config_to_flat_args, load_config
 
@@ -368,6 +389,7 @@ def test_offline_training_is_selected_by_engine_type(tmp_path):
     assert args.dynamic_loss_mask is False
 
 
+# 沿用在线路径的 ray.put 参数形状，但还没有 token 张量，因此 [None] 也封装成输入引用并转发。
 def test_inference_manager_uses_its_normal_input_path_for_offline(tmp_path):
     from torchspec.controller.inference_manager import AsyncInferenceManager
     from torchspec.utils.types import InferenceInput
@@ -390,6 +412,7 @@ def test_inference_manager_uses_its_normal_input_path_for_offline(tmp_path):
     assert inputs["input_ids_ref"] == "input-ref"
 
 
+# USP 训练期待按序列切片的预处理契约，此离线入口没有相应支持。配置加载时明确报错。
 def test_offline_rejects_usp(tmp_path):
     from torchspec.config.train_config import load_config
 
@@ -403,6 +426,7 @@ def test_offline_rejects_usp(tmp_path):
         )
 
 
+# 两个 float32 元素表示 8 字节。Host buffer 和 staging 替身只交付地址与长度，断言异步提交不附带 CUDA 等待事件。
 def test_mooncake_put_accepts_cpu_replay_tensors_without_cuda_events():
     from torchspec.transfer.mooncake.eagle_store import EagleMooncakeStore
 
@@ -420,6 +444,7 @@ def test_mooncake_put_accepts_cpu_replay_tensors_without_cuda_events():
     store._async_put_manager.submit.assert_called_once_with(["key"], [123], [8], 123)
 
 
+# 模拟所在机器有可用 CUDA，但客户端显式在 CPU，真实 setup 不应创建流。Mooncake 原生客户端已替换。
 def test_mooncake_cpu_client_does_not_create_cuda_stream():
     from torchspec.config.mooncake_config import MooncakeConfig
     from torchspec.transfer.mooncake.store import MooncakeHiddenStateStore

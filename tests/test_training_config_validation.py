@@ -22,6 +22,7 @@ from omegaconf import OmegaConf
 from torchspec.config.train_config import Config, load_config
 
 
+# 从真实结构化 schema 构造完整输入，每例只改变被测字段，避免缺少无关字段先触发错误。
 def _resolved_config(micro_batch_size: int):
     """Build a fully-resolved config from the schema defaults + a batch-size override."""
     config = OmegaConf.structured(Config)
@@ -29,6 +30,7 @@ def _resolved_config(micro_batch_size: int):
     return config
 
 
+# 零条每 rank 样本可让分发函数报告成功却没有写入训练队列。此处验证配置入口提前报错，不复现 NCCL 卡住。
 def test_load_config_rejects_zero_micro_batch_size():
     """micro_batch_size=0 must fail at load: empty dispatch -> NCCL hang."""
     base = _resolved_config(micro_batch_size=0)
@@ -43,6 +45,7 @@ def test_load_config_rejects_negative_micro_batch_size():
         load_config(base_config=base)
 
 
+# 正数是成功对照，断言解析结果仍为调用方指定的 2，避免校验器一律拒绝或悄悄替换非法值。
 def test_load_config_accepts_positive_micro_batch_size():
     """Positive control: a valid size loads without raising."""
     base = _resolved_config(micro_batch_size=2)
@@ -50,6 +53,7 @@ def test_load_config_accepts_positive_micro_batch_size():
     assert config.training.micro_batch_size == 2
 
 
+# 直接调用校验函数，区分 validator 本体和 load_config 是否正确接入该校验。
 def test_validate_training_batch_config_raises_on_zero():
     """Directly exercise the module-level validator, not just the load_config wiring."""
     from torchspec.config.train_config import _validate_training_batch_config
@@ -71,6 +75,8 @@ def test_validate_training_batch_config_accepts_positive():
 #     max_grad_norm) and inference_batch_size — PR #171 idiom extended. ---
 
 
+# 下面每对测试分别传 0 与负数并匹配字段名。累积步数、学习率和梯度裁剪上限分别影响整批大小、更新幅度与裁剪。
+# 此处只证明配置被拒绝，任何优化器效果均未在这些测试执行。
 def _resolved_training_config(**overrides):
     """Build a fully-resolved config from the schema defaults + training overrides."""
     config = OmegaConf.structured(Config)
@@ -79,6 +85,7 @@ def _resolved_training_config(**overrides):
     return config
 
 
+# 训练每 rank 的 micro batch 与推理端一次取出多少请求是两个独立计数。以下测试覆盖推理侧的非正数拒绝路径。
 def _resolved_inference_config(inference_batch_size: int):
     """Build a fully-resolved config from the schema defaults + an inference-batch override."""
     config = OmegaConf.structured(Config)

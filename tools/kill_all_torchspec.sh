@@ -1,4 +1,7 @@
 #!/bin/bash
+# 按命令行模式强制终止进程，不按某次训练作业 ID 精确清理，也不保证匹配所有新版 actor。
+# 无参数也会杀匹配的 worker/master；非 rocm 且带任意参数时还会安装 lsof 并尝试杀全部 GPU 使用进程。
+# kill -9 不执行 Python finally 或 checkpoint 保存；这是紧急人工工具，不是正常训练退出协议。
 
 if [ "$1" = "rocm" ]; then
     echo "Running in ROCm mode"

@@ -32,6 +32,8 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+# 以 [1, -2] 的 BF16 权重和两个梯度元素驱动真实 CUDA fused AdamW，保留模型参数与 FP32 master 两份副本。
+# 此文件需要 GPU，和只检查状态字典结构的 CPU 测试互补。
 def _make_optimizer() -> BF16Optimizer:
     model = torch.nn.Linear(
         2,
@@ -62,12 +64,14 @@ def _set_grad(optimizer: BF16Optimizer, first_value: float) -> None:
     )
 
 
+# 先完成一次有效更新，确保 step 和动量张量已存在，否则跳过首次更新也不会暴露错误地推进已有状态。
 def _initialize_adam_state(optimizer: BF16Optimizer) -> None:
     _set_grad(optimizer, 0.5)
     grad_norm = optimizer.step()
     assert torch.isfinite(grad_norm).item()
 
 
+# 对权重与 AdamW 状态逐个克隆，避免快照和原张量别名导致原地修改未被发现。
 def _snapshot(optimizer: BF16Optimizer):
     model_params = [p.detach().clone() for p in optimizer.model_params]
     master_params = [p.detach().clone() for p in optimizer.fp32_params]
@@ -82,6 +86,8 @@ def _snapshot(optimizer: BF16Optimizer):
     return model_params, master_params, states
 
 
+# 跳过更新要求 BF16 权重、FP32 权重、动量与步数逐元素相同，因此容差设为 0。
+# 这组断言的范围限于所保存的优化器数据，不涵盖学习率调度器状态。
 def _assert_snapshot_equal(optimizer: BF16Optimizer, snapshot) -> None:
     model_params, master_params, states = snapshot
     for actual, expected in zip(optimizer.model_params, model_params):
@@ -99,6 +105,7 @@ def _assert_snapshot_equal(optimizer: BF16Optimizer, snapshot) -> None:
                 assert actual == expected
 
 
+# 正常梯度下范数有限，found_inf 应为 0，FP32 参数必须变化。这是非有限分支的成功对照。
 def test_finite_gradient_updates_parameters() -> None:
     optimizer = _make_optimizer()
     master_before = optimizer.fp32_params[0].detach().clone()
@@ -111,6 +118,7 @@ def test_finite_gradient_updates_parameters() -> None:
     assert not torch.equal(optimizer.fp32_params[0], master_before)
 
 
+# NaN、正 Inf、负 Inf 分别进入梯度第一个元素，第二个仍正常。任何一项非有限都使整个更新跳过，且模型梯度被清除。
 @pytest.mark.parametrize(
     "bad_value",
     [float("nan"), float("inf"), float("-inf")],
@@ -136,6 +144,8 @@ def test_remote_nonfinite_signal_skips_local_finite_update() -> None:
     before = _snapshot(optimizer)
     _set_grad(optimizer, 0.5)
 
+    # 用原地写 1 代替来自另一 rank 的 MAX all_reduce，保留 CUDA 上实际优化器处理 found_inf 的逻辑。
+    # 不创建分布式进程组，因此不能证明多 GPU 的 collective 本身按顺序完成。
     def mark_remote_nonfinite(found_inf: torch.Tensor, op) -> None:
         assert op == dist.ReduceOp.MAX
         found_inf.fill_(1.0)
@@ -149,5 +159,6 @@ def test_remote_nonfinite_signal_skips_local_finite_update() -> None:
 
     assert torch.isfinite(grad_norm).item()
     assert optimizer.optimizer.found_inf.item() == 1.0
+    # 本地范数有限仍要遵循全局 found_inf。一次 collective 的约束与完全相同的更新前后快照共同防止局部步进。
     all_reduce.assert_called_once()
     _assert_snapshot_equal(optimizer, before)

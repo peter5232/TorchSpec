@@ -30,6 +30,8 @@ except ImportError:
     standard_flash_attn_func = None
 
 
+# 真实 CUDA FP32；B=2、H=128、8 个 Q 头和 2 个 KV 头，输入 [2,S,256] 投影为 [2,S,128] 输出。
+# S 覆盖 128 到 2048 含非整块长度。两后端复制同一组 Q/K/V/O 参数，缓存各自逐轮构建。
 class TestFlexAttention(unittest.TestCase):
     def setUp(self):
         torch.manual_seed(0)
@@ -56,6 +58,7 @@ class TestFlexAttention(unittest.TestCase):
             with self.subTest(seq_len=seq_len):
                 self._test_forward_pass_comparison_for_seq_len(seq_len)
 
+    # 七轮分别输入标准化随机张量，位置 ID 初值一致。Flex 通过因果加同槽掩码从平坦 KV 中读各轮对应键。
     def _test_forward_pass_comparison_for_seq_len(self, seq_len):
         """Helper method to test forward pass comparison for a specific sequence length."""
         attention = LlamaAttention(self.config).to("cuda").to(self.dtype)
@@ -80,6 +83,7 @@ class TestFlexAttention(unittest.TestCase):
         cache_values = None
         attention_mask = torch.ones(batch_size, seq_len, dtype=self.dtype).to("cuda")
         # Simulate one item in the batch is masked and not taking a full block.
+        # 第二个样本右端置无效。当前 Flex 实现接收但不读取 attention_mask；此处容差比较不能作为任意 padding 掩码支持的证据。
         padding_start_index = seq_len - min(200, seq_len // 3)  # Adjust padding based on seq_len
         attention_mask[1, padding_start_index:] = False
         input_embeds = norm_tensor(
@@ -141,6 +145,7 @@ class TestFlexAttention(unittest.TestCase):
             with self.subTest(seq_len=seq_len):
                 self._test_backward_pass_gradient_comparison_for_seq_len(seq_len)
 
+    # 反传组实际 attention mask 全有效；目标 mask 随轮左移并在右端补零，背后的缓存仍跨轮连图。
     def _test_backward_pass_gradient_comparison_for_seq_len(self, seq_len):
         """Helper method to test backward pass gradient comparison for a specific sequence length."""
         attention = LlamaAttention(self.config).to("cuda").to(self.dtype)
@@ -226,6 +231,7 @@ class TestFlexAttention(unittest.TestCase):
             if not is_last:
                 # Step 5.7: we need to update the loss mask
                 loss_mask = padding(loss_mask, left=False)
+        # 每轮对输出加权后求和，再平均七轮标量；比较 Q/K/V/O 权重梯度，当前组没有输入梯度断言。
         mean_loss = sum(loss_list) / len(loss_list)
         mean_loss_flex = sum(loss_flex_list) / len(loss_flex_list)
         mean_loss.backward()
@@ -240,6 +246,8 @@ class TestFlexAttention(unittest.TestCase):
             )
 
 
+# Q=1024、KV=3072，每块 128，to_dense 展开的是 [1,1,8,24] 的块访问表，包含部分块和整块。
+# 例如块行 1 可查首轮块 0、1，加第二/三轮同块槽 9、17；此矩阵不直接证明块内每个 token 的可见性。
 class TestEagle3FlexMask(unittest.TestCase):
     def test_eagle3_flex_mask(self):
         B = 1
@@ -280,6 +288,7 @@ class TestEagle3FlexMask(unittest.TestCase):
         compile_friendly_flex_attention(query, key_cache, value_cache, block_mask=block_mask)
 
 
+# CUDA BF16，双样本长度 128，第二条有效前缀 96；跑两轮并比较 Q/K/V/O 参数梯度。
 @unittest.skipUnless(standard_flash_attn_func is not None, "flash_attn not installed")
 class TestFlashAttentionCachedPath(unittest.TestCase):
     def test_cached_path_gradients_match_flex_attention(self):
@@ -308,6 +317,7 @@ class TestFlashAttentionCachedPath(unittest.TestCase):
         old_std_mod = llama_mod._std_flash_attn_mod
         llama_mod._std_flash_attn_mod = None
 
+        # 这两个测试替身只替换定长 FA 入口。当前 _FlashCachedMergeFunc 走 varlen 前后向，因此对照仍依赖真实 varlen kernel。
         def _standard_flash_attn_forward_wrapper(*args, **kwargs):
             kwargs.pop("window_size_left", None)
             kwargs.pop("window_size_right", None)
@@ -362,6 +372,7 @@ class TestFlashAttentionCachedPath(unittest.TestCase):
                 )
                 scores = scores.masked_fill(mask, float("-inf"))
 
+            # 这个定长反向替身按 score−LSE 得概率，GQA 中四个 Q 头共享一组 KV，需沿共享组汇总 dK/dV。
             probs = torch.exp(scores - lse.unsqueeze(-1))
             d_v = torch.matmul(probs.transpose(-1, -2), do)
             d_p = torch.matmul(do, vh.transpose(-1, -2))
@@ -445,6 +456,7 @@ class TestFlashAttentionCachedPath(unittest.TestCase):
             llama_mod._std_flash_attn_mod = old_std_mod
 
 
+# 1024×2048 比较编译与 eager 的块级输出；64×128 整体只在一个块内，检查小形状回退仍能构造同样的表。
 class TestCompiledBlockMask(unittest.TestCase):
     """The builder is compiled for speed; it must not change the mask it produces.
 

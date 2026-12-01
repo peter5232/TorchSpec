@@ -29,6 +29,7 @@ from torchspec.models.eagle3 import (
 )
 
 
+# 微型 MLA H=64、4 头，每头 K 为 16 未旋转维+8 RoPE 维、V 宽 16。32 维 KV 压缩和 48 维 Q 压缩都远小于拼接输入 128。
 def _make_config(
     H=64,
     V=256,
@@ -70,6 +71,7 @@ def _make_config(
     return config
 
 
+# 同一草稿包装进真实 Eagle3Model；默认 CPU BF16 + SDPA，CUDA 测例可显式选择 Flex。
 def _make_model(config, length=3, device="cpu", attention_backend="sdpa"):
     draft_model = Eagle3DeepseekV2ForCausalLM(config, attention_backend=attention_backend)
     draft_model = draft_model.to(device=device, dtype=torch.bfloat16)
@@ -82,6 +84,7 @@ def _make_model(config, length=3, device="cpu", attention_backend="sdpa"):
     return model
 
 
+# 教师拼接特征 [B,T,3H] 与用于教师 head 的末层 [B,T,H] 分开合成；attention 全有效，loss 只监督后 3/4。
 def _make_batch(B, T, H, V, device="cpu"):
     input_ids = torch.randint(0, V, (B, T), device=device)
     attention_mask = torch.ones(B, T, dtype=torch.long, device=device)
@@ -98,6 +101,7 @@ def _make_batch(B, T, H, V, device="cpu"):
     }
 
 
+# 直接喂真 backbone 两个 [2,16,64] 张量，返回同宽隐藏，use_cache=False 时 K/V 均为 None。
 class TestForwardShapeNoCache(unittest.TestCase):
     """backbone() without cache returns correct shapes."""
 
@@ -125,6 +129,7 @@ class TestForwardShapeNoCache(unittest.TestCase):
         self.assertIsNone(cv)
 
 
+# 三轮复用长度 8 的输入，缓存独立深度轴逐轮加一。以末轮为例 K [2,4,3,8,24]，V [2,4,3,8,16]。
 class TestForwardShapeWithCache(unittest.TestCase):
     """backbone() with cache returns correct 5D cache shapes."""
 
@@ -170,6 +175,7 @@ class TestForwardShapeWithCache(unittest.TestCase):
             self.assertEqual(cache_values.shape, expected_v_shape, f"step {step}")
 
 
+# 这里只对 backbone 输出求和反传，检查 midlayer 可训练参数有梯度；embedding 冻结且由外部提供输入，head/fc/norm 也不在路径中。
 class TestBackward(unittest.TestCase):
     """All trainable parameters receive gradients."""
 
@@ -213,6 +219,7 @@ class TestBackward(unittest.TestCase):
                 self.assertIsNotNone(param.grad, f"Parameter {name} has no gradient")
 
 
+# q_lora_rank=None 跳过低秩 Q 的压缩与 norm，用单次 q_proj；检查分支模块及 [2,8,64] 输出。
 class TestQLoraNone(unittest.TestCase):
     """q_lora_rank=None uses direct Q projection."""
 
@@ -239,6 +246,7 @@ class TestQLoraNone(unittest.TestCase):
         self.assertEqual(out.shape, (B, T, H))
 
 
+# architecture 字段选择 DeepseekV3Config，再据精确配置类型构建 MLA 草稿，未载入外部 checkpoint。
 class TestConfigDispatch(unittest.TestCase):
     """AutoDraftModelConfig + AutoEagle3DraftModel correctly dispatch to DeepSeek."""
 
@@ -271,6 +279,8 @@ class TestConfigDispatch(unittest.TestCase):
         self.assertIsInstance(model, Eagle3DeepseekV2ForCausalLM)
 
 
+# 基础比例为 1/sqrt(Dqk)，本例是 1/sqrt(16+8)；YaRN 的 128+64 则再乘共享 helper 算出的 mscale²。
+# 这个测试主要检查因子和宽度是否接入 attention scale。
 class TestSoftmaxScale(unittest.TestCase):
     """Softmax scale computation with YaRN mscale."""
 
@@ -304,6 +314,8 @@ class TestSoftmaxScale(unittest.TestCase):
 class TestEagle3ModelTTT(unittest.TestCase):
     """Eagle3Model TTT loop with MLA draft model: Lazy vs Precomputed target."""
 
+    # B=1,S=32、展开三轮，使用同一冻结的草稿 head 作为合成教师 head。
+    # 预计算先生成 [1,35,256] 概率，延迟路径存 [1,35,64] 状态并逐轮评估；因输入与权重相同，可按轮对比损失。
     def _run_both_paths(self, device="cpu"):
         torch.manual_seed(42)
         H, V, B, T, length = 64, 256, 1, 32, 3
@@ -352,6 +364,7 @@ class TestEagle3ModelTTT(unittest.TestCase):
             self.assertTrue(torch.isfinite(loss), f"Loss {i} is not finite: {loss}")
             self.assertGreaterEqual(loss.item(), 0.0, f"Loss {i} is negative: {loss}")
 
+    # CPU 两路径逐轮核对 loss 和 accuracy；CUDA 对照实际只逐轮检查 loss，放宽容差至 1e-3。
     def test_lazy_matches_precomputed_cpu(self):
         plosses_pre, acces_pre, plosses_lazy, acces_lazy = self._run_both_paths("cpu")
         for i, (pre, lazy) in enumerate(zip(plosses_pre, plosses_lazy)):
@@ -384,6 +397,7 @@ class TestEagle3ModelTTT(unittest.TestCase):
             )
 
 
+# 真实 CUDA Flex 检查三轮 loss 有限且非负；与 SDPA 比较时重设 seed 以共享参数初始化，容差 1e-2。
 class TestFlexAttentionTTT(unittest.TestCase):
     """Eagle3Model TTT loop with MLA + flex_attention backend."""
 

@@ -23,6 +23,7 @@ class _ConcreteStore(MooncakeHiddenStateStore):
     pass
 
 
+# 保留 Python 存储封装，注入原生客户端替身并手动设置就绪事件。测试可以瞄准协议而无需安装或启动 Mooncake。
 def _make_store(raw_store, **config_kwargs):
     store = _ConcreteStore(MooncakeConfig(**config_kwargs))
     store._store = raw_store
@@ -31,6 +32,7 @@ def _make_store(raw_store, **config_kwargs):
     return store
 
 
+# 推理侧此钩子只探测已经完成的异步写错误，不应 flush 等待所有请求。消费者之后仍需等待键可见。
 def test_connector_wait_for_save_checks_errors_without_flush():
     connector = object.__new__(MooncakeHiddenStatesConnector)
     connector._mooncake_store = MagicMock()
@@ -41,6 +43,7 @@ def test_connector_wait_for_save_checks_errors_without_flush():
     connector._mooncake_store.flush.assert_not_called()
 
 
+# 验证公开接口触发初始化检查并把键与张量列表原样传给内部方法。两者被分别记录，未验证字节复制或先后顺序。
 def test_eagle_raw_put_validates_then_delegates():
     store = object.__new__(EagleMooncakeStore)
     store._ensure_initialized = MagicMock()
@@ -54,6 +57,8 @@ def test_eagle_raw_put_validates_then_delegates():
     store._put_raw_tensors.assert_called_once_with(keys, tensors)
 
 
+# 把 GPU stream、staging 与同步 put 换成事件记录器。客户端读指针之前必须等同一设备的 copy 完成，否则可能读到旧内容。
+# 事件顺序只验证 Python 调用，无法证明实际 CUDA stream 或 RDMA 完成事件。
 def test_gpu_direct_put_waits_for_staging_before_rdma_read():
     store = object.__new__(EagleMooncakeStore)
     store._gpu_direct_available = True
@@ -74,6 +79,7 @@ def test_gpu_direct_put_waits_for_staging_before_rdma_read():
     assert events == ["staging complete", "rdma put"]
 
 
+# Future 尚未完成时仍保留在 in-flight，检查函数能够返回。该例没有启动真实 put 线程任务。
 def test_async_error_check_does_not_wait_for_running_put():
     manager = AsyncPutManager(MagicMock(), max_workers=1)
     pending = Future()
@@ -86,6 +92,7 @@ def test_async_error_check_does_not_wait_for_running_put():
     manager.shutdown()
 
 
+# 已完成 Future 含异常时抛出原错误，并从 in-flight 移除该项。旁边的代理测试确保 store 只查错误。
 def test_async_error_check_surfaces_completed_failure():
     manager = AsyncPutManager(MagicMock(), max_workers=1)
     failed = Future()
@@ -109,6 +116,7 @@ def test_store_check_async_errors_delegates_without_drain():
     store._async_put_manager.drain.assert_not_called()
 
 
+# 将原生 [1,0,True] 归一成每键布尔值，调用一次批量元数据查询，不逐键读取或搬运张量。
 def test_batch_exists_uses_single_metadata_census():
     raw_store = MagicMock(spec=["batch_is_exist", "is_exist"])
     raw_store.batch_is_exist.return_value = [1, 0, True]
@@ -123,6 +131,7 @@ def test_batch_exists_uses_single_metadata_census():
     raw_store.is_exist.assert_not_called()
 
 
+# 第一次只有 layer0，第二次两键都可见，记录一次 0.01 秒的等待请求。计时替身不产生真实轮询间隔。
 def test_wait_for_keys_retries_metadata_only_until_complete():
     raw_store = MagicMock(spec=["batch_is_exist"])
     raw_store.batch_is_exist.side_effect = [[1, 0], [1, 1]]
@@ -135,6 +144,7 @@ def test_wait_for_keys_retries_metadata_only_until_complete():
     sleep.assert_called_once_with(0.01)
 
 
+# 单调时间从 10.0 到 10.2，超过 0.1 秒预算。错误列出两个还缺的键，帮助区别哪个 PP 片段没有发布。
 def test_wait_for_keys_timeout_names_every_missing_fragment():
     raw_store = MagicMock(spec=["batch_is_exist"])
     raw_store.batch_is_exist.return_value = [1, 0, 0]
@@ -185,12 +195,14 @@ def test_eagle_get_waits_for_all_keys_before_moving_bytes():
             device="cuda",
         )
 
+    # 读取请求的 req_hs 和 req_ids 需先一起等齐，再按相同顺序传给 host buffer 读取。替身只记顺序，未接触字节。
     assert trace == [
         ("wait", ["req_hs", "req_ids"]),
         ("get", ["req_hs", "req_ids"]),
     ]
 
 
+# 四个 2 字节元素从 offset=4 处复制，返回 8 字节并请求 non_blocking。fake Storage/Tensor 只记录参数，不创建 pinned memory 或 CUDA 任务。
 def test_host_buffer_copy_is_non_blocking():
     copied = {}
 
@@ -224,6 +236,7 @@ def test_host_buffer_copy_is_non_blocking():
     assert copied["non_blocking"] is True
 
 
+# 每个对象可由几个不连续缓冲段拼成：layer2 两段 64+32、layer46 一段 96 字节。真实封装必须保留指针顺序与副本配置。
 def test_registered_multi_buffer_put_delegates_with_replicate_config():
     raw_store = MagicMock(spec=["batch_put_from_multi_buffers", "batch_remove"])
     raw_store.batch_put_from_multi_buffers.return_value = [0, 0]
@@ -244,6 +257,7 @@ def test_registered_multi_buffer_put_delegates_with_replicate_config():
     )
 
 
+# 注入状态 [0,-600]，期望先成功的键也一起强制清理，并报告失败键和错误码。这只验证补偿调用，未证明远端实际释放。
 def test_registered_multi_buffer_put_cleans_partial_failure():
     raw_store = MagicMock(spec=["batch_put_from_multi_buffers", "batch_remove"])
     raw_store.batch_put_from_multi_buffers.return_value = [0, -600]

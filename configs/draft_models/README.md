@@ -1,3 +1,5 @@
+> **中文阅读入口：草稿结构 JSON 的维度、层选择与算法差异。** 从[原理与源码导读](../../docs/reading-guide/zh/configuration-catalog.md)建立阅读顺序，再查[配套细节](../../docs/reading-guide/zh/model-routing-walkthrough.md)。下文保留原有说明；具体配置和支持边界请对照当前源码。
+
 # Draft Model Configs
 
 Architecture configurations for speculative draft models. These define the model structure (hidden size, number of layers, attention heads, vocabulary size, etc.) used to initialize the draft model before training.

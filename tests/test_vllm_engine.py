@@ -33,6 +33,7 @@ import pytest
 import torch
 
 
+# 临时提供 mooncake 与 mooncake.store 模块，只让 Python 封装可导入；分布式存储实现被替代，不会建立服务连接。
 @pytest.fixture(autouse=True)
 def _stub_mooncake_extension(monkeypatch):
     """Keep these unit tests independent of the native Mooncake extension."""
@@ -66,6 +67,7 @@ def _import_connector_utils():
 # =============================================================================
 
 
+# 数字字母下划线保留，其他符号换下划线，数字开头加 k，并保留空字符串。不同原键可映射到相同结果，该组未测并发键唯一性。
 class TestSanitizeMooncakeKey:
     """Unit tests for _sanitize_mooncake_key pure function."""
 
@@ -113,6 +115,8 @@ def test_connector_assigns_each_layer_to_one_pp_rank(monkeypatch, pp_rank, expec
     connector.num_hidden_states = 4
     monkeypatch.setattr(connector, "_get_pp_rank", lambda: pp_rank)
 
+    # 93 层分到四个 PP stage，捕获槽 [2,46,90,93] 的结果用位置号 [0]、[1]、[]、[2,3] 表示。
+    # 中间 stage 无待写层也属合法，最终 pre-norm 槽归最后 stage。只替换本地 PP rank，不建立通信组。
     assert connector._local_layer_positions() == expected_positions
 
 
@@ -121,6 +125,7 @@ def test_connector_assigns_each_layer_to_one_pp_rank(monkeypatch, pp_rank, expec
 # =============================================================================
 
 
+# 给 RequestOutput 替身设置请求 ID、token 列表及 kv_transfer_params，模拟引擎只返回描述信息而非张量本体。
 def _make_mock_output(request_id: str, prompt_token_ids: list[int], kv_transfer_params=None):
     """Create a mock vLLM RequestOutput with kv_transfer_params."""
     out = MagicMock()
@@ -130,6 +135,7 @@ def _make_mock_output(request_id: str, prompt_token_ids: list[int], kv_transfer_
     return out
 
 
+# 跳过模型加载和引擎构造，仅用假 LLM 提供 generate。下面测试的是 VllmEngine 包装层如何接收输入并整理结果。
 def _build_engine_with_mock_vllm():
     """Build a VllmEngine whose _engine is a mock vLLM LLM.
 
@@ -155,9 +161,12 @@ def _build_engine_with_mock_vllm():
     return engine, mock_llm
 
 
+# 输入可以是预分词 ID 或 prompt 字符串。预分词分支核对样本 ID、Mooncake 键、shape 与 token 列表，
+# 文本分支使用模拟响应里的 prompt token；两个分支都没有前向或实际写入。
 class TestGenerateWithExtractHiddenStates:
     """Test that generate() reads kv_transfer_params from outputs."""
 
+    # 两条请求分别有 3 与 4 个 token。首条的 [3,8192] 来自假 connector 元数据，是透传验证而非特征宽度计算。
     def test_input_ids_path_returns_mooncake_metadata(self):
         ids_a = torch.tensor([10, 20, 30])
         ids_b = torch.tensor([40, 50, 60, 70])
@@ -203,6 +212,7 @@ class TestGenerateWithExtractHiddenStates:
         # No collective_rpc calls should be made
         mock_llm.collective_rpc.assert_not_called()
 
+    # 把 tokenization 留给引擎；返回中的逐请求 token 列表仍需下传给训练，以便构造或对照损失掩码。
     def test_formatted_prompts_path(self):
         prompt_tokens_a = [10, 20, 30, 40, 50]
         prompt_tokens_b = [60, 70, 80]
@@ -242,6 +252,7 @@ class TestGenerateWithExtractHiddenStates:
         assert results[0]["input_ids_list"] == prompt_tokens_a
         assert results[1]["input_ids_list"] == prompt_tokens_b
 
+    # 底层响应中缺少 kv_transfer_params 时，不构造没有存储描述的可训练结果。该 mock 只测包装器如何处理缺失数据。
     def test_missing_kv_transfer_params_skips_result(self):
         engine, mock_llm = _build_engine_with_mock_vllm()
 
@@ -256,6 +267,7 @@ class TestGenerateWithExtractHiddenStates:
 
         assert len(results) == 0
 
+    # 将压缩字符串 "0,3" 原样交回训练端。这里没有解包验证标签位，也未重算训练损失。
     def test_packed_loss_mask_passed_through(self):
         engine, mock_llm = _build_engine_with_mock_vllm()
 
@@ -280,6 +292,7 @@ class TestGenerateWithExtractHiddenStates:
         assert len(results) == 1
         assert results[0]["packed_loss_mask"] == "0,3"
 
+    # 如果 connector 元数据没提供 input_ids_list，退回 RequestOutput 中的实际 prompt_token_ids。
     def test_fallback_input_ids_from_prompt_token_ids(self):
         """When kv_transfer_params has no input_ids_list, fall back to prompt_token_ids."""
         engine, mock_llm = _build_engine_with_mock_vllm()
@@ -343,12 +356,16 @@ class TestGenerateWithExtractHiddenStates:
             formatted_prompts=["test"],
         )[0]
 
+        # 逐层 manifest 从传输响应映射为训练端所需的 vllm_pp_complete 与清单字段。此例按构造的成功回复检查元数据，
+        # 没有人为制造未提交或写失败的请求，无法据此验证远端各键已经可读。
         assert result["metadata"] == {
             "vllm_pp_complete": True,
             "vllm_pp_layer_manifest": manifest,
         }
 
 
+# 以假 engine core 与监控线程代表主节点和无 LLM 的 follower。
+# 检查主节点调用 engine core shutdown；follower 交给 executor 清理并 join 线程；GPU 和子进程均未启动。
 class TestVllmEngineShutdown:
     def test_shutdown_uses_engine_core_when_available(self, monkeypatch):
         try:
@@ -407,6 +424,7 @@ class TestVllmEngineShutdown:
         assert engine.health_check() is False
 
 
+# connector 可以在无模型时拒绝缺配置或非法层布局。只核对指定写入 rank 的分支和捕获编号，非写入 rank 不重复接入存储。
 class TestConnectorFailClosed:
     """Dropping a sample is invisible downstream, so the writer must not skip."""
 
@@ -453,6 +471,8 @@ class TestConnectorFailClosed:
         with pytest.raises(ValueError, match="Final aux layer id"):
             connector._check_layer_layout()
 
+    # [2,18,33,36] 末项恰是 36 层模型最后一层执行之后、最终 norm 之前的槽。
+    # 其它例拒绝缺末槽、逆序、重复和空列表，避免训练拼接依赖 PP 的划分。
     def test_layer_layout_accepts_appended_final_slot(self):
         connector = self._connector()
         connector._layer_ids = [2, 18, 33, 36]
@@ -480,6 +500,8 @@ class TestConnectorFailClosed:
             connector._check_layer_layout()
 
 
+# PP=1 时无需每 stage 都具备辅助状态返回协议。PP>1 时只校验当前架构声明是否允许启动，
+# Qwen3、Qwen3.5 条件生成及 Kimi K3 是成功样例，Llama 或缺架构声明报错。无实际模型加载。
 class TestPerStageCaptureGate:
     """vllm_pp_size > 1 needs a target that emits aux states on every stage."""
 
@@ -507,6 +529,7 @@ class TestPerStageCaptureGate:
             self._check(2, None)
 
 
+# 节点数乘每节点卡数求 world size。4×4=16，按 4 段分出 TP=4；改成 PP=3 不整除，应提前拒绝。
 class TestVllmParallelSizes:
     def test_tp4_pp4_uses_all_16_gpus(self):
         from torchspec.inference.engine.vllm_engine import VllmEngine
@@ -535,6 +558,7 @@ class TestAuxLayerIdResolution:
     ``last_hidden_states`` for target logit computation.
     """
 
+    # 用假的 AutoConfig 和默认层列表，替换 _init_engine 与隐藏宽度查询，保留实际 vLLM 初始化中的槽号转换。
     @staticmethod
     def _run_init(
         monkeypatch,
@@ -601,6 +625,7 @@ class TestAuxLayerIdResolution:
         input to the last layer."""
         result = self._run_init(monkeypatch, num_hidden_layers=36)
         # Default ids = [1, 17, 32] -> +1 -> [2, 18, 33] -> append 36
+        # TorchSpec 的编号 1、17、32 表示这些模型层执行完，vLLM 捕获槽编号加 1；36 对应全模型末层输出，35 仍在最后一层之前。
         assert result == [2, 18, 33, 36]
         assert 35 not in result, (
             "Final id 35 means we captured the input to the last layer "
@@ -608,6 +633,7 @@ class TestAuxLayerIdResolution:
             "last_hidden_states required for target logit computation."
         )
 
+    # 35 是合法的最后模型层，转换成 36 后不重复追加。越界输入 100 被滤掉但仍保留末槽。
     def test_user_passing_final_post_layer_is_kept_not_silently_dropped(self, monkeypatch):
         """If the user passes the final post-layer (num_hidden_layers - 1)
         explicitly, the filter must keep it (mapping to num_hidden_layers
@@ -622,6 +648,7 @@ class TestAuxLayerIdResolution:
         result = self._run_init(monkeypatch, num_hidden_layers=36, aux_layers=[100])
         assert result == [36]
 
+    # 自定义中间层 10 也使用统一的 +1，预期清单为 [11,36]。
     def test_mid_layer_id_shifted_by_one(self, monkeypatch):
         """Sanity: a mid-layer post-layer id N maps to vllm capture index N+1."""
         result = self._run_init(monkeypatch, num_hidden_layers=36, aux_layers=[10])
@@ -636,6 +663,8 @@ class TestAuxLayerIdResolution:
 class TestMetadataContract:
     """Verify the result dict from generate() matches what the training pipeline expects."""
 
+    # 构造 T=10、每层宽度 4096、一个训练辅助层和一个末层的 connector 响应。
+    # 这些 shape/dtype 由替身预先填好，因此检查出参形式与透传，不能证明实际特征的拼接内容。
     def _generate_with_full_metadata(self):
         """Helper: run generate() with connector-style kv_transfer_params
         that mirror what MooncakeHiddenStatesConnector.request_finished returns.
@@ -685,6 +714,7 @@ class TestMetadataContract:
         assert "seq_len" in result
         assert "input_ids_list" in result
 
+    # [10,4096] 辅助特征和 [10,4096] 末层分开，ID 为 [10]。真实训练读取这些描述创建目标缓冲区。
     def test_tensor_shapes_has_all_three_tensors(self):
         """TrainSample needs hidden_states, input_ids, and last_hidden_states."""
         result, seq_len, hidden_size, num_training_layers = self._generate_with_full_metadata()
@@ -698,6 +728,7 @@ class TestMetadataContract:
         assert shapes["input_ids"] == (seq_len,)
         assert shapes["last_hidden_states"] == (seq_len, hidden_size)
 
+    # 元数据 dtypes 以字符串通过，和真实张量上的 torch.dtype 类型有区别。
     def test_tensor_dtypes_are_strings(self):
         """Connector returns string dtypes for Mooncake store deserialization."""
         result, *_ = self._generate_with_full_metadata()
@@ -728,6 +759,7 @@ class TestMetadataContract:
 
         assert hs_shape[1] == num_training_layers * hidden_size
         assert lhs_shape[1] == hidden_size
+        # 前两条宽度断言有约束力。这个表达式尾部含 or True，任何形状都可通过这一行，不能用它证明额外的宽度关系。
         assert hs_shape[1] + lhs_shape[1] != (num_training_layers + 1) * hidden_size or True
 
 
@@ -736,6 +768,7 @@ class TestMetadataContract:
 # =============================================================================
 
 
+# 兼容每行 image/video 的单对象或列表返回。下载函数被替换成带 URL 的哨兵，只有适配逻辑真实，未解码任何媒体。
 class TestToVllmMultiModalData:
     """Unit tests for _to_vllm_multi_modal_data static helper.
 
@@ -798,6 +831,7 @@ class TestToVllmMultiModalData:
     def test_all_empty_returns_none(self):
         assert self._adapter()({"images": [], "videos": []}) is None
 
+    # 已加载的媒体可直接传入；对象替身用来检验不会把它误作 URL 再下载。
     def test_non_string_items_passed_through(self):
         """Pre-loaded PIL images (non-str) should not be re-fetched."""
         pil_sentinel = object()
@@ -816,6 +850,8 @@ def _patch_vllm_fetch(monkeypatch):
     monkeypatch.setitem(sys.modules, "vllm.multimodal.utils", fake_module)
 
 
+# 真实 _build_prompts 将每行转换成 prompt 字符串或 prompt_token_ids，并按原位置添加非空 multi_modal_data。
+# 媒体下载仍通过替身；缺少媒体的行保持普通 prompt，输入数量不匹配报错。
 class TestBuildPrompts:
     """Tests for per-request prompt dict assembly including multimodal data."""
 
@@ -910,6 +946,8 @@ class TestBuildPrompts:
             )
 
 
+# 端到端覆盖引擎包装器到 LLM 调用参数，底层 LLM 和媒体读取都是替身。
+# 分别给文本、预分词 IDs 和无媒体行，验证调用中 multi_modal_data 的有无及对应内容。
 class TestGenerateWithMultimodal:
     """End-to-end generate() tests verifying multimodal prompts reach vLLM."""
 
@@ -996,6 +1034,8 @@ class TestGenerateWithMultimodal:
         prompts_sent = mock_llm.generate.call_args[0][0]
         assert "multi_modal_data" not in prompts_sent[0]
 
+    # 模型端可能扩展媒体占位，因此正常出参应携带引擎给出的最终 token 列表。
+    # 该例两个响应字段提供相同列表，能验证返回值但无法单独分辨优先采用哪一字段。
     def test_defer_tokenization_input_ids_preserved_with_mm(self):
         """input_ids_list from kv_transfer_params is still the source of truth
         even when multimodal data is attached to the request."""
@@ -1055,6 +1095,8 @@ _KIMI_SAMPLE_PATH = os.path.join(
 )
 
 
+# 下方专门用简化的本地复制逻辑读取真实示例 JSONL。它能检查样例格式与媒体 URL 是否符合假定协议，
+# 不能替代上方调用生产适配器的测试，也没有读取实际图片或视频。
 def _inline_extract_media_urls(messages):
     """Standalone copy of extract_media_urls (avoids heavy torchspec imports)."""
     images = []
@@ -1088,6 +1130,7 @@ def _inline_extract_media_urls(messages):
     return {"images": images or None, "videos": videos or None}
 
 
+# 只将一条 URL 展开为单对象、多个保持列表；这里的对象仍是字符串，不调用生产媒体下载器。
 def _inline_to_vllm_mm(mm_input):
     """Standalone copy of _to_vllm_multi_modal_data."""
     if not mm_input:
@@ -1106,6 +1149,7 @@ class TestKimiSampleMultimodalPipeline:
     """Verify sample_kimi_k25_conversations.jsonl flows correctly through
     extract_media_urls -> _to_vllm_multi_modal_data -> _build_prompts."""
 
+    # 从仓库样例逐行读 JSON，文件缺失会跳过。混合文本/媒体批的断言针对下面内联拼装，不能用来证明生产函数相同。
     @pytest.fixture()
     def kimi_samples(self):
         if not os.path.exists(_KIMI_SAMPLE_PATH):

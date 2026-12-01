@@ -32,6 +32,7 @@ from torchspec.models.ops.loss import (
 )
 
 
+# 用 eager PyTorch 显式重算 RMSNorm、线性和软标签 CE。均方与 log_softmax 用 FP32，归一化中间值先回到输入精度再乘权重。
 def _reference_forward_kl_loss(hs_flat, target_p_flat, norm_weight, lm_head_weight, norm_eps):
     """Pure-Python reference (no torch.compile) for validation."""
     hs_f32 = hs_flat.float()
@@ -46,6 +47,7 @@ def _reference_forward_kl_loss(hs_flat, target_p_flat, norm_weight, lm_head_weig
     return loss, acc
 
 
+# 为每行求 alpha=Σ min(真实教师保留概率,q)，再对各行的 −log(alpha) 求均值。
 def _reference_lk_alpha_loss(
     hs_flat, target_p_flat, norm_weight, lm_head_weight, norm_eps, coverage_flat=None
 ):
@@ -73,6 +75,8 @@ def _reference_lk_alpha_loss(
     return loss, acc, alpha.mean()
 
 
+# 用覆盖率恢复教师原始保留质量供 alpha 和子词表 TV；KL 继续用归一化教师。
+# lambda 是这一批有效行共用的 exp(−eta×mean_alpha)，detach 后 KL/TV 仍对 q 求导。
 def _reference_lk_lambda_loss(
     hs_flat,
     target_p_flat,
@@ -116,6 +120,7 @@ def _reference_lk_lambda_loss(
     return loss, acc, alpha.mean()
 
 
+# 小型 Llama 草稿默认 H=128、V=256，4 个查询头共享 2 个 KV 头；可另设裁剪输出宽度。
 def _make_config(H=128, V=256, draft_V=None, num_heads=4, num_kv_heads=2):
     config = LlamaConfig(
         hidden_size=H,
@@ -155,6 +160,7 @@ def _make_model(
     return model
 
 
+# 辅助特征 [B,T,3H] 与教师末层 [B,T,H] 由不同随机张量构造，loss 只监督后 3/4，attention 全有效。
 def _make_batch(B, T, H, V, device="cpu"):
     input_ids = torch.randint(0, V, (B, T), device=device)
     attention_mask = torch.ones(B, T, dtype=torch.long, device=device)
@@ -171,6 +177,7 @@ def _make_batch(B, T, H, V, device="cpu"):
     }
 
 
+# 典型独立数学测试 N=32、H=128、V=256。生产函数给 loss_sum/correct/count，除以 count 后与 eager 参考对照。
 class TestCompiledForwardKLLoss(unittest.TestCase):
     """compiled_forward_kl_loss should match the reference implementation."""
 
@@ -215,6 +222,7 @@ class TestCompiledForwardKLLoss(unittest.TestCase):
         norm_hs = hs * rstd * norm_weight
         logits = F.linear(norm_hs, lm_head_weight)
         target_p = F.softmax(logits, dim=-1)
+        # 名称保留 forward_kl，但这里的实际目标是软标签交叉熵。p=q 时还剩 H(p)，accuracy 为 1。
         expected_entropy = -(target_p * target_p.log()).sum(-1).mean()
 
         loss_sum, correct, count = compiled_forward_kl_loss(
@@ -245,6 +253,7 @@ class TestCompiledForwardKLLoss(unittest.TestCase):
         self.assertLessEqual(acc.item(), 1.0)
 
 
+# 常规 BF16 对照同时比较 loss、argmax 命中率与分布重合质量，后两者是不同指标。
 class TestCompiledLkAlphaLoss(unittest.TestCase):
     """compiled_lk_alpha_loss should match the reference implementation."""
 
@@ -273,6 +282,8 @@ class TestCompiledLkAlphaLoss(unittest.TestCase):
         torch.testing.assert_close(acc, ref_acc, atol=1e-3, rtol=1e-3)
         torch.testing.assert_close(alpha, ref_alpha, atol=1e-3, rtol=1e-3)
 
+    # 用 [0.3,0.8) 的行覆盖质量缩放归一化的 [8,16] 教师分布，重合质量严格小于这组输入的无裁剪对照。
+    # 例如保留 p=[.5,.2]、q=[.6,.4] 时 alpha=.7，不能拿 p 除 .7 后直接比较。
     def test_coverage_rescales_alpha_for_vocab_pruning(self):
         """With coverage < 1 (vocab pruning), alpha should use the true,
         un-renormalized target probabilities rather than the draft-vocab-
@@ -334,6 +345,7 @@ class TestCompiledLkAlphaLoss(unittest.TestCase):
         )
         loss, acc, alpha = loss_sum / count, correct / count, alpha_sum / count
         self.assertAlmostEqual(loss.item(), 0.0, places=3)
+        # 两侧用同一 logits 且 coverage 为 1，重合质量应接近 1。
         self.assertAlmostEqual(alpha.item(), 1.0, places=3)
         self.assertAlmostEqual(acc.item(), 1.0, places=2)
 
@@ -356,6 +368,7 @@ class TestCompiledLkAlphaLoss(unittest.TestCase):
         self.assertLessEqual(alpha.item(), 1.0)
 
 
+# 同一个深度把 KL 和 TV 混合。除了参考值，还检查调大 eta 以及替换全局 mean_alpha 能改变混合结果。
 class TestCompiledLkLambdaLoss(unittest.TestCase):
     """compiled_lk_lambda_loss should match the reference implementation."""
 
@@ -413,6 +426,7 @@ class TestCompiledLkLambdaLoss(unittest.TestCase):
         )
         self.assertFalse(torch.allclose(loss_eta3 / count3, loss_eta10 / count10))
 
+    # coverage 还原的是词表子集概率。当前 TV 仅取保留列的半 L1；被裁掉的固定概率质量不在此标量中。
     def test_coverage_rescales_alpha_and_tv_but_not_kl(self):
         """With coverage < 1 (vocab pruning): alpha/TV use the true, rescaled
         target probabilities, but the KL term keeps the draft-vocab-
@@ -455,6 +469,7 @@ class TestCompiledLkLambdaLoss(unittest.TestCase):
         self.assertGreater((ref_alpha - ref_alpha_no_coverage).abs().item(), 1e-4)
         self.assertGreater((ref_loss - ref_loss_no_coverage).abs().item(), 1e-4)
 
+    # 两行使用不同分布，让 alpha 有差异。用同一个 mean(alpha) 得到的 loss_sum 应匹配，逐 token 生成 lambda 的对照须明显不同。
     def test_lambda_uses_mean_alpha_not_per_token_alpha(self):
         """Guards against regressing to a per-token lambda schedule: with
         per-token alphas that vary meaningfully, the loss must match a
@@ -502,6 +517,7 @@ class TestCompiledLkLambdaLoss(unittest.TestCase):
         torch.testing.assert_close(loss_sum, shared_loss_sum, atol=1e-4, rtol=1e-4)
         self.assertGreater((loss_sum - per_token_loss_sum).abs().item(), 1e-4)
 
+    # 把局部平均加 0.3 并截到 .99 模拟外部值，参考公式只用外部 alpha 形成 lambda。
     def test_external_mean_alpha_overrides_local_mean(self):
         """Under USP, the caller SP-reduces alpha across the sequence-parallel
         group before forming lambda and passes the result in as
@@ -594,6 +610,7 @@ class TestCompiledLkLambdaLoss(unittest.TestCase):
         )
         loss, alpha = loss_sum / count, alpha_sum / count
         self.assertAlmostEqual(loss.item(), 0.0, places=3)
+        # 两侧用同一 logits 且 coverage 为 1，重合质量应接近 1。
         self.assertAlmostEqual(alpha.item(), 1.0, places=3)
 
     def test_loss_finite(self):
@@ -614,6 +631,7 @@ class TestCompiledLkLambdaLoss(unittest.TestCase):
         self.assertGreaterEqual(loss.item(), 0.0)
 
 
+# 用 CPU 算真实 _calculate_loss，只以 sentinel group 和 all_reduce 替身代替跨 rank 通信；没有启动 USP attention。
 class TestUspLambdaAlphaReduction(unittest.TestCase):
     """Under USP, lk_lambda's schedule must use alpha aggregated across the SP
     group (the depth's full sequence/batch), not just this rank's local
@@ -622,6 +640,7 @@ class TestUspLambdaAlphaReduction(unittest.TestCase):
     ``forward``. See arXiv:2602.23881 (the schedule is defined per depth over
     the whole batch/sequence, not per shard)."""
 
+    # 直接给骨干之后的隐藏 [1,8,32]，教师概率补到 [1,9,24]。这里跳过 TTT 的 attention 和教师投影。
     def _make_usp_model_and_inputs(self, B=1, T=8, H=32, V=24, length=1, all_valid=True):
         torch.manual_seed(11)
         config = _make_config(H=H, V=V)
@@ -649,6 +668,7 @@ class TestUspLambdaAlphaReduction(unittest.TestCase):
         # Simulate a peer SP shard with a much higher local alpha (e.g. an
         # "easy" chunk of the sequence): the mocked all-reduce adds its
         # (alpha_sum, count) on top of this rank's real local contribution.
+        # 50/10 超出真实平均接受率，只用于放大归约对 lambda 的影响。
         peer_alpha_sum = torch.tensor(50.0)
         peer_count = torch.tensor(10.0)
 
@@ -715,6 +735,7 @@ class TestUspLambdaAlphaReduction(unittest.TestCase):
         )
         torch.testing.assert_close(loss_sum, expected_loss_sum, atol=1e-4, rtol=1e-4)
 
+    # 本地空分片仍必须交 [alpha_sum,count]=[0,0]，否则别的 rank 等锁；同时检查本地 loss=0。
     def test_zero_valid_tokens_still_participates_in_sp_reduce(self):
         """A rank with no local valid tokens at this depth must still call the
         SP all-reduce (with a zero contribution) so peer ranks with valid
@@ -742,6 +763,7 @@ class TestUspLambdaAlphaReduction(unittest.TestCase):
         torch.testing.assert_close(zero_stats_arg, torch.zeros(2))
         self.assertEqual(loss_sum.item(), 0.0)
 
+    # 同一归约约定也适用于延迟目标；输入教师隐藏 [1,8,32] 按有效位置再投影。
     def test_lazy_target_path_also_uses_sp_reduced_alpha(self):
         """Same fix, LazyTarget (non-vocab-pruned) path: compiled_lk_lambda_loss_from_hs
         must also use the SP-reduced mean alpha, not this rank's local shard alone."""
@@ -758,6 +780,7 @@ class TestUspLambdaAlphaReduction(unittest.TestCase):
         mask = torch.ones(B, T)
         seq_length = T
 
+        # 50/10 超出真实平均接受率，只用于放大归约对 lambda 的影响。
         peer_alpha_sum = torch.tensor(50.0)
         peer_count = torch.tensor(10.0)
 
@@ -814,6 +837,7 @@ class TestUspLambdaAlphaReduction(unittest.TestCase):
         )
         torch.testing.assert_close(loss_sum, expected_loss_sum, atol=1e-4, rtol=1e-4)
 
+    # SP group 为 None 时不进入这次 alpha 归约，仍由本地批次生成 lambda。
     def test_non_usp_lambda_unaffected(self):
         """Without a USP SP group, _calculate_loss must not call all_reduce at
         all for lk_lambda (i.e. this fix must be a no-op outside USP)."""
@@ -837,6 +861,7 @@ class TestUspLambdaAlphaReduction(unittest.TestCase):
         mock_reduce.assert_not_called()
 
 
+# 真实裁剪用布尔 t2d 选教师头行。B=2、T=16、Vdraft=32、展开 3 时概率缓冲为 [2,19,32]，position mask 仍是 [2,16]。
 class TestComputeTargetPPadded(unittest.TestCase):
     """compute_target_p_padded: shape, dtype, and probability correctness."""
 
@@ -867,6 +892,7 @@ class TestComputeTargetPPadded(unittest.TestCase):
         sums = result.target_p_padded[:, :T, :].sum(dim=-1)
         torch.testing.assert_close(sums, torch.ones_like(sums), atol=1e-4, rtol=1e-4)
 
+    # 完整 softmax 用 96 列，取前 24 列求和作 coverage 参考，重归一化概率乘回 coverage 应逐列恢复原值。
     def test_coverage_matches_true_full_vocab_probability_mass(self):
         """coverage_padded should equal the draft-vocab probability mass under
         the true full-vocab softmax, so that target_p_padded * coverage_padded
@@ -905,6 +931,7 @@ class TestComputeTargetPPadded(unittest.TestCase):
         expected_true_p = full_p[..., t2d]
         torch.testing.assert_close(true_p, expected_true_p, atol=1e-4, rtol=1e-4)
 
+    # 显式屏蔽前 16 位置，要求 position_mask 与 coverage 前缀为零；概率本身的未监督行仍可有值。
     def test_loss_mask_respected_in_position_mask(self):
         """Masked positions should have position_mask == 0 and coverage == 0."""
         torch.manual_seed(0)
@@ -930,9 +957,11 @@ class TestComputeTargetPPadded(unittest.TestCase):
         self.assertTrue((result.coverage_padded[:, : T // 2] == 0).all())
 
 
+# 同一小草稿同一批数据跑真实三轮，比较 CPU 与可用 CUDA 的两种目标表示；两条路径均是 no_grad 前向。
 class TestLazyVsPrecomputedTarget(unittest.TestCase):
     """The lazy path (target_p_padded=None) must produce identical losses."""
 
+    # 预计算路径缓存 [1,35,256]，延迟路径缓存 [1,35,128] 与 head。两者都用同一个冻结的草稿 head 构造合成教师分布。
     def _run_both_paths(self, device="cpu", loss_type="forward_kl", lk_eta=3.0):
         torch.manual_seed(42)
         H, V, B, T, length = 128, 256, 1, 32, 3
@@ -977,6 +1006,7 @@ class TestLazyVsPrecomputedTarget(unittest.TestCase):
 
         return plosses_pre, acces_pre, alphas_pre, plosses_lazy, acces_lazy, alphas_lazy
 
+    # 逐轮对齐 loss、accuracy、alpha；forward_kl 返回的 alpha 是占位零，另外两种才测量重合质量。
     def _assert_paths_match(self, device, loss_type="forward_kl", lk_eta=3.0, atol=1e-4, rtol=1e-4):
         results = self._run_both_paths(device, loss_type=loss_type, lk_eta=lk_eta)
         plosses_pre, acces_pre, alphas_pre, plosses_lazy, acces_lazy, alphas_lazy = results
@@ -1027,6 +1057,7 @@ class TestLazyVsPrecomputedTarget(unittest.TestCase):
         self._assert_paths_match("cuda", loss_type="lk_lambda", atol=1e-3, rtol=1e-3)
 
 
+# 检查真实 Llama 草稿的 YaRN 构造器读到 theta 50000 与 4096×64 的扩展几何；没有执行长序列训练。
 class TestRotaryConfigWiring(unittest.TestCase):
     """Model config should fully wire RoPE settings into rotary embeddings."""
 
@@ -1063,6 +1094,7 @@ class TestRotaryConfigWiring(unittest.TestCase):
         self.assertEqual(rotary.scaling_factor, 64.0)
 
 
+# 64 展平行中覆盖前后半、间隔、随机稀疏、单行和全选共六种布局。比如步长 2 得 0,2…62。
 def _make_mask_patterns(BT):
     """Return (name, valid_idx) pairs covering diverse masking patterns."""
     patterns = []
@@ -1096,6 +1128,8 @@ def _make_mask_patterns(BT):
     return patterns
 
 
+# 比较在编译生产函数内部 index_select 与手工先截取相同行再传全选索引；hidden [64,128]，概率 [64,256]。
+# 这是选行等价性，公式自身由前面的独立 eager 参考验证。
 class TestValidIdxSubsetting(unittest.TestCase):
     """valid_idx filtering must produce the same loss as manual pre-filtering."""
 
@@ -1139,6 +1173,7 @@ class TestValidIdxSubsetting(unittest.TestCase):
         torch.testing.assert_close(loss, loss_ref, atol=1e-5, rtol=1e-5)
         torch.testing.assert_close(acc, acc_ref, atol=1e-5, rtol=1e-5)
 
+    # 延迟目标也必须用同一 valid_idx 收集两侧 H 宽隐藏，才能让投影后每份分布对应同一个 token。
     def _check_forward_kl_from_hs(self, valid_idx):
         torch.manual_seed(7)
         hs_flat = torch.randn(self.BT, self.H, dtype=torch.bfloat16)
@@ -1180,6 +1215,7 @@ class TestValidIdxSubsetting(unittest.TestCase):
         torch.testing.assert_close(loss, loss_ref, atol=1e-5, rtol=1e-5)
         torch.testing.assert_close(acc, acc_ref, atol=1e-5, rtol=1e-5)
 
+    # coverage 单独按相同行号收集；否则形状可能正确而每行得到别人的概率质量。
     def _check_lk_alpha(self, valid_idx):
         torch.manual_seed(7)
         hs_flat = torch.randn(self.BT, self.H, dtype=torch.bfloat16)
@@ -1223,6 +1259,7 @@ class TestValidIdxSubsetting(unittest.TestCase):
         torch.testing.assert_close(acc, acc_ref, atol=1e-5, rtol=1e-5)
         torch.testing.assert_close(alpha, alpha_ref, atol=1e-5, rtol=1e-5)
 
+    # 只从被选 token 形成这次调用的 mean_alpha，再用它混合 KL/TV；另比较 alpha 和 accuracy。
     def _check_lk_lambda(self, valid_idx):
         torch.manual_seed(7)
         hs_flat = torch.randn(self.BT, self.H, dtype=torch.bfloat16)
@@ -1273,6 +1310,7 @@ class TestValidIdxSubsetting(unittest.TestCase):
 
 
 # Dynamically generate one test method per mask pattern per loss function.
+# 每种 mask × 四个函数，运行时共注册 24 个测试；用默认参数捕获各轮自己的索引。
 for _name, _vidx in _make_mask_patterns(TestValidIdxSubsetting.BT):
 
     def _make_kl(vidx=_vidx):

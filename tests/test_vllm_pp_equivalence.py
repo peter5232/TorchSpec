@@ -40,6 +40,7 @@ from pathlib import Path
 import torch
 from transformers import AutoConfig
 
+# 两个拓扑都要真实的 Mooncake、GPU、模型权重和带抽取补丁的 vLLM；不同阶段分别启动以释放 worker。
 # Mooncake env has to be set before the connector builds its store.
 try:
     _s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -55,6 +56,7 @@ os.environ.setdefault("MOONCAKE_METADATA_PORT", "8763")
 os.environ.setdefault("MOONCAKE_LOCAL_HOSTNAME", LOCAL_IP)
 os.environ.setdefault("MOONCAKE_MASTER_SERVER", f"{LOCAL_IP}:51135")
 
+# 固定 3、200、600 个 token 的三条输入。从预分词 ID 开始，隔离 tokenizer 与聊天模板差异。
 PROMPTS: dict[str, list[int]] = {
     "short": [1, 2345, 6789],
     "medium": list(range(1000, 1200)),
@@ -62,6 +64,7 @@ PROMPTS: dict[str, list[int]] = {
 }
 
 
+# 脚本自行按生产规则计算辅助捕获槽号。层号 +1 后，最后追加模型层数 N 作为 pre-norm 末层。
 def resolve_aux_layer_ids(model_path: str) -> tuple[list[int], int, int]:
     """Mirror ``VllmEngine.init``'s aux-id resolution.
 
@@ -78,6 +81,8 @@ def resolve_aux_layer_ids(model_path: str) -> tuple[list[int], int, int]:
     return aux_ids, cfg.hidden_size, num_layers
 
 
+# 用 vLLM 的 stage 分层函数得到 [start,end) 模型层范围，再转成 start<slot≤end 的捕获槽；
+# 输入槽 0 例外归 stage 0。后面要求至少两个 stage 有捕获任务。
 def describe_ownership(aux_ids: list[int], num_layers: int, pp_size: int) -> dict[int, list[int]]:
     """Map pipeline rank -> aux ids it owns, using vLLM's own partitioning."""
     from vllm.distributed.utils import get_pp_indices
@@ -93,6 +98,8 @@ def describe_ownership(aux_ids: list[int], num_layers: int, pp_size: int) -> dic
     return ownership
 
 
+# 两个实验仅改变 pipeline 段数，其他引擎参数固定，关闭 CUDA graph 和前缀缓存以减少其他路径变化。
+# 打开 extract_hidden_states 模式与真实 connector，GPU 总数随 TP×PP 变化。
 def build_engine(model_path: str, tp_size: int, pp_size: int, aux_ids: list[int], max_len: int):
     from vllm import LLM
 
@@ -127,6 +134,8 @@ def build_engine(model_path: str, tp_size: int, pp_size: int, aux_ids: list[int]
     )
 
 
+# 把 pp_layer_manifest 包装成训练端 TrainSample 的完成元数据。用真实 MooncakeDataset 读取、拼接各层。
+# 复制 CPU 快照避免后续请求复用接收区导致已经保存的张量被覆盖。
 def read_sample(dataset, kv_params: dict) -> dict[str, torch.Tensor]:
     """Reassemble one request through the production consumer path."""
     from torchspec.training.data_fetcher import TrainSample
@@ -167,6 +176,7 @@ def produce(args, aux_ids: list[int]) -> dict[str, dict[str, torch.Tensor]]:
     names = list(PROMPTS)
     sampling_params = SamplingParams(max_tokens=1, temperature=0)
     outputs = []
+    # 默认每次 generate 提交一条，保持两个拓扑在相同 batch 成分下测。batch 变动会改变 GEMM 形状，BF16 可能出现 ULP 级差异。
     for start in range(0, len(names), args.requests_per_call):
         batch = names[start : start + args.requests_per_call]
         outputs.extend(
@@ -180,6 +190,7 @@ def produce(args, aux_ids: list[int]) -> dict[str, dict[str, torch.Tensor]]:
     results: dict[str, dict[str, torch.Tensor]] = {}
     for name, output in zip(names, outputs):
         sampled = sum(len(completion.token_ids) for completion in output.outputs)
+        # 抽取路径只用 prefill 填满 prompt 特征，不能额外生成 token。无 transfer 元数据同样报错。
         if sampled != 0:
             raise AssertionError(f"{name}: extract-only prefill must emit no tokens, got {sampled}")
 
@@ -188,6 +199,7 @@ def produce(args, aux_ids: list[int]) -> dict[str, dict[str, torch.Tensor]]:
             raise AssertionError(f"{name}: connector published no kv_transfer_params")
 
         has_manifest = kv_params.get("pp_layer_manifest") is not None
+        # 分别观察普通与 PP 的返回元数据协议。有效 manifest 才会驱动训练读取路径的逐层重组。
         if has_manifest != (args.pp > 1):
             raise AssertionError(
                 f"{name}: pp_layer_manifest present={has_manifest} at pp_size={args.pp}"
@@ -205,6 +217,8 @@ def produce(args, aux_ids: list[int]) -> dict[str, dict[str, torch.Tensor]]:
     return results
 
 
+# 沿 baseline 的请求名遍历，缺 candidate 请求会失败；若 candidate 有额外请求，这个函数不会据此失败。
+# ID 必须完全一致，hidden_states 与 last_hidden_states 分别校验 shape 与数值。
 def compare(
     baseline: dict[str, dict[str, torch.Tensor]],
     candidate: dict[str, dict[str, torch.Tensor]],
@@ -243,6 +257,8 @@ def compare(
                 base64.flatten(), cand64.flatten(), dim=0
             ).item()
             max_abs = delta.abs().max().item()
+            # 默认需要 torch.equal，tolerant 才允许同形状张量同时通过相对 L2 和余弦阈值。
+            # 相对 L2 用 float64 的差范数除基准范数；max_abs 只打印。比较覆盖指定模型、输入、精度与拓扑，不能推广到全部 kernel。
             passed = bitwise or (tolerant and rel_l2 <= rel_l2_tol and cosine >= cos_tol)
             ok = ok and passed
             print(
@@ -285,6 +301,7 @@ def main() -> None:
     dump_dir.mkdir(parents=True, exist_ok=True)
     aux_ids, hidden_size, num_layers = resolve_aux_layer_ids(args.model)
 
+    # baseline 固定 PP=1，candidate 用输入的 PP。两边先各自写 .pt，再比较文件，compare 分支不做模型前向。
     if args.phase == "compare":
         baseline = torch.load(dump_dir / "pp1.pt", weights_only=False)
         candidate = torch.load(dump_dir / f"pp{args.pp}.pt", weights_only=False)
@@ -300,6 +317,7 @@ def main() -> None:
     ownership = describe_ownership(aux_ids, num_layers, args.pp)
     print(f"model={args.model} tp={args.tp} pp={args.pp} aux_ids={aux_ids} hidden={hidden_size}")
     print(f"stage ownership: {json.dumps({str(k): v for k, v in ownership.items()})}")
+    # 如果所有目标层巧合落在同一 stage，PP 实验无法验证跨 stage 拼接，入口明确退出。
     if args.pp > 1 and sum(1 for owned in ownership.values() if owned) < 2:
         raise SystemExit(
             "Refusing to run: every aux layer lands on one stage, so this arm would "

@@ -1,3 +1,5 @@
+> **中文阅读入口：当前实现的模块边界与样本流转。** 从[原理与源码导读](reading-guide/zh/pipeline.md)建立阅读顺序，再查[配套细节](reading-guide/zh/source-map.md)。下文保留原有说明；具体配置和支持边界请对照当前源码。
+
 # TorchSpec Code Architecture
 
 ## Package Layout

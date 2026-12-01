@@ -1,3 +1,5 @@
+> **中文阅读入口：吞吐、等待时间和训练指标的解释。** 从[原理与源码导读](reading-guide/zh/evaluation-metrics-walkthrough.md)建立阅读顺序，再查[配套细节](reading-guide/zh/training-step-walkthrough.md)。下文保留原有说明；具体配置和支持边界请对照当前源码。
+
 # Performance Metrics
 
 TorchSpec includes an opt-in performance metrics system designed to identify

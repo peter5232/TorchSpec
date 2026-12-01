@@ -1,4 +1,6 @@
 #!/bin/bash
+# 单节点 HF 教师示例：默认2张训练卡+1张教师卡，teacher按已知序列前向采集特征。
+# 脚本打印可见卡数但没有在此验证至少3卡；GPU总资源是否满足仍由启动流程判定。
 # Train with HF backend (HFEngine + HFTargetModel)
 #
 # GPU allocation (default: 3 GPUs):
@@ -40,6 +42,8 @@ echo "  - Inference GPUs: $INFERENCE_GPUS (HFTargetModel)"
 echo "Extra args: $*"
 echo "=============================================="
 
+# 末尾 "$@" 作为更晚的dotlist覆盖值传入；脚本前面打印的GPU/配置值可能不是最终生效值。
+# 解析器以CWD处理部分本地路径；本脚本定位ROOT_DIR不等于已经cd到仓库根目录。
 python3 -m torchspec.train_entry \
     --config "$CONFIG_FILE" \
     training.training_num_gpus_per_node="$TRAIN_GPUS" \

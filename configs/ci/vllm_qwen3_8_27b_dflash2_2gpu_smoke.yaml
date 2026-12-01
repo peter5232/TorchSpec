@@ -1,6 +1,9 @@
+# 中文阅读：CI DFlash2 短链路。脚本先检查路由到 DFlash2Trainer，再运行训练并要求各步损失为有限正数。
+# 配置字段和运行入口见 docs/reading-guide/zh/configuration-catalog.md。
 # Two-GPU CI lane: the same Qwen3.8-27B target on one GB200 and a
 # production-depth DFlash2 draft on the other. This exercises block diffusion,
 # grouped convolutions, candidate selection, and selector-loss training.
+# 目标模型路径提供教师权重；draft_model_config（若指定）决定学生几何，不是教师配置的别名。
 model:
   target_model_path: Qwen/Qwen3.8-27B
   target_model_backend: vllm
@@ -10,6 +13,7 @@ model:
   norm_key: model.language_model.norm.weight
   trust_remote_code: true
 
+# 读取对话的数据键与模板。普通文本在本地分词和生成监督 mask，attention 可见性由模型决定。
 dataset:
   train_data_path: ../../examples/data/sample_conversations.jsonl
   chat_template: qwen
@@ -18,6 +22,8 @@ dataset:
   length_group_size: 1
   min_loss_tokens: 32
 
+# 训练资源、microbatch与累积共同决定完整更新窗口；参数分片策略不改变样本单位。
+# 本文件普通完整窗口：1×1个训练rank × 每rank 1样本 × 累积1 = 1样本；CLI覆盖后应重算。
 training:
   attention_backend: flex_attention
   micro_batch_size: 1
@@ -42,6 +48,7 @@ training:
   dflash_loss_decay_gamma: 7.0
   dflash2_selector_loss_alpha: 1.0
 
+# 这是教师供料侧；TP/PP共同执行一份模型，batch/pool水位控制生产节奏而非训练梯度累积。
 inference:
   inference_engine_type: vllm
   store_last_hidden_states: false
@@ -62,6 +69,7 @@ inference:
       max_model_len: 16384
       max_num_batched_tokens: 4096
 
+# global_segment_size 是客户端贡献给对象池的容量，local_buffer_size 用于接收，host_buffer_size 用于写入 staging。GB 按 1024³ 字节解析。
 mooncake:
   master_server_address: null
   metadata_server: null

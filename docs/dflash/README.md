@@ -1,3 +1,5 @@
+> **中文阅读入口：DFlash 张量布局、锚点与分块预测。** 从[原理与源码导读](../reading-guide/zh/draft-attention-walkthrough.md)建立阅读顺序，再查[配套细节](../reading-guide/zh/model-tests-walkthrough.md)。下文保留原有说明；具体配置和支持边界请对照当前源码。
+
 # DFlash
 
 DFlash is a block-diffusion draft model for speculative decoding. Unlike Eagle3's autoregressive approach, DFlash predicts 16-token blocks in parallel using dual-source KV attention from the target model's hidden states.

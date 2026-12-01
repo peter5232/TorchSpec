@@ -28,6 +28,8 @@ import torch.nn as nn
 from torchspec.training.checkpoint import OptimizerState, _fp32_param_names
 
 
+# body.weight、lm_head.weight、tail_norm 的形状各不同，因此配对出错时容易被发现。
+# 遍历顺序以 PyTorch parameters() 为准，直接注册在根模块上的 tail_norm 并不一定排在两个子模块后面。
 class _Model(nn.Module):
     """Ordered like a draft: a body, then the head that freezing removes."""
 
@@ -38,6 +40,7 @@ class _Model(nn.Module):
         self.tail_norm = nn.Parameter(torch.ones(4))
 
 
+# 在 CPU 张量上复制可训练参数作为 FP32 master，并保存最小状态字典。真实 fused 更新和 FSDP 分片均未执行。
 class _StubBF16Optimizer:
     """Mimics the BF16Optimizer surface OptimizerState relies on.
 
@@ -72,6 +75,7 @@ class TestFp32ParamNames(unittest.TestCase):
 
         self.assertEqual(set(names), {"body.weight", "lm_head.weight", "tail_norm"})
         self.assertEqual(len(names), len(opt.fp32_params))
+        # 一边按模型名称查回原参数，一边取同位置 master，逐对比 shape；集合相等只能检查名称齐全，不能检查顺序对应。
         for name, master in zip(names, opt.fp32_params, strict=True):
             self.assertEqual(by_name[name].shape, master.shape)
 
@@ -84,6 +88,7 @@ class TestFp32ParamNames(unittest.TestCase):
         self.assertEqual(set(names), {"body.weight", "tail_norm"})
 
 
+# 这里检查生产 OptimizerState 的保存与加载。master 由参数名定位，保存前后使用的 Python 对象身份无关。
 class TestOptimizerStateKeying(unittest.TestCase):
     def test_state_dict_is_keyed_by_name(self):
         state = OptimizerState(_Model(), _StubBF16Optimizer(_Model()))
@@ -92,6 +97,7 @@ class TestOptimizerStateKeying(unittest.TestCase):
 
         self.assertEqual(keys, {"body.weight", "lm_head.weight", "tail_norm"})
 
+    # 先克隆保存值、再把当前 master 清零，确保加载确实写回每个 master 而不是比对同一对象。
     def test_round_trip_restores_each_master_copy(self):
         model = _Model()
         opt = _StubBF16Optimizer(model)
@@ -108,6 +114,7 @@ class TestOptimizerStateKeying(unittest.TestCase):
         for name, master in zip(_fp32_param_names(opt), opt.fp32_params):
             torch.testing.assert_close(master, saved["fp32_params"][name])
 
+    # 旧阶段冻结 head，检查点没有它。新阶段解冻后完整恢复缺少指定名称必须报错，避免默默错配或使用未恢复的 master。
     def test_unfreezing_a_parameter_is_rejected_rather_than_misaligned(self):
         """The two-stage case: stage 1 froze the head, stage 2 does not.
 

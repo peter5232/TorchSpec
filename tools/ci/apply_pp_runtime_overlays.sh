@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# 对已安装 vLLM 的两份源码做精确字符串替换：补每个 PP stage 的辅助返回并移除已知 barrier。
+# 这是运行时改写工具，不是只读检查；heredoc 中 Python 的匹配串和替换串属于操作数据，保持原样阅读。
 set -euo pipefail
 
 runtime_root="${VLLM_RUNTIME_ROOT:-}"
@@ -13,6 +15,7 @@ PY
 )"
 fi
 
+# replace_once只替换唯一旧片段，最终marker检查允许已修改版本；这不是任意vLLM版本的语义补丁器。
 python3 - "${runtime_root}" <<'PY'
 import sys
 from pathlib import Path
@@ -120,6 +123,7 @@ if removed:
 print(f"PP runtime changes verified: model_changed={model_changed}, barriers_removed={removed}")
 PY
 
+# compileall验证Python语法，不执行多阶段推理，也不证明被移除的barrier在其他版本冗余。
 python3 -m compileall -q \
   "${runtime_root}/vllm/model_executor/models/qwen3_next.py" \
   "${runtime_root}/vllm/v1/worker/gpu_model_runner.py"

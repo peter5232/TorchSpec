@@ -1,4 +1,7 @@
 #!/bin/bash
+# 分别处理环境、外部引擎 checkout、补丁和 TorchSpec 安装；这些步骤不是原子事务。
+# MODE=0 仅跳过安装部分，SGLang 分支仍可 clone/checkout/reset/apply；不能当作 dry-run。
+# both 指 SGLang 与 vLLM，不包含 TokenSpeed；后者沿源码依赖顺序安装 kernel、scheduler、runtime。
 
 set -ex
 
@@ -38,6 +41,7 @@ ENV_CREATE_CMD=()
 ENV_RUN_CMD=()
 ACTIVATE_HINT=""
 
+# 先选择环境管理器再处理MODE；current使用调用时的python/pip，脚本不替它验证已激活正确venv。
 if command -v micromamba &> /dev/null; then
     ENV_MANAGER="micromamba"
     export MAMBA_EXE="${MAMBA_EXE:-$(command -v micromamba)}"
@@ -109,6 +113,7 @@ if [ "$BACKEND" = "sglang" ] || [ "$BACKEND" = "both" ]; then
     cd "$PROJECT_ROOT"
 fi
 
+# 此分支只安装版本范围内的vLLM包，没有应用 patches/vllm 的采集补丁；安装成功不能证明训练集成可用。
 # Install vLLM if requested
 if [ "$BACKEND" = "vllm" ] || [ "$BACKEND" = "both" ]; then
     echo "=========================================="
@@ -191,6 +196,7 @@ f'TokenSpeed requires Python 3.12, got {sys.version.split()[0]}'"
     fi
 fi
 
+# 后端依赖完成后才安装本仓库；中途失败不会回滚前面已改写的checkout或已安装的软件。
 # Install torchspec with appropriate extras
 if [ "$MODE" = "1" ]; then
     echo "=========================================="

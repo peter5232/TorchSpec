@@ -11,6 +11,7 @@ from torchspec.models.target.target_utils import TargetLMHead, load_synced_targe
 NORM_KEY = "language_model.model.norm.weight"
 
 
+# 替身复刻多模态配置嵌套。外层保留供架构重建，内层 H=8、V=16 与 epsilon 决定局部模块形状。
 def _multimodal_config(hidden_size: int = 8, vocab_size: int = 16):
     """A config whose text sub-config carries the sizes, as multimodal targets do."""
     text_config = SimpleNamespace(
@@ -26,6 +27,7 @@ def _unbuildable_architecture(_self=None):
     raise ValueError("invalid remote module name")
 
 
+# 写真实分片和 weight_map，使加载器沿索引找到带 language_model 前缀的 norm 键。
 def _write_norm_checkpoint(tmp_path, weight: torch.Tensor) -> None:
     shard = "model-00001-of-00001.safetensors"
     save_file({NORM_KEY: weight}, tmp_path / shard)
@@ -34,6 +36,8 @@ def _write_norm_checkpoint(tmp_path, weight: torch.Tensor) -> None:
     )
 
 
+# 模拟原生架构提取抛错，改用配置创建 RMSNorm。读取 0.5 到 1.5 的 8 个缩放后再测数学。
+# [1,8] BF16 输入的均方为 25.5；FP32 归一化后先转回输入精度，再乘权重。
 def test_rms_norm_fallback_loads_weight_and_matches_reference(tmp_path, monkeypatch):
     config = _multimodal_config()
     target = TargetLMHead(config)
@@ -59,6 +63,7 @@ def test_rms_norm_fallback_loads_weight_and_matches_reference(tmp_path, monkeypa
     torch.testing.assert_close(target.norm(hidden), expected)
 
 
+# 非零 rank 只建接收结构，norm 初值为 1；参数顺序与形状应为 head [16,8] 再 norm [8]。
 def test_rms_norm_fallback_creates_matching_non_rank_zero_structure(monkeypatch):
     target = TargetLMHead(_multimodal_config())
     monkeypatch.setattr(target, "_extract_norm_from_architecture", _unbuildable_architecture)
@@ -70,6 +75,7 @@ def test_rms_norm_fallback_creates_matching_non_rank_zero_structure(monkeypatch)
     assert [tuple(param.shape) for param in target.parameters()] == [(16, 8), (8,)]
 
 
+# 原生 norm 不可用且配置无 epsilon，显式请求 norm 时必须报错。
 def test_explicit_norm_load_fails_closed_without_a_supported_norm(tmp_path, monkeypatch):
     config = SimpleNamespace(hidden_size=8, vocab_size=16, model_type="unsupported")
     target = TargetLMHead(config)
@@ -81,6 +87,7 @@ def test_explicit_norm_load_fails_closed_without_a_supported_norm(tmp_path, monk
     assert target.norm is None
 
 
+# 刻意用通用键读取只有嵌套键的文件；缺键抛错后清空半初始化的 norm。
 def test_explicit_norm_load_fails_closed_on_a_missing_checkpoint_key(tmp_path, monkeypatch):
     target = TargetLMHead(_multimodal_config())
     monkeypatch.setattr(target, "_extract_norm_from_architecture", _unbuildable_architecture)
@@ -92,6 +99,7 @@ def test_explicit_norm_load_fails_closed_on_a_missing_checkpoint_key(tmp_path, m
     assert target.norm is None
 
 
+# 跟随 rank 即使不读权重，也需要构造 norm，否则其参数广播次数会少一次。
 def test_norm_structure_creation_fails_closed_without_a_supported_norm(monkeypatch):
     target = TargetLMHead(SimpleNamespace(hidden_size=8, vocab_size=16, model_type="unsupported"))
     monkeypatch.setattr(target, "_extract_norm_from_architecture", lambda: None)
@@ -100,6 +108,7 @@ def test_norm_structure_creation_fails_closed_without_a_supported_norm(monkeypat
         target._init_norm_structure()
 
 
+# 替身返回 meta 上的 PyTorch 原生 RMSNorm，有原生结构就优先用它，再分配实际 CPU 存储。
 def test_architecture_norm_is_preferred_over_the_config_fallback(monkeypatch):
     target = TargetLMHead(_multimodal_config())
     architecture_norm = torch.nn.RMSNorm(8, eps=1.0e-5, device="meta")
@@ -110,6 +119,7 @@ def test_architecture_norm_is_preferred_over_the_config_fallback(monkeypatch):
     assert isinstance(target.norm, torch.nn.RMSNorm)
 
 
+# CPU 替身记录 collective，并以状态张量清零模拟对端初始化失败；没有实际通信。
 class _RecordingDist:
     """Stands in for ``torch.distributed``, recording collectives in order.
 
@@ -150,6 +160,7 @@ def _patch_follower_config(monkeypatch) -> None:
     )
 
 
+# rank 0 读权重失败也必须先参加状态归约，再抛出原错误，防止其他 rank 等待 collective。
 def test_rank_zero_load_failure_is_agreed_before_the_parameter_broadcast(monkeypatch):
     fake_dist = _patch_dist(monkeypatch, rank=0)
 
@@ -166,6 +177,7 @@ def test_rank_zero_load_failure_is_agreed_before_the_parameter_broadcast(monkeyp
     assert fake_dist.calls == ["all_reduce"]
 
 
+# 加载函数返回却缺少请求的 norm，同样在一次状态归约后报错。
 def test_rank_zero_missing_norm_fails_closed_after_the_status_all_reduce(monkeypatch):
     fake_dist = _patch_dist(monkeypatch, rank=0)
     head = TargetLMHead(_multimodal_config())
@@ -177,6 +189,7 @@ def test_rank_zero_missing_norm_fails_closed_after_the_status_all_reduce(monkeyp
     assert fake_dist.calls == ["all_reduce"]
 
 
+# rank 1 本地构造成功，但收到对端失败状态；只归约，不广播参数。
 def test_follower_rank_reports_a_peer_failure_instead_of_broadcasting(monkeypatch):
     fake_dist = _patch_dist(monkeypatch, rank=1, peer_failed=True)
     _patch_follower_config(monkeypatch)
@@ -187,6 +200,7 @@ def test_follower_rank_reports_a_peer_failure_instead_of_broadcasting(monkeypatc
     assert fake_dist.calls == ["all_reduce"]
 
 
+# 全体成功时先归约，再请求两个参数广播。替身只能核实顺序和次数。
 def test_follower_rank_broadcasts_every_parameter_including_the_norm(monkeypatch):
     fake_dist = _patch_dist(monkeypatch, rank=1)
     _patch_follower_config(monkeypatch)

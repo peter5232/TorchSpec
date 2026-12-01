@@ -29,6 +29,7 @@ def _make_args(**overrides):
     return Namespace(**defaults)
 
 
+# 用等序 bundle 下标和 GPU ID 表示可用设备清单，pg 只是哨兵。factory 的切分与算 rank 保持真实执行。
 def _make_pg(num_bundles):
     """Create a fake placement group tuple with *num_bundles* bundles.
 
@@ -41,6 +42,8 @@ def _make_pg(num_bundles):
     return (pg_obj, indices, gpu_ids)
 
 
+# 替代 Ray actor 的 options/remote/get，让构造、init 及地址协商成为可检查的参数列表。
+# 不会启动服务、进程组或绑定端口。
 def _build_mock_ray_infrastructure():
     """Set up mock Ray so _init_sgl_engines can run without a real cluster.
 
@@ -87,6 +90,8 @@ def _build_mock_ray_infrastructure():
 # ---------------------------------------------------------------------------
 
 
+# 一个推理副本可包含多个节点，每节点一个 actor；对外只返回头节点 actor，其余 worker 独立保活。
+# 单节点组分别用 4×2 GPU 与 1×8 GPU 核对副本数和设备基址。
 class TestSglEngineTopology:
     """Test engine count, replica count, and node_rank assignment."""
 
@@ -142,6 +147,7 @@ class TestSglEngineTopology:
         for i, e in enumerate(engines):
             assert e._constructor_kwargs["base_gpu_id"] == i * 2
 
+    # 单节点无需给同副本的其他节点协调地址，因此传给 init 的 dist_init_addr 为空。
     def test_single_node_no_dist_init_addr(self):
         """Single-node engines should NOT receive dist_init_addr."""
         args = _make_args(inference_num_gpus=8, inference_num_gpus_per_engine=2)
@@ -154,6 +160,7 @@ class TestSglEngineTopology:
 
     # -- Multi-node, single replica -----------------------------------------
 
+    # 三节点共一个副本，构造三个 actor，node_rank 0/1/2，对外可调度的只是一份 head。
     def test_multi_node_single_replica_topology(self):
         """3 nodes × 8 GPUs = 24 total, 1 replica → 3 engines, 1 head + 2 workers."""
         args = _make_args(
@@ -180,6 +187,7 @@ class TestSglEngineTopology:
         for i, e in enumerate(engines):
             assert e._constructor_kwargs["node_rank"] == i
 
+    # 由 head 的虚拟 IP 与端口拼出地址，同一副本所有 actor 必须收到相同值；下面另测单副本的显式覆盖。
     def test_multi_node_dist_init_addr_negotiated(self):
         """Multi-node auto-negotiation calls get_node_ip + find_free_port on head engine."""
         args = _make_args(
@@ -226,6 +234,7 @@ class TestSglEngineTopology:
 
     # -- Multi-node, multiple replicas --------------------------------------
 
+    # 48 张卡按每副本 3 节点、每节点 8 卡分成两副本，合计两个 head 四个 worker，node_rank 在第二副本重启编号。
     def test_multi_node_multi_replica_topology(self):
         """2 replicas × 3 nodes × 8 GPUs = 48 total → 6 engines, 2 heads + 4 workers."""
         args = _make_args(
@@ -256,6 +265,7 @@ class TestSglEngineTopology:
         for i, e in enumerate(engines):
             assert e._constructor_kwargs["node_rank"] == expected_node_ranks[i]
 
+    # 每个副本内部共享地址、两个副本间使用不同地址，避免并到一个 TP 进程组；显式单地址在多副本场景让位于自动协商。
     def test_multi_node_multi_replica_per_replica_addr(self):
         """Each replica gets its own dist_init_addr."""
         args = _make_args(
@@ -319,6 +329,8 @@ class TestSglEngineTopology:
 # ---------------------------------------------------------------------------
 
 
+# SGL 这条接入路径要求 PP=1。本地 init 保留校验逻辑，替换 GPU 设备选择、底层 Engine 和读取模型宽度。
+# 因此只验证已选 TP 参数与实际资源拓扑一致。
 class TestSglEngineTpSizeValidation:
     """Test tp_size and pp_size assertions in SglEngine.init()."""
 
@@ -369,6 +381,7 @@ class TestSglEngineTpSizeValidation:
         assert kwargs["tp_size"] == 8
         assert kwargs["nnodes"] == 1
 
+    # 三节点每节点 8 卡的同一副本 TP=24；显式 TP=8 会在后面失败用例报出期望 24。
     def test_tp_size_correct_multi_node(self):
         """sglang_tp_size=24, nnodes=3, gpus_per_engine=8 → OK, tp_size=24 passed to sgl.Engine."""
         engine = self._make_engine(
@@ -401,6 +414,7 @@ class TestSglEngineTpSizeValidation:
         with pytest.raises(AssertionError, match="sglang_tp_size.*8.*must equal.*24"):
             self._init_engine(engine)
 
+    # 没有显式 TP 时 factory/engine 按节点数与每节点卡数乘得 24，而非用单节点的 8。
     def test_tp_size_defaults_when_not_configured(self):
         """When sglang_tp_size is None, no assertion, tp_size = nnodes * gpus_per_engine."""
         engine = self._make_engine(

@@ -1,4 +1,7 @@
 #!/bin/bash
+# 用真实训练覆盖 TCP/RDMA 与主机暂存/GPU direct 的四种组合，不是单元测试。
+# 实际 STEPS 默认30，旧英文顶部写3不是当前命令值；每个 lane 前 ray stop --force 会影响本机现有集群。
+# 结果判定依赖 worker 日志关键字，不对张量逐元素比 reference，也不直接以 Python 退出码判 PASS。
 # Test all Mooncake transfer path combinations for the force delete refactoring.
 #
 # Paths tested:
@@ -23,6 +26,7 @@ PASS=0
 FAIL=0
 RESULTS=()
 
+# 每次训练返回后保存rc供日志展示；判定使用grep计数，多文件grep可能输出文件名前缀而非单个整数。
 run_test() {
     local name="$1"
     shift

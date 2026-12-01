@@ -1,3 +1,5 @@
+# 中文阅读：TokenSpeed特征采集/物化示例；只支持单节点文本prefill且要求last hidden，示例model_download_dir是机器本地路径。
+# 配置字段和运行入口见 docs/reading-guide/zh/configuration-catalog.md。
 # Offline-first TokenSpeed integration smoke/validation config.
 #
 # Materialize:
@@ -5,15 +7,19 @@
 #     --config configs/tokenspeed_qwen3_8b.yaml \
 #     --output outputs/tokenspeed-qwen3-8b-offline-1000
 
+# 目标模型路径提供教师权重；draft_model_config（若指定）决定学生几何，不是教师配置的别名。
 model:
   target_model_path: Qwen/Qwen3-8B
   trust_remote_code: true
 
+# 读取对话的数据键与模板。普通文本在本地分词和生成监督 mask，attention 可见性由模型决定。
 dataset:
   train_data_path: ../examples/data/sample_conversations.jsonl
   chat_template: qwen
   prompt_key: conversations
 
+# 训练资源、microbatch与累积共同决定完整更新窗口；参数分片策略不改变样本单位。
+# 训练入口按本段配置每个完整窗口一条样本。offline.generate 只分配推理 GPU，每条样本单独落盘。
 training:
   attention_backend: flex_attention
   micro_batch_size: 1
@@ -25,6 +31,7 @@ training:
   training_num_nodes: 1
   ttt_length: 7
 
+# 当前适配器用单节点 TP，核对 tokenspeed.tp_size 与每引擎卡数，并要求保留最终 hidden state。
 inference:
   inference_engine_type: tokenspeed
   inference_num_gpus: 1
@@ -40,6 +47,7 @@ inference:
     mem_fraction_static: 0.8
     init_timeout: 600
 
+# global_segment_size 是客户端贡献给对象池的容量，local_buffer_size 用于接收，host_buffer_size 用于写入 staging。GB 按 1024³ 字节解析。
 mooncake:
   master_server_address: null
   metadata_server: null

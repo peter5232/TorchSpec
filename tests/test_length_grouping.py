@@ -19,6 +19,8 @@ def lengths_of(entries):
     return [sample_length_hint(e) for e in entries]
 
 
+# 离线回放提供 seq_len，已 tokenize 的样本直接数 token，推迟 tokenize 的样本只能用字符数估长度。
+# 同时提供 ID 和 prompt 时取 ID 长度。字符数在此只用于分组，无法保证和模型的 token 数相同。
 @pytest.mark.parametrize(
     "sample, expected",
     [
@@ -31,25 +33,30 @@ def test_length_hint_reads_whichever_field_is_present(sample, expected):
     assert sample_length_hint(sample) == expected
 
 
+# 把 [1, 2, 100, 3] 切成两个连续窗口，各自降序为 [2, 1] 和 [100, 3]。100 留在第二个窗口。
 def test_sorts_longest_first_within_each_chunk():
     # Chunks are positional, so the 100 in the second chunk stays there.
     assert lengths_of(length_grouped_order(samples(1, 2, 100, 3), 2)) == [2, 1, 100, 3]
 
 
+# 最后不足一个窗口的 [9, 5] 也参与局部排序。此对尾项本身已降序，单靠这条断言不能发现尾部未排序。
 def test_trailing_partial_chunk_is_sorted_too():
     assert lengths_of(length_grouped_order(samples(1, 2, 3, 4, 9, 5), 4)) == [4, 3, 2, 1, 9, 5]
 
 
+# 窗口远大于三条输入时只有一个窗口，等价于对整个列表降序排列。
 def test_small_dataset_becomes_a_full_sort():
     assert lengths_of(length_grouped_order(samples(1, 5, 3), 1024)) == [5, 3, 1]
 
 
+# 0 和 1 都保持原始顺序，分别覆盖关闭分组与每个窗口只有一条记录。
 @pytest.mark.parametrize("group_size", [0, 1])
 def test_group_size_of_one_or_less_disables_grouping(group_size):
     entries = samples(1, 5, 3)
     assert length_grouped_order(entries, group_size) == entries
 
 
+# 调用方会跨 epoch 复用数据，分组后原列表的 1、5、3 顺序仍保留。
 def test_leaves_the_input_list_untouched():
     entries = samples(1, 5, 3)
     length_grouped_order(entries, 3)
@@ -61,6 +68,8 @@ def test_groups_similar_lengths_into_neighbouring_dispatches():
     # range of lengths after grouping.
     entries = samples(*((i * 37) % 1000 for i in range(600)))
 
+    # 每次 dispatch 取连续 4 条，用 max(length)-min(length) 估计长度不齐。断言平均跨度降低到五分之一以下，
+    # 只测此人工长度分布上的邻近性，不测 padding 总量、显存峰值或吞吐。
     def mean_spread(ordered, dispatch=4):
         windows = [lengths_of(ordered[i : i + dispatch]) for i in range(0, 600, dispatch)]
         return sum(max(w) - min(w) for w in windows) / len(windows)
@@ -80,6 +89,7 @@ class MockArgs:
     length_group_size: int = 8
 
 
+# 只去掉 Ray 的远程类包装，在本进程实例化真实控制器。直接塞入带长度提示的小数据集，省去数据读取、推理与 RPC。
 def controller(dataset, **overrides):
     module_name = "torchspec.controller.training_controller"
     sys.modules.pop(module_name, None)
@@ -93,6 +103,7 @@ def controller(dataset, **overrides):
 SHUFFLE_ME = samples(*((i * 13) % 100 for i in range(32)))
 
 
+# 把准备结果按 8 条切段并检查每段长度降序。此断言固定最终局部顺序，同一文件的 epoch 测试补充随机成员变化。
 def test_grouping_runs_after_the_shuffle():
     data = controller(SHUFFLE_ME)._prepare_dataset()
 
@@ -108,6 +119,7 @@ def test_disabled_grouping_leaves_the_shuffled_order():
     assert lengths_of(grouped) != lengths_of(plain)
 
 
+# 训练中途恢复按已消费记录数切片，因此同 seed、同 epoch 两次创建控制器要得到相同的 data_id 顺序。
 def test_same_epoch_rebuilds_the_same_order():
     # Mid-epoch resume slices this order, so it has to be reproducible.
     first = controller(SHUFFLE_ME)._prepare_dataset()
@@ -115,11 +127,13 @@ def test_same_epoch_rebuilds_the_same_order():
     assert [e["data_id"] for e in first] == [e["data_id"] for e in second]
 
 
+# 先完成 shuffle 与分组，再跳过已消费的前 10 条。先切输入再排序会重新划分分组窗口。
 def test_skip_slices_the_grouped_order():
     actor = controller(SHUFFLE_ME)
     assert actor._prepare_dataset(skip=10) == actor._prepare_dataset()[10:]
 
 
+# 固定输入和 seed，只改 epoch，比较第一个窗口内的样本集合，避免只测到同一批样本的重排。
 def test_each_epoch_groups_different_samples_together():
     actor = controller(SHUFFLE_ME)
     epoch0 = actor._prepare_dataset()

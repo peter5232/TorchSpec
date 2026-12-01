@@ -22,6 +22,7 @@ def kimi_template():
     return TEMPLATE_REGISTRY.get("kimi-k25-vlm")
 
 
+# 用字典模拟多模态转换器的输出格式。URL 只是元数据，本例不运行转换器，也不访问图片链接。
 @pytest.fixture
 def sample_converted_data():
     """Sample data in the format produced by convert_multimodal_dataset.py"""
@@ -52,6 +53,7 @@ def sample_converted_data():
     }
 
 
+# 几轮对话具有不同图像、历史 reasoning 与回答字符串，便于定位格式化后哪一段保留。
 @pytest.fixture
 def sample_multi_turn_data():
     """Multi-turn conversation sample."""
@@ -100,6 +102,7 @@ def sample_multi_turn_data():
     }
 
 
+# 将模型专用控制符映射成固定 ID、为普通片段动态编号。大部分集成测试只集成 TorchSpec 预处理，tokenizer 是本地替身。
 class MockKimiTokenizer:
     """Mock tokenizer for testing without real model."""
 
@@ -182,6 +185,7 @@ def mock_tokenizer():
     return MockKimiTokenizer()
 
 
+# 从转换器风格的消息对象走真实 Kimi parser。解码返回 ID 后应看见媒体标记、助手 reasoning 和答案。
 class TestEndToEndParsing:
     """End-to-end parsing tests."""
 
@@ -220,9 +224,11 @@ class TestEndToEndParsing:
         assert loss_mask.sum() > 0
 
         decoded = mock_tokenizer.decode(input_ids.tolist())
+        # 三轮都还保有助手角色头；前面的字符串断言验证只移除前两轮的 thinking，不移除前两轮答案。
         assert decoded.count("<|im_assistant|>") == 3
 
 
+# 从一条或两条样本调用真实 preprocess_conversations，验证一条输入对应一对 ID 与压缩 mask。
 class TestPreprocessConversationsIntegration:
     """Integration tests for preprocess_conversations with kimi-k25 template."""
 
@@ -280,6 +286,8 @@ class TestPreprocessConversationsIntegration:
             {
                 "input_ids": result["input_ids"][0],
                 "attention_mask": result["attention_mask"][0],
+                # 将压缩 mask 解为 T 维并加 [1, T] 的样本维度；collator 消费逐 token 的监督掩码和 attention 掩码。
+                # 现有断言检查输出字段，未验证混合长度批次的 padding 内容。
                 "loss_mask": unpack_loss_mask(result["packed_loss_mask"][0])[None, :],
             }
         ]
@@ -292,6 +300,7 @@ class TestPreprocessConversationsIntegration:
         assert "attention_mask" in batch
 
 
+# 调试时显式选择也返回渲染字符串，默认关闭。批次用例比较文本列表与 token 样本列表长度，未逐条反解比较。
 class TestReturnFormattedText:
     """Tests for return_formatted_text and add_generation_prompt parameters."""
 
@@ -343,6 +352,7 @@ class TestReturnFormattedText:
         assert len(result["formatted_text"]) == len(result["input_ids"])
 
 
+# 真实读写临时 JSONL，再把样本交给 parser 或批量预处理。磁盘序列化是真实的，分词仍来自替身。
 class TestJsonlFileIntegration:
     """Test reading from JSONL files (simulating converted dataset)."""
 
@@ -396,6 +406,8 @@ class TestJsonlFileIntegration:
 class TestRealTokenizerIntegration:
     """Integration tests with real Kimi tokenizer."""
 
+    # 用实际 Kimi-K2.5 tokenizer 和自定义代码验证控制符出现在解码文本与 ID 流中。
+    # 不可加载时跳过。这组没有权重、GPU 或真实媒体处理过程。
     @pytest.fixture
     def real_tokenizer(self):
         try:

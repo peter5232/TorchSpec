@@ -1,3 +1,5 @@
+# 这是被 source 的变量解析库，不独立启动服务；调用方须先设置 PROJECT_ROOT。
+# 版本、固定 commit 和补丁目录必须相互对应，不能只换 pip 包版本却继续用旧 hunk。
 # Shared SGLang version / base-commit / patch-path resolution for TorchSpec tooling.
 #
 # After sourcing, the following variables are available:

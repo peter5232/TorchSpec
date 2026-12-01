@@ -1,3 +1,5 @@
+# 中文阅读：NVFP4教师的decode样例，推理TP4与训练2卡分别加载模型；量化教师不意味着训练优化器也量化。
+# 配置字段和运行入口见 docs/reading-guide/zh/configuration-catalog.md。
 # Kimi-K2.5 NVFP4 Eagle3 online training (train with decode mode)
 #
 # This extends the regular Kimi training to enable EAGLE3 speculative decoding:
@@ -14,6 +16,7 @@
 #   python -m torchspec.train_entry \
 #       --config configs/train_with_decode/sglang_kimi_k25_nvfp4.yaml
 
+# 目标模型路径提供教师权重；draft_model_config（若指定）决定学生几何，不是教师配置的别名。
 model:
   target_model_path: nvidia/Kimi-K2.5-NVFP4
   trust_remote_code: true
@@ -21,11 +24,14 @@ model:
   embedding_key: language_model.model.embed_tokens.weight
   draft_model_config: configs/draft_models/kimi_k25_eagle3.json
 
+# 这里提供生成用 prompt。训练监督区间由 decode 回包的 prompt/completion 长度重新构造。
 dataset:
   train_data_path: liuhaotian/LLaVA-Instruct-150K
   chat_template: kimi-k25-vlm
   prompt_key: conversations
 
+# 训练资源、microbatch与累积共同决定完整更新窗口；参数分片策略不改变样本单位。
+# 本文件普通完整窗口：1×2个训练rank × 每rank 2样本 × 累积1 = 4样本；CLI覆盖后应重算。
 training:
   max_seq_length: 8192
   seed: 42
@@ -44,6 +50,7 @@ training:
   max_concurrent_batches: 1
   gradient_checkpointing: true
 
+# SGLang 适配器要求 PP=1，依据每节点分配卡数和 nnodes 计算副本 TP。batch/pool 水位控制供料节奏。
 inference:
   inference_engine_type: sgl
   inference_num_gpus: 4
@@ -72,6 +79,7 @@ inference:
       log_requests_level: 0
       speculative_draft_attention_backend: flashinfer
 
+# 生成侧采样/草稿参数；只在decode训练路径使用，周期权重同步不等于每次optimizer.step立即刷新服务。
 decode:
   max_new_tokens: 512
   temperature: 1.0
@@ -85,6 +93,7 @@ decode:
   cuda_graph_max_bs: 8
   max_running_requests: 8
 
+# global_segment_size 是客户端贡献给对象池的容量，local_buffer_size 用于接收，host_buffer_size 用于写入 staging。GB 按 1024³ 字节解析。
 mooncake:
   master_server_address: null
   metadata_server: null

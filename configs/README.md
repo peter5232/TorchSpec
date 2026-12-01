@@ -1,3 +1,5 @@
+> **中文阅读入口：配置加载、覆盖顺序与逐文件用途。** 从[原理与源码导读](../docs/reading-guide/zh/configuration-walkthrough.md)建立阅读顺序，再查[配套细节](../docs/reading-guide/zh/configuration-catalog.md)。下文保留原有说明；具体配置和支持边界请对照当前源码。
+
 # Configs
 
 Training configuration files for TorchSpec Eagle3 distillation.

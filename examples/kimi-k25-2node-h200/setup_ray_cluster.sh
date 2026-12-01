@@ -1,4 +1,6 @@
 #!/bin/bash
+# 每台节点分别运行：head注册GCS，worker加入同一地址；这一步只建资源集群，不加载教师或草稿。
+# --num-gpus 8 是显式资源声明，不能靠它把不足8张物理卡变成8卡；角色提示不等于硬节点亲和。
 # Ray cluster setup for Kimi-K2.5 BF16 Eagle3 2-node training
 #
 # Node layout:
@@ -45,6 +47,7 @@ echo "Kimi-K2.5 BF16 2-Node Ray Cluster"
 echo "NODE_ROLE: $NODE_ROLE  LOCAL_IP: $LOCAL_IP"
 echo "=============================================="
 
+# 两种角色都会先ray stop --force，再start；会停止本机已有Ray服务，不会同时重启远端节点。
 case "$NODE_ROLE" in
   head)
     echo "=== Starting Ray HEAD node (training, 8 GPUs, GPU 0-7) ==="

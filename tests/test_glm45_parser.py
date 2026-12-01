@@ -30,6 +30,7 @@ GLM_MODEL = "zai-org/GLM-4.5"
 _tokenizer_cache: dict = {}
 
 
+# 渲染用真实 GLM-4.5 tokenizer，按模型标识缓存；任意加载失败会跳过相应用例。没有加载模型权重或执行 forward。
 def _glm_tokenizer():
     if GLM_MODEL in _tokenizer_cache:
         return _tokenizer_cache[GLM_MODEL]
@@ -48,6 +49,8 @@ def glm45_template():
     return TEMPLATE_REGISTRY.get("glm45")
 
 
+# GLM 的轮末边界取下一条用户角色头，验证注册表用同一标记定义 user_header 和 end_of_turn_token，
+# 并选 general 路径来保留内联的推理文本。
 class TestGlm45TemplateRegistration:
     def test_template_registered(self):
         assert "glm45" in TEMPLATE_REGISTRY.get_all_template_names()
@@ -65,6 +68,7 @@ class TestGlm45TemplateRegistration:
         assert glm45_template.parser_type == "general"
 
 
+# object() 足以替代这里未使用的 tokenizer：工厂读取模板决定 parser 类型，此例不分词。
 class TestGlm45ParserDispatch:
     def test_dispatches_to_general_parser(self, glm45_template):
         # create_parser only reads the template in __init__ (no tokenizer method
@@ -89,6 +93,7 @@ class TestGlm45RenderAndMask:
         {"role": "assistant", "content": "<think>second reasoning</think>Second answer here."},
     ]
 
+    # 给已经带 thinking 标签的 assistant 内容渲染后，只截助手消息，计开闭标签各一。重复插入 opener 会打破检查。
     def test_single_think_no_doubling(self, glm45_template):
         tokenizer = _glm_tokenizer()
         parser = create_parser(tokenizer, glm45_template)
@@ -109,6 +114,7 @@ class TestGlm45RenderAndMask:
         mask_list = mask.squeeze().tolist()
         assert sum(mask_list) > 0
         masked = tokenizer.decode([i for i, m in zip(ids_list, mask_list) if m == 1])
+        # 从 token/mask 配对中挑出监督位置再解码，确认推理段与回答都在监督内。子串断言无法约束每个边界 token。
         # Both the inline reasoning AND the answer are training targets for the draft.
         assert "add two and two" in masked
         assert "The answer is 4" in masked
@@ -126,6 +132,7 @@ class TestGlm45RenderAndMask:
         # Last turn (reasoning + answer) is supervised...
         assert "second reasoning" in masked
         assert "Second answer here." in masked
+        # 末轮和首轮正文特意用不同短语，断言选中的 token 解码结果没有较早推理或回答。
         # ...and the earlier assistant turn is excluded under last_turn_only.
         assert "first reasoning" not in masked
         assert "First answer here." not in masked

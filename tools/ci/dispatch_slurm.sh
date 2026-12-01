@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# 把源码快照复制到独立运行目录，再交给 Slurm；提交成功不是 GPU 测试已经通过。
+# 镜像与模型快照先检查存在，最终以 sacct 的 COMPLETED 判断；产物复制在作业退出后执行。
 set -euo pipefail
 
 if [[ $# -ne 2 ]]; then
@@ -31,6 +33,7 @@ run_script="${TORCHSPEC_CI_RUN_SCRIPT:-tools/ci/run_2gpu_training_smoke.sh}"
 ci_mode="${TORCHSPEC_CI_MODE:-standard}"
 pp_max_relative_loss_diff="${TORCHSPEC_CI_PP_MAX_REL_LOSS_DIFF:-0.01}"
 
+# 默认run_id=manual含字母，会被下一段只允许数字/连字符的检查拒绝；本地调用需理解实际入口约束。
 case "${run_key}" in
   *[!0-9-]*) echo "Unsafe run key: ${run_key}" >&2; exit 2 ;;
 esac
@@ -95,6 +98,7 @@ cancel_job() {
     scancel "${job_id}"
   fi
 }
+# 这里只捕获INT/TERM；普通命令失败触发set -e并没有EXIT trap保证撤销已提交作业。
 trap cancel_job INT TERM
 
 while true; do

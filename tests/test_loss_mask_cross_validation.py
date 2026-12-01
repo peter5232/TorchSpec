@@ -56,6 +56,8 @@ REFERENCE_MODELS: dict[str, str] = {
 _tokenizer_cache: dict = {}
 
 
+# 从注册表枚举同时有 header 和 turn 结束标记的模板。缺少参考模型、tokenizer 加载失败或 parser 输出全零时仍会跳过。
+# 因此参数化覆盖范围取决于本地缓存、授权与外部模型可用性。
 def _testable_templates():
     """Templates that support dynamic loss mask (need both header and end token)."""
     for name in TEMPLATE_REGISTRY.get_all_template_names():
@@ -64,6 +66,7 @@ def _testable_templates():
             yield name
 
 
+# 按模型名缓存实际 tokenizer 以复用下载与配置。此处不是手写分词替身，可能加载仓库的自定义 tokenizer。
 def _get_tokenizer(template_name):
     model_path = REFERENCE_MODELS.get(template_name)
     if model_path is None:
@@ -83,6 +86,8 @@ def _get_tokenizer(template_name):
     return tokenizer
 
 
+# 完整 header 和去末尾换行的 header 分开编码，把词元数差记为跳过量，模拟生产匹配器。
+# 例如匹配剥去换行的 header 后，跳过模板自带的换行再开始给正文计 loss。
 def _get_header_ids_and_skip(tokenizer, template):
     """Replicate get_assistant_token_ids() logic for the test."""
     full_ids = tokenizer.encode(template.assistant_header, add_special_tokens=False)
@@ -102,6 +107,7 @@ def _first_diff(a, b):
     return None
 
 
+# parser 将模板轮末标记计入原掩码，而动态 token 扫描排除它。统一比较口径后才逐 token 对齐。
 def _strip_end_tokens_from_mask(mask_list, ids_list, end_ids):
     """Zero out end-of-turn token positions in a mask.
 
@@ -145,6 +151,7 @@ def _cross_validate(template_name, messages, last_turn_only=False):
 
     engine_ids = tokenizer.encode(formatted, add_special_tokens=False)
 
+    # 先确认两条路径面对完全相同的 token 序列。仅凭相同 mask 长度无法定位不同的分词边界。
     assert gt_ids_list == engine_ids, (
         f"[{template_name}] Tokenization mismatch: "
         f"parser produced {len(gt_ids_list)} tokens, "
@@ -154,6 +161,7 @@ def _cross_validate(template_name, messages, last_turn_only=False):
     # Parser includes end_of_turn_token in mask; dynamic mask does not.
     normalized_gt = _strip_end_tokens_from_mask(gt_mask_list, engine_ids, end_ids)
 
+    # 去掉结束标记后仍须存在监督位置，避免两份空掩码相等带来伪通过。
     assert sum(normalized_gt) > 0, (
         f"[{template_name}] After stripping end tokens, parser mask is all zeros — "
         f"this likely means the parser only matched end tokens as content"
@@ -167,6 +175,7 @@ def _cross_validate(template_name, messages, last_turn_only=False):
         skip_after_header=skip_after,
     )
 
+    # 既报第一个偏差索引，也报两边监督数。逐位置相等比只比 1 的总数更能发现边界平移。
     diff_idx = _first_diff(normalized_gt, dyn_mask.tolist())
     assert normalized_gt == dyn_mask.tolist(), (
         f"[{template_name}] Loss mask mismatch "
@@ -202,6 +211,7 @@ def test_multi_turn_last_turn_only(template_name):
     _cross_validate(template_name, MESSAGES_MULTI_TURN, last_turn_only=True)
 
 
+# 正文开头有换行，可能与 header 尾部换行形成不同 BPE 分词，单独覆盖这条边界。
 @pytest.mark.parametrize("template_name", list(_testable_templates()))
 def test_leading_newlines(template_name):
     """Dynamic mask matches parser when content starts with newlines (BPE merge edge case)."""

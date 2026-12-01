@@ -1,4 +1,6 @@
 #!/bin/bash
+# 默认16卡训练、24卡推理；每引擎TP4时有6个独立教师副本，不是一份TP24模型。
+# 先解析合并配置来推导checkpoint目录，再把load_path作为CLI传回；打印存在目录不等于恢复已验证。
 # MiniMax-M2.5 Eagle3 training
 #
 # GPU allocation (40 GPUs across 5 nodes):
@@ -56,6 +58,7 @@ print(args.checkpoint_dir or "")
 PY
 )
 
+# 只要推导出checkpoint_dir就传load_path，即使tracker不存在；最终加载行为由Trainer/checkpoint实现决定。
 RESUME_ARGS=()
 if [ -n "$CHECKPOINT_DIR" ]; then
   RESUME_ARGS=(training.load_path="$CHECKPOINT_DIR")
@@ -83,6 +86,8 @@ echo "  Inference GPUs: $INFERENCE_GPUS ($((INFERENCE_GPUS / INFERENCE_GPUS_PER_
 echo "Extra args: $*"
 echo "=============================================="
 
+# 末尾 "$@" 作为更晚的dotlist覆盖值传入；脚本前面打印的GPU/配置值可能不是最终生效值。
+# 解析器以CWD处理部分本地路径；本脚本定位ROOT_DIR不等于已经cd到仓库根目录。
 python3 -m torchspec.train_entry \
     --config "$CONFIG_FILE" \
     training.training_num_nodes="$TRAIN_NODES" \

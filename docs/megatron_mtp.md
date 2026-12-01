@@ -1,3 +1,5 @@
+> **中文阅读入口：MTP 的布局转换与模型并行边界。** 从[原理与源码导读](reading-guide/zh/mtp-walkthrough.md)建立阅读顺序，再查[配套细节](reading-guide/zh/distributed-walkthrough.md)。下文保留原有说明；具体配置和支持边界请对照当前源码。
+
 # Megatron-Core MTP training
 
 TorchSpec can train a model's own MTP layer with Megatron-Core's native

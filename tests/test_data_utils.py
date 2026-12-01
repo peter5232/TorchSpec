@@ -11,6 +11,7 @@ from torchspec.data.utils import is_local_data_path
 # ---------------------------------------------------------------------------
 
 
+# 这些相对路径、绝对路径、家目录形式和已知文件后缀只检查分类，不要求文件存在。
 @pytest.mark.parametrize(
     "path",
     [
@@ -27,6 +28,7 @@ def test_is_local_data_path_true(path):
     assert is_local_data_path(path) is True
 
 
+# 仓库 ID 也含有斜杠，不能单凭斜杠认定本地文件，否则会把 Hub 数据送给本地 loader。
 @pytest.mark.parametrize(
     "path",
     [
@@ -39,6 +41,7 @@ def test_is_local_data_path_false_for_hub_ids(path):
     assert is_local_data_path(path) is False
 
 
+# 临时工作目录中的裸目录名没有后缀，确实存在时仍应选择本地路径。
 def test_is_local_data_path_existing_dir(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     (tmp_path / "my_dataset").mkdir()
@@ -59,6 +62,8 @@ def test_load_hf_dataset_treats_existing_relative_dir_as_local(tmp_path, monkeyp
 
     called = {}
 
+    # 保留真实目录和 JSONL 文件发现，替换 datasets.load_dataset 并记录参数。断言约束格式、split、streaming 和入选文件，
+    # 不读取 JSONL 中的样本内容，也不访问 Hugging Face Hub。
     def fake_load_dataset(fmt, data_files, split, streaming):
         called["fmt"] = fmt
         called["data_files"] = data_files

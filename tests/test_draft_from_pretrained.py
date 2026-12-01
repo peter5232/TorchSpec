@@ -113,11 +113,13 @@ DRAFT_FAMILIES = {
 }
 
 
+# 四套缩小配置经真实 Auto 分发到相应模型，统一 FP32；EAGLE 两套输入词表 128、输出词表 64，方便区分 embedding/head。
 def _build(config_dict):
     config = AutoDraftModelConfig.from_dict(config_dict)
     return AutoEagle3DraftModel.from_config(config, torch_dtype=torch.float32)
 
 
+# Transformers 5 在 post_init 中通常填绑定表，草稿自己构造模块，因此显式空表是这里依赖的加载约定。
 class TestTiedWeightsKeysDeclared(unittest.TestCase):
     def test_base_classes_declare_an_empty_mapping(self):
         self.assertEqual(Eagle3DraftModel.all_tied_weights_keys, {})
@@ -131,6 +133,8 @@ class TestTiedWeightsKeysDeclared(unittest.TestCase):
 
 
 class TestFromPretrainedRoundTrip(unittest.TestCase):
+    # 每个家族都实际写入并重读临时目录；用原 config 分派并逐键逐元素精确比较，确保参数与 buffer 都能恢复。
+    # 这是本地 HF 保存接口的往返，与训练 DCP 及推理发布格式的验证分开。
     def test_round_trip_preserves_every_parameter(self):
         for name, config_dict in DRAFT_FAMILIES.items():
             with self.subTest(family=name):
@@ -150,6 +154,7 @@ class TestFromPretrainedRoundTrip(unittest.TestCase):
                         msg=f"{name}: {key} changed across the round trip",
                     )
 
+    # Llama 小模型的 embedding 是 [128,64]、head 是 [64,64]。对象不同且几何不同，空绑定表与该实例一致。
     def test_embeddings_are_not_tied_to_the_lm_head(self):
         # Empty is only the correct mapping while this holds.
         model = _build(_LLAMA_EAGLE3)

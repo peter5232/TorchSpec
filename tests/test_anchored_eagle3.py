@@ -62,6 +62,7 @@ _EAGLE4_SWITCHES = {
 }
 
 
+# 小型 CUDA FP32 MLA 草稿，H=64、4 头。K 由 32 维压缩支路和 8 维共享 RoPE 支路构造，与 Llama 直接投影有别。
 def _mla_draft():
     """A DeepSeek-style draft: keys come from the compressed kv_a/kv_b pair."""
     from transformers.models.deepseek_v3.configuration_deepseek_v3 import DeepseekV3Config
@@ -97,7 +98,9 @@ def _mask(anchors, keep, kv_len):
     return anchored_bool_mask(anchors, keep, S, N, kv_len)[0, 0]
 
 
+# CPU 布尔真值表，S=12、N=4、锚点位置 [2,5,8,10]。槽号只决定后缀链，锚点原位置决定首轮因果边界。
 class TestAnchoredMask(unittest.TestCase):
+    # 比如槽 1 的锚点位置是 5，首轮只见列 0…5，与 dense 的第 5 行前 12 列逐值相等。
     def test_context_rows_match_the_dense_eagle3_mask(self):
         """Anchor a must see exactly what dense position a sees in the context block."""
         q = torch.arange(S).view(-1, 1).expand(S, 2 * S)
@@ -110,6 +113,7 @@ class TestAnchoredMask(unittest.TestCase):
         for slot, position in enumerate(ANCHORS[0].tolist()):
             torch.testing.assert_close(anchored[slot, :S], dense[position, :S])
 
+    # 两轮后缀各 4 列，故两个切片都应等于 4×4 单位矩阵。槽 1 只能读列 13、17。
     def test_each_anchor_sees_only_its_own_chain_slot(self):
         depth = 2
         anchored = _mask(ANCHORS, KEEP, S + depth * N)
@@ -120,6 +124,7 @@ class TestAnchoredMask(unittest.TestCase):
                 chain[:, block * N : (block + 1) * N], torch.eye(N, dtype=torch.bool)
             )
 
+    # W=3 时位置 5 的上下文键是 3、4、5，位置 0 只有 0。逐行手算后再和 anchored 拷出的前缀比较。
     def test_window_keeps_the_last_w_context_keys(self):
         """Query q sees context keys q - W + 1 .. q, and an anchor sees what its position sees."""
         W = 3
@@ -132,6 +137,7 @@ class TestAnchoredMask(unittest.TestCase):
         for slot, position in enumerate(ANCHORS[0].tolist()):
             torch.testing.assert_close(anchored[slot, :S], dense[position])
 
+    # keep[1]=False 把该查询行的上下文及链都屏蔽，保留槽 0 作为掩码非空的对照。
     def test_keep_mask_blanks_a_padded_anchor(self):
         keep = torch.tensor([[True, False, True, True]])
         anchored = _mask(ANCHORS, keep, S + N)
@@ -140,7 +146,9 @@ class TestAnchoredMask(unittest.TestCase):
         self.assertTrue(anchored[0].any())
 
 
+# 端到端测试使用真实小草稿和合成教师数据，不加载教师权重；除了 MRoPE 构造拒绝用例，其余依赖 CUDA；anchored wrapper 实际用布尔 mask + SDPA。
 class TestAnchoredModel(unittest.TestCase):
+    # 默认教师特征 [1,64,192] 是三层各 64 维拼接，目标分布 [1,68,128] 为序列加四个深度的缓冲。
     def _batch(self, bsz=1, seq=64, hidden=64):
         return dict(
             input_ids=torch.randint(0, 128, (bsz, seq), device="cuda"),
@@ -171,6 +179,8 @@ class TestAnchoredModel(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "MRoPE"):
             AnchoredEagle3Model(draft_model=draft, length=T, attention_backend="flex_attention")
 
+    # 4 条查询链收集自长度 64 的序列，RoPE 必须覆盖原位置及深度偏移；只按 N=4 建表会越界。
+    # 该测试实际选择 SDPA，CUDA 断言只核对四个 loss 有限。
     @unittest.skipUnless(torch.cuda.is_available(), "FlexAttention path needs CUDA")
     def test_mla_draft_with_far_fewer_anchors_than_positions(self):
         """The rotary table must span the sequence, not the anchor count.
@@ -190,6 +200,7 @@ class TestAnchoredModel(unittest.TestCase):
         for loss in plosses:
             self.assertTrue(torch.isfinite(loss))
 
+    # 延迟教师保留 [1,68,64] 隐藏和 [128,64] 输出头，只投影采样目标行。这里只验证四轮结果有限。
     @unittest.skipUnless(torch.cuda.is_available(), "FlexAttention path needs CUDA")
     def test_lazy_target_path(self):
         """Full-vocab configs use LazyTarget; PrecomputedTarget only appears with pruning."""
@@ -214,6 +225,7 @@ class TestAnchoredModel(unittest.TestCase):
         for loss in plosses:
             self.assertTrue(torch.isfinite(loss))
 
+    # 冻结 embedding 后把四轮 loss 相加反传，检查其余应训练参数都有非零、有限梯度。
     @unittest.skipUnless(torch.cuda.is_available(), "FlexAttention path needs CUDA")
     def test_every_trainable_parameter_receives_a_gradient(self):
         """A disconnected component would train silently; assert the whole graph is live."""
@@ -233,6 +245,7 @@ class TestAnchoredModel(unittest.TestCase):
         self.assertEqual(missing, [], f"no gradient reached: {missing}")
         self.assertEqual(nonfinite, [], f"non-finite gradient: {nonfinite}")
 
+    # 每轮重建模型，只反传指定深度的损失并检查 q_proj。避免总体 loss 有梯度却掩盖某轮断图。
     @unittest.skipUnless(torch.cuda.is_available(), "FlexAttention path needs CUDA")
     def test_each_depth_contributes_gradient(self):
         """Every TTT depth must be differentiable on its own, not just the sum."""
@@ -247,6 +260,7 @@ class TestAnchoredModel(unittest.TestCase):
             self.assertTrue(torch.isfinite(grad).all() and grad.any(), f"depth {depth}")
 
 
+# 匹配组使用真实 CUDA SDPA，小 Llama 和 DeepSeek MLA 同时覆盖三种损失；结构开关按同一方法单独比较。
 class TestMatchesDense(unittest.TestCase):
     """Anchored must be a faithful reimplementation of the dense TTT unroll.
 
@@ -271,6 +285,7 @@ class TestMatchesDense(unittest.TestCase):
             with self.subTest(switch=name):
                 self._assert_matches_dense(lambda: self._llama_draft(**overrides))
 
+    # 同种子对照 EAGLE3 的 window=8 被忽略、EAGLE4 的 window 改变 loss。后续拒绝测试验证未支持该窗口的四个后端。
     def test_sliding_window_is_eagle4_only_and_changes_attention(self):
         plain = self._assert_matches_dense(self._llama_draft)
         # An EAGLE3 config's sliding_window is ignored, as in Qwen-derived drafts.
@@ -291,11 +306,14 @@ class TestMatchesDense(unittest.TestCase):
             ):
                 AutoEagle3DraftModel.from_config(config, attention_backend=backend)
 
+    # 不使用 RoPE 时余弦全为 1、正弦全为 0，全位置旋转对 Q/K 恒等。
     def test_nope_rotates_by_identity(self):
         rope = self._llama_draft(use_rope=False).midlayer.self_attn.rotary_emb
         cos, sin = rope(torch.zeros(1, 1, 8, 16, device="cuda"), seq_len=8)
         self.assertTrue(bool((cos == 1).all()) and bool((sin == 0).all()))
 
+    # 64 位置中前 40 监督，且预算 64 大过 39 个候选；所有可用锚点都入选，从而消除抽样差异。
+    # 只比较第 1…3 轮，因为第 0 轮 dense 还包括不具备监督后继的最后一个位置。人为 coverage 在 LK 路径一同收集。
     def _assert_matches_dense(self, make_draft, loss_type="forward_kl"):
         torch.manual_seed(0)
         seq, hidden, supervised = 64, 64, 40
@@ -339,6 +357,7 @@ class TestMatchesDense(unittest.TestCase):
         return dense_losses
 
 
+# 以目标位置为键集合记录见过的深度。分母只含至少覆盖一次的 token，指标不是整批监督覆盖率。
 def _depth_coverage(anchors, keep, loss_mask, seq, ttt):
     """(fraction of supervised tokens seen at every depth, mean depths per token)."""
     from collections import defaultdict
@@ -355,6 +374,7 @@ def _depth_coverage(anchors, keep, loss_mask, seq, ttt):
     return sum(c == ttt for c in counts) / len(counts), sum(counts) / len(counts)
 
 
+# 这些 CPU 测试按有效候选序号抽样；窗口回绕时槽顺序可乱，比较间距前先排序并舍弃最大间隙。
 class TestAnchorGap(unittest.TestCase):
     """``max_gap`` caps how many supervised positions sit between neighbouring anchors.
 
@@ -382,11 +402,13 @@ class TestAnchorGap(unittest.TestCase):
         diffs = sorted(b - a for a, b in zip(kept, kept[1:]))
         return set(diffs[:-1]) or set(diffs)
 
+    # 预算少于有效候选，max_gap=0 和 2 分别得到候选步长 1 和 3。
     def test_gap_sets_the_spacing_between_anchors(self):
         for gap in (0, 2):
             _, kept = self._kept(4096, 3000, 128, max_gap=gap)
             self.assertEqual(self._spacings(kept), {gap + 1}, f"max_gap={gap}")
 
+    # 默认 cap=block_size+1：样本较短时用 floor(1499/512)=2，样本很长时步长从约 124 截到 17。
     def test_default_gap_spreads_anchors_but_never_past_block_size(self):
         # valid // num_anchors == 2, well under the cap, so anchors span the whole sample
         _, spread = self._kept(2048, 1500, 512, ttt=16)
@@ -396,6 +418,7 @@ class TestAnchorGap(unittest.TestCase):
         _, capped = self._kept(8192, 8000, 64, ttt=16)
         self.assertEqual(self._spacings(capped), {17})
 
+    # 四轮中步长 5 基本使每个已见 token 只命中一轮；步长 1 的重叠窗口使超过 90% 的已见 token 四轮都命中。
     def test_gap_zero_restores_depth_coverage(self):
         seq, supervised, n = 2048, 1500, 128
         mask = self._mask(seq, supervised)
@@ -411,11 +434,13 @@ class TestAnchorGap(unittest.TestCase):
         self.assertGreater(full_adjacent, 0.9, f"max_gap=0 covers nearly all, got {full_adjacent}")
         self.assertGreater(mean_adjacent, mean_pinned)
 
+    # 监督前缀长 200，最后一个没有监督后继，故预算充分时应恰选 0…198。
     def test_every_valid_position_is_used_when_the_budget_allows(self):
         for gap in (None, 0, 4):
             _, kept = self._kept(512, 200, 512, max_gap=gap)
             self.assertEqual(kept, list(range(199)), f"max_gap={gap}")
 
+    # 只替换随机相位为 0.99，其余生产采样真实执行。512 个槽从候选尾部回绕，必须同时命中 699 和 0；不做频率统计。
     def test_window_wraps_so_every_candidate_stays_reachable(self):
         """The phase is drawn over every candidate and the window wraps past the end.
 
@@ -438,6 +463,7 @@ class TestAnchorGap(unittest.TestCase):
         self.assertEqual(kept[-1], valid - 1, "the last candidate must be reachable")
         self.assertEqual(kept[0], 0, "and the window must wrap round to the first")
 
+    # 两个监督片段之间有 500 位置空洞，任意所测 gap 下都必须保证 a 与 a+1 同时监督。
     def test_never_selects_unsupervised_positions(self):
         # two supervised spans with a hole, as in a multi-turn conversation
         mask = torch.zeros(1, 2048)

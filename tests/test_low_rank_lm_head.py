@@ -53,6 +53,7 @@ _EAGLE3 = {
 }
 
 
+# H=64、V=128 的真实单层 EAGLE3，比较时只改 head 配置，避免骨干参数差异。
 def _build(**overrides):
     torch.manual_seed(0)
     config = AutoDraftModelConfig.from_dict({**_EAGLE3, **overrides})
@@ -65,6 +66,7 @@ def _tmpdir(test: unittest.TestCase) -> Path:
     return Path(directory.name)
 
 
+# divisor=8 得 rank=8；down [8,64]、up [128,8] 共 1536 个参数，比稠密头少 6656 个。
 class TestLowRankHead(unittest.TestCase):
     def test_shapes_and_parameter_count(self):
         head = LowRankHead(H, V, DIVISOR)
@@ -73,6 +75,7 @@ class TestLowRankHead(unittest.TestCase):
         self.assertEqual(tuple(head.up.weight.shape), (V, RANK))
         self.assertEqual(sum(p.numel() for p in head.parameters()), RANK * (H + V))
 
+    # 用 [5,64] 输入比较两段投影与显式计算 up@down 后的一次线性，两条路径均输出 [5,128]。
     def test_forward_matches_the_materialized_product(self):
         head = LowRankHead(H, V, DIVISOR)
         hidden = torch.randn(5, H)
@@ -80,6 +83,7 @@ class TestLowRankHead(unittest.TestCase):
         dense = head.up.weight @ head.down.weight
         torch.testing.assert_close(head(hidden), F.linear(hidden, dense), atol=1e-5, rtol=1e-5)
 
+    # 直接构造因子头时 divisor 必须 ≥2；超过 H 又会使整数除法的 rank 降成 0。
     def test_divisor_must_shrink_the_head(self):
         for bad in (0, 1, -1):
             with self.assertRaisesRegex(ValueError, "at least 2"):
@@ -92,12 +96,14 @@ class TestLowRankHead(unittest.TestCase):
     def test_rank_is_hidden_size_over_divisor(self):
         self.assertEqual(LowRankHead(H, V, 4).rank, H // 4)
 
+    # 保存两个有明确应用顺序的权重键，供加载方区别 down/up。
     def test_state_dict_uses_the_down_up_convention(self):
         keys = set(LowRankHead(H, V, DIVISOR).state_dict())
 
         self.assertEqual(keys, {"down.weight", "up.weight"})
 
 
+# 未配置除数时走 dense，配置除数时走因子头；低秩组合要求完整输出词表，32 对 128 显式拒绝。
 class TestBuildLmHead(unittest.TestCase):
     def test_no_rank_gives_a_dense_linear(self):
         config = AutoDraftModelConfig.from_dict(dict(_EAGLE3))
@@ -120,6 +126,7 @@ class TestBuildLmHead(unittest.TestCase):
             build_lm_head(config, H, 32, V)
 
 
+# loss 接口直接接权重。稠密情况做一次 F.linear；低秩中间结果 [5,8]，最终 logits 仍是 [5,128]。
 class TestProject(unittest.TestCase):
     """The loss path takes the two factors rather than a materialized head."""
 
@@ -137,6 +144,7 @@ class TestProject(unittest.TestCase):
         )
 
 
+# 检查 loss 能拿到可选 up 因子、冻结覆盖两段、全模型可训练参数之差等于两种 head 的参数差。
 class TestModelIntegration(unittest.TestCase):
     def test_draft_exposes_both_factors_to_the_loss(self):
         model = _build(lm_head_rank_divisor=DIVISOR)
@@ -173,6 +181,7 @@ class TestModelIntegration(unittest.TestCase):
 
 
 class TestSeeding(unittest.TestCase):
+    # 临时目标只存稠密 [V,H]，当前加载入口不会做矩阵分解，必须拒绝直接初始化因子头。
     def test_seeding_a_factorized_head_from_the_target_is_refused(self):
         directory = _tmpdir(self) / "target"
         directory.mkdir(parents=True, exist_ok=True)

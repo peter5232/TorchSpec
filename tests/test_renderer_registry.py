@@ -33,6 +33,7 @@ class StubTokenizer:
         self.calls = []
 
 
+# 字符 ord 充当 token 一个字符一位，媒体使用单独占位。可手算 assistant 正文的 mask，避开模型 tokenizer 和真实图片。
 class StubRenderer:
     """Character-level renderer: one token per content character."""
 
@@ -65,6 +66,7 @@ class StubRenderer:
         assistant_indices = [
             index for index, msg in enumerate(messages) if msg["role"] == "assistant"
         ]
+        # 按消息索引选择最后一条或全部助手消息。角色和轮末 token 仍记 0，正文才按该集合置位。
         supervised = set(assistant_indices[-1:] if last_turn_only else assistant_indices)
 
         input_ids, loss_mask = [], []
@@ -91,6 +93,7 @@ class MinimalRenderer:
         return [1], [1]
 
 
+# 临时注册带 CACHE_VERSION 的假 renderer，退出时清理全局注册表，避免后续测试误命中同名实现。
 @pytest.fixture
 def stub_renderer():
     RENDERER_REGISTRY.register("stub", StubRenderer, override=True)
@@ -117,6 +120,7 @@ def _messages():
     ]
 
 
+# 检查注册表提供正确实现与同一 tokenizer 对象。下面覆盖重名错误及实现只提供协议最小方法时走默认缓存版本。
 def test_registry_creates_renderers_with_the_target_tokenizer(stub_renderer):
     tokenizer = StubTokenizer()
 
@@ -141,6 +145,7 @@ def test_cache_version_falls_back_to_the_protocol_default(stub_renderer):
         RENDERER_REGISTRY.renderers.pop("stub-minimal", None)
 
 
+# 替换 tokenizer 加载但保留真实 worker 入口，看 tools 与生成配置对象是否完整传到选中的 renderer。
 def test_tokenize_worker_forwards_tools_and_generation_config(stub_renderer, monkeypatch):
     tokenizer = StubTokenizer()
     monkeypatch.setattr(dataset_module, "load_tokenizer", lambda *_a, **_kw: tokenizer)
@@ -165,12 +170,14 @@ def test_tokenize_worker_forwards_tools_and_generation_config(stub_renderer, mon
     assert tokenizer.calls[-1]["last_turn_only"] is True
 
     input_ids = result["input_ids"].tolist()
+    # 解包后先检查 token/mask 长度一致，再定位两轮助手正文。first 全零、second 全一证明末轮开关贯穿数据流。
     loss_mask = unpack_loss_mask(result["packed_loss_mask"]).tolist()
     assert len(loss_mask) == len(input_ids)
     assert all(loss_mask[i] == 0 for i in _body_indices(input_ids, "first"))
     assert all(loss_mask[i] == 1 for i in _body_indices(input_ids, "second"))
 
 
+# renderer 这条预分词路径与 train_with_decode 不兼容，异常必须提到冲突的开关。
 def test_tokenize_worker_rejects_train_with_decode(stub_renderer, monkeypatch):
     monkeypatch.setattr(dataset_module, "load_tokenizer", lambda *_a, **_kw: StubTokenizer())
     dataset_module._worker_state.clear()
@@ -180,6 +187,7 @@ def test_tokenize_worker_rejects_train_with_decode(stub_renderer, monkeypatch):
         dataset_module._tokenize_single((_messages(), None, None, 1024, True))
 
 
+# 仅有用户消息时替身 renderer 返回全零监督，真实 worker 应丢弃该条。
 def test_tokenize_worker_skips_samples_with_no_supervision(stub_renderer, monkeypatch):
     monkeypatch.setattr(dataset_module, "load_tokenizer", lambda *_a, **_kw: StubTokenizer())
     dataset_module._worker_state.clear()
@@ -208,6 +216,7 @@ def _renderer_args(tmp_path, source, **overrides):
     return SimpleNamespace(**args)
 
 
+# HF 数据读取替换为一条内存 ShareGPT 记录，实际文件仅用来模拟本地输入。生产数据入口仍负责规范化与 renderer 路由。
 def test_dataset_loading_routes_sharegpt_rows_through_the_renderer(
     stub_renderer, tmp_path, monkeypatch
 ):
@@ -241,6 +250,8 @@ def test_dataset_loading_routes_sharegpt_rows_through_the_renderer(
     assert all(loss_mask[i] == 1 for i in _body_indices(input_ids, "second"))
 
 
+# 后面三条从数据入口分别拒绝未知 renderer、缺少 renderer 与 chat_template、以及 renderer 配 deferred tokenize。
+# 这些配置错误应在加载模型前定位。
 def test_dataset_loading_rejects_an_unknown_renderer(tmp_path):
     args = _renderer_args(tmp_path, tmp_path / "rows.jsonl", renderer="no-such-renderer")
 
@@ -282,6 +293,7 @@ def _multimodal_sample():
     }
 
 
+# 示例图片仅有路径，无像素与编码过程。渲染后的 token 和媒体列表仍要输出，扩展前的 mask 应留待训练端按最终序列重算。
 def test_multimodal_rows_defer_their_mask_to_the_training_matcher(
     stub_renderer, tmp_path, monkeypatch
 ):
@@ -300,6 +312,7 @@ def test_multimodal_rows_defer_their_mask_to_the_training_matcher(
     assert prompts[0]["multimodal_inputs"] == {"images": ["example.png"], "videos": None}
 
 
+# 新读出的多模态 renderer 样本若无法动态重算，应报错阻止使用错误对齐的静态掩码。
 def test_multimodal_rows_fail_closed_without_a_dynamic_mask(stub_renderer, tmp_path, monkeypatch):
     monkeypatch.setattr(dataset_module, "load_hf_dataset", lambda _path: [_multimodal_sample()])
     monkeypatch.setattr(dataset_module, "load_tokenizer", lambda *_a, **_kw: StubTokenizer())
@@ -310,6 +323,7 @@ def test_multimodal_rows_fail_closed_without_a_dynamic_mask(stub_renderer, tmp_p
         dataset_module.load_conversation_dataset(_renderer_args(tmp_path, source))
 
 
+# 同批缓存包含多模态和纯文本：动态模式只剥前者；下面辅助函数测试关闭动态时保持输入，未经过新读样本的拒绝检查。
 def test_cached_multimodal_rows_drop_their_pre_expansion_mask():
     prompts = [
         {
@@ -344,6 +358,7 @@ def test_cached_masks_survive_when_dynamic_masking_is_off():
     assert prompts[0]["packed_loss_mask"] == "2,1"
 
 
+# 同时配置了 renderer 与 llama3 模板，匹配 token 必须用 renderer 所描述的协议。
 def test_assistant_matcher_comes_from_the_renderer(stub_renderer, monkeypatch):
     from torchspec.utils import processing
 
@@ -357,6 +372,7 @@ def test_assistant_matcher_comes_from_the_renderer(stub_renderer, monkeypatch):
     assert skip_after_header == 0
 
 
+# 配置解析器会给 renderer 在线路径打开动态 mask，不推迟分词。离线路径的输入和 mask 已配对，因此下一例校验动态关闭。
 def test_renderer_config_enables_the_dynamic_loss_mask():
     from torchspec.config.train_config import config_to_flat_args, load_config
 

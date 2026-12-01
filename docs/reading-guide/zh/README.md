@@ -190,3 +190,14 @@ t2d[2], t2d[5], t2d[9] = True，其余为 False
 - 全仓是否只有 EAGLE3？——没有；按真实 trainer/model 工厂选择代码路径，不能把旧文件简介当完整支持矩阵。
 
 [验证说明](verification.md) 记录本注释分支实际做过的检查。静态等价检查证明没有改执行代码；它不等同于在 GPU 集群上验证了全部运行组合。
+
+## 从实现走到验证与运行
+
+学完模型与训练主线后，用下面的顺序补齐工程闭环。测试中的替身、参考实现和真实 GPU 路径有不同的证明范围；部署示例也有环境前提。
+
+1. [模型测试导读](model-tests-walkthrough.md)：从张量契约、数值参考和梯度断言理解算法测试。
+2. [系统测试导读](system-tests-walkthrough.md)：从数据协议、队列、检查点与传输生命周期理解故障边界。
+3. [配置逐文件索引](configuration-catalog.md)：逐份解释 YAML 与草稿 JSON，把尺寸与资源换成具体数量。
+4. [启动与部署脚本导读](deployment-scripts-walkthrough.md)：区分 shell 覆盖、Ray 调度和后端 TP/PP。
+5. [外部补丁导读](patches-walkthrough.md)：理解为什么适配器之外还需要修改后端，以及版本之间的接口差异。
+6. [覆盖台账](coverage.md)：检查哪些是源码内注释、哪些采用配套解释，以及仍不能声称完成的部分。

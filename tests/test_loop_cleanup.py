@@ -8,6 +8,7 @@ from torchspec.controller import eval as eval_utils
 from torchspec.controller import loop
 
 
+# 替换 logger 和 TensorBoard writer；验证给 CI 轨迹比较器的日志使用训练步编号 2 和六位小数损失。
 def test_write_training_metrics_logs_each_step_loss():
     with (
         mock.patch("torchspec.controller.loop.logger.info") as mock_log,
@@ -18,6 +19,8 @@ def test_write_training_metrics_logs_each_step_loss():
     mock_log.assert_called_once_with("TRAIN_STEP step=2 loss=1.234568")
 
 
+# 将 actor 与引用替换为 MagicMock，分别检查清理会等待停止请求和推理 Future，有 master 时等待其 shutdown（10 秒）。
+# 这些断言匹配调用参数，不测实际进程退出、等待时长或全部调用的先后顺序。
 class TestTrainingLoopCleanup:
     def test_safe_cleanup_stops_inference_and_shutdowns_mooncake_actor(self):
         args = SimpleNamespace(_mooncake_master_actor=mock.MagicMock())
@@ -44,6 +47,7 @@ class TestTrainingLoopCleanup:
 
         inference_manager.stop.remote.assert_called_once()
 
+    # 训练体替换为返回 ok，外层应保留返回值并把对应推理引用交给清理；下一个用例注入故障并要求原错误继续抛出。
     def test_run_training_loop_finally_runs_cleanup_on_success(self):
         args = SimpleNamespace(_mooncake_master_actor=mock.MagicMock())
         inference_manager = mock.MagicMock()
@@ -87,6 +91,8 @@ class TestTrainingLoopCleanup:
         )
 
 
+# 以本地替身代替 controller/actor RPC、eval 设置和睡眠，保留真实主循环。每次 dispatch 与 train 只记录事件。
+# 一条微批、一个本地 actor 让事件列表能手算，不覆盖跨进程执行持续时间或 GPU 训练效果。
 def _run_mock_training_loop(
     *,
     prefetch_depth: int,
@@ -172,6 +178,7 @@ def _run_mock_training_loop(
     return events, controller, mock_sleep
 
 
+# 预取深度 2，前三步的事件为先派两步、训练第 0 步、再补一次发放，最后消费余下两步。
 def test_training_loop_prefills_and_refills_controller_queue():
     events, _, _ = _run_mock_training_loop(
         prefetch_depth=2,
@@ -189,6 +196,7 @@ def test_training_loop_prefills_and_refills_controller_queue():
     ]
 
 
+# 关闭预取仍完成步骤，预期列表严格交替派发和训练。
 def test_training_loop_prefetch_zero_preserves_one_step_dispatching():
     events, _, _ = _run_mock_training_loop(
         prefetch_depth=0,
@@ -206,6 +214,7 @@ def test_training_loop_prefetch_zero_preserves_one_step_dispatching():
     ]
 
 
+# 第二次 dispatch 未准备好，但第一步已备妥。要立即训练且不 sleep，避免为填满预取窗口而闲置。
 def test_training_loop_runs_ready_step_when_lookahead_cannot_be_filled():
     events, _, mock_sleep = _run_mock_training_loop(
         prefetch_depth=2,
@@ -226,6 +235,7 @@ def test_training_loop_runs_ready_step_when_lookahead_cannot_be_filled():
     mock_sleep.assert_not_called()
 
 
+# prefetch=3 大于每 epoch 的两步，最多发两步；完成该 epoch 后重载数据集一次再发下一轮。
 def test_training_loop_does_not_prefetch_across_epoch_boundary():
     events, controller, _ = _run_mock_training_loop(
         prefetch_depth=3,
@@ -246,6 +256,8 @@ def test_training_loop_does_not_prefetch_across_epoch_boundary():
     controller.reload_dataset.remote.assert_called_once_with()
 
 
+# 8 条、每批 2 条、DP=2，预期四次成功派发，每个 rank 每次缓存 1 条，最后 finalize 一次。
+# eval actor 方法都为替身，真实 eval 张量不生成。
 def test_generate_eval_cache_dispatches_and_finalizes():
     controller = mock.MagicMock()
     train_group = mock.MagicMock()
@@ -309,6 +321,7 @@ def test_generate_eval_cache_interleaves_refill_and_drain_without_stalling():
         eval_utils.generate_eval_cache(controller, train_group, state)
 
     assert train_group.cache_eval_samples.call_count == 4
+    # 初始提交 [0,4)，随后随已就绪批次补 [4,6) 与 [6,8)。注入的四次 False 会触发四次 sleep 调用，sleep 本身已替换。
     assert controller.submit_eval_chunk.remote.call_args_list == [
         mock.call(4, 6),
         mock.call(6, 8),
@@ -317,6 +330,7 @@ def test_generate_eval_cache_interleaves_refill_and_drain_without_stalling():
     assert mock_sleep.call_count == 4
 
 
+# 让 dispatch 永远为 False 并把空等阈值设 0，进入超时分支时不缓存、不 finalize、不实际休眠。
 def test_generate_eval_cache_times_out_when_eval_never_arrives():
     controller = mock.MagicMock()
     train_group = mock.MagicMock()
@@ -347,6 +361,7 @@ def test_generate_eval_cache_times_out_when_eval_never_arrives():
     mock_sleep.assert_not_called()
 
 
+# 第一次提交受推理 batch 限制，此例为四条；单次评估 dispatch 用 DP=2，下一例表明还不能超过整个数据集条数。
 def test_setup_eval_dispatch_bs_is_dp_size():
     controller = mock.MagicMock()
     train_group = mock.MagicMock()
@@ -411,6 +426,7 @@ def test_setup_eval_dispatch_bs_caps_at_dataset_size():
     controller.submit_eval_chunk.remote.assert_called_once_with(0, 4)
 
 
+# 同模型、同长度、同数据路径，仅替换要捕获的层序列，两次缓存路径必须不同，避免用错特征宽度或内容。
 def test_setup_eval_cache_key_includes_aux_hidden_state_layers():
     controller = mock.MagicMock()
     train_group = mock.MagicMock()
@@ -447,6 +463,7 @@ def test_setup_eval_cache_key_includes_aux_hidden_state_layers():
     assert first.eval_cache_path != second.eval_cache_path
 
 
+# OmegaConf 的 ListConfig 也可作为捕获层序列输入，缓存加载仍应发生；未打开实际缓存文件。
 def test_setup_eval_cache_key_accepts_omegaconf_list():
     controller = mock.MagicMock()
     train_group = mock.MagicMock()

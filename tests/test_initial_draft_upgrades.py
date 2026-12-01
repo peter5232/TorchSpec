@@ -16,6 +16,7 @@ from torchspec.training.checkpoint import load_initial_dflash_weights, load_init
 FAMILIES = ["dspark", "eagle_gqa", "eagle_mla"]
 
 
+# 共享微型 H=32、教师 V=64 配置。DSpark 从 DFlash 增加 Markov/confidence，EAGLE GQA/MLA 增加输入 fc_norm 和 norm_output 配置。
 def build(family, upgraded, seed=0, *, markov=True, confidence=True):
     torch.manual_seed(seed)
     kwargs = dict(
@@ -75,10 +76,12 @@ def load(model, path, family):
     return loader(model, str(path))
 
 
+# 写入真实本地 safetensors，可选内部或发布键，固定不同 seed 便于区分接收初值与源权重。
 def publish(state, path, exported=True):
     save_file(to_export_keys(state) if exported else state, path)
 
 
+# 三家族×两种键布局×是否含 embedding。共享项应来自文件，新模块与允许缺失的 embedding 应保留接收初值。
 @pytest.mark.parametrize("family", FAMILIES)
 @pytest.mark.parametrize("exported", [False, True])
 @pytest.mark.parametrize("include_embedding", [False, True])
@@ -88,6 +91,7 @@ def test_base_checkpoint_preserves_shared_weights_and_new_initialization(
     source = build(family, False)
     # Give pruned-vocabulary buffers meaningful values to catch accidental resets.
     if family != "dspark":
+        # 给裁剪缓冲写入非占位数值，以检测漏加载；该合成组合用来验证复制，不用于计算模型分布。
         source.d2t.copy_(torch.arange(32))
         source.t2d[:32] = False
     target = build(family, True, seed=1)
@@ -103,10 +107,12 @@ def test_base_checkpoint_preserves_shared_weights_and_new_initialization(
     for k, v in target.state_dict().items():
         assert torch.equal(v, state[k] if k in state else before[k]), k
     if family != "dspark":
+        # EAGLE 的 post-norm feedback 由 config 开启，本身无新权重；新增 fc_norm 保持单位缩放。
         assert target.norm_output
         assert all(torch.equal(n.weight, torch.ones_like(n.weight)) for n in target.fc_norm)
 
 
+# 新增模块所有项填 0.37，再加载到另一随机初始化模型，逐项验证完整升级件可直接恢复。
 @pytest.mark.parametrize("family", FAMILIES)
 def test_complete_upgraded_checkpoint_restores_all_new_weights(tmp_path, family):
     source = build(family, True)
@@ -123,6 +129,7 @@ def test_complete_upgraded_checkpoint_restores_all_new_weights(tmp_path, family)
         assert torch.equal(target.state_dict()[k], v), k
 
 
+# 分别破坏新增组完整性、共享项存在性、形状及键集合；异常后遍历全状态，检查没有先写入一半。
 @pytest.mark.parametrize("family", FAMILIES)
 @pytest.mark.parametrize("fault", ["partial_upgrade", "missing_backbone", "shape", "unexpected"])
 def test_bad_checkpoint_is_rejected_without_modifying_model(tmp_path, family, fault):
@@ -147,6 +154,7 @@ def test_bad_checkpoint_is_rejected_without_modifying_model(tmp_path, family, fa
     assert all(torch.equal(target.state_dict()[k], v) for k, v in before.items())
 
 
+# 参数化只 Markov、只 confidence、两者都关。允许缺失的组由接收模型实际拥有的结构决定。
 @pytest.mark.parametrize("markov,confidence", [(True, False), (False, True), (False, False)])
 def test_dspark_respects_disabled_heads(tmp_path, markov, confidence):
     source = build("dspark", False)
@@ -158,6 +166,7 @@ def test_dspark_respects_disabled_heads(tmp_path, markov, confidence):
         assert torch.equal(target.state_dict()[k], v)
 
 
+# 无论 GQA/MLA，单独缺失输出 head、d2t 或 t2d 都应失败，新增 norm 的兼容规则不放宽旧词表约定。
 @pytest.mark.parametrize("family", ["eagle_gqa", "eagle_mla"])
 @pytest.mark.parametrize("missing", ["lm_head.weight", "d2t", "t2d"])
 def test_eagle_upgrade_still_requires_head_and_vocabulary_mapping(tmp_path, family, missing):
@@ -169,6 +178,7 @@ def test_eagle_upgrade_still_requires_head_and_vocabulary_mapping(tmp_path, fami
         load(build(family, True), path, family)
 
 
+# 把新格式加载到没有新增模块的旧骨干会出现 unexpected 键，防止无提示丢掉已训练权重。
 @pytest.mark.parametrize("family", FAMILIES)
 def test_upgraded_checkpoint_cannot_silently_downgrade(tmp_path, family):
     path = tmp_path / "model.safetensors"

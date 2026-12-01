@@ -55,6 +55,7 @@ _LATENT = {
 }
 
 
+# 8 个专家分 4 组，每 token 选 2 个专家。人为把专家参数随机化，避免默认零 down 投影令路由分支输出和梯度退化。
 def _moe(**overrides):
     torch.manual_seed(0)
     moe = Eagle4MoE(LlamaConfig(**{**_MOE, **overrides}))
@@ -65,6 +66,8 @@ def _moe(**overrides):
     return moe
 
 
+# 逐 token/专家显式矩阵乘法做基准。先用含偏置的 top-2 分数和选组，再在保留组内选专家。
+# 混合系数用原 sigmoid 分数归一化并乘 2.5；偏置只决定选择，两种架构都另外加共享专家。
 def _reference(moe, x):
     up, down = (moe.experts[name] for name in moe.expert_names)
     out = []
@@ -76,6 +79,7 @@ def _reference(moe, x):
         allowed[groups] = biased[groups]
         idx = allowed.flatten().topk(moe.top_k).indices
         weights = scores[idx] / scores[idx].sum() * moe.routed_scaling_factor
+        # SwiGLU 在 H=32 直接计算 gate×value；latent 模式先映到 24 维，以 ReLU² 激活再投回 H。
         h = moe.fc1_latent_proj(t) if moe.latent else t
         y = 0
         for e, w in zip(idx, weights):
@@ -92,6 +96,7 @@ def _reference(moe, x):
 
 
 class TestEagle4MoE(unittest.TestCase):
+    # 将 [3,5,32] 拉成 15 个 token 跑逐行基准，对照真实 grouped_mm 路径，最后恢复原布局比较。
     def test_matches_reference(self):
         for config in (_MOE, _LATENT):
             with self.subTest(architecture=config.get("moe_architecture", "sparse_swiglu")):
@@ -101,6 +106,8 @@ class TestEagle4MoE(unittest.TestCase):
                     moe(x), _reference(moe, x.view(-1, 32)).view_as(x), rtol=1e-4, atol=1e-4
                 )
 
+    # 两条实现用同一组非均匀 [3,5,32] 上游梯度，分别清梯度再反传。
+    # 逐一核对输入与参数梯度非零且接近；FP32 加和顺序不同，容差放宽至 1e-3。
     def test_gradients_match_reference(self):
         for config in (_MOE, _LATENT):
             with self.subTest(architecture=config.get("moe_architecture", "sparse_swiglu")):
@@ -120,6 +127,8 @@ class TestEagle4MoE(unittest.TestCase):
                     # ReLU^2 gradients are large; fp32 sums them in a different order.
                     torch.testing.assert_close(grad, grads[1][name], rtol=1e-3, atol=1e-3)
 
+    # SwiGLU 以 [E,2I,H]、[E,H,I] 打包。latent 发布时沿 E 解包，up/down 形状是 [I,L]=[16,24] 和 [L,I]。
+    # 主要契约是逐专家键导出后可精确合回原状态字典，这里未启动 SGLang。
     def test_serving_layout(self):
         swiglu, latent = _moe(), _moe(**_LATENT)
         self.assertEqual(swiglu.experts["w13_weight"].shape, (8, 32, 32))
@@ -134,6 +143,8 @@ class TestEagle4MoE(unittest.TestCase):
         for key, value in state.items():
             self.assertTrue(torch.equal(restored[key], value), key)
 
+    # BF16 模型的校正偏置仍必须为 FP32；64 token×top-2 给训练累计 128 次选择，eval 不计数。
+    # 更新步进符号应等于 sign(平均负载−专家负载)，随后清空计数；单进程不检验跨 rank 汇总或长期均衡。
     def test_bias_steps_towards_balanced_load(self):
         moe = _moe(n_group=1, topk_group=1).to(torch.bfloat16)
         self.assertEqual(moe.gate.e_score_correction_bias.dtype, torch.float32)
