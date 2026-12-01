@@ -88,6 +88,9 @@ class RayTrainGroup:
         if isinstance(train_env_vars, str):
             train_env_vars = json.loads(train_env_vars) if train_env_vars else {}
 
+        # 合并顺序也是运行契约：用户 train_env_vars 覆盖这里的默认 NCCL/公共环境；
+        # 但下方若 driver 已设 TORCHINDUCTOR_CACHE_DIR，还会再次覆盖同名用户值。
+        # runtime_env 发给新actor，不会把这个字典写回driver的 os.environ。
         env_vars = {
             **get_torchspec_env_vars(),
             "NCCL_CUMEM_ENABLE": os.environ.get("NCCL_CUMEM_ENABLE", "0"),
@@ -114,6 +117,8 @@ class RayTrainGroup:
         # Create worker actors
         self._actor_handlers = []
         master_addr, master_port = None, None
+        # rank 决定训练通信身份；reordered_bundle_indices 决定资源位置，是两套坐标。
+        # .options 的小数 num_gpus 允许共卡调度，不会限制 CUDA 分配器可占的显存。
         for rank in range(world_size):
             actor = TrainRayActor.options(
                 num_cpus=num_gpus_per_actor,
@@ -123,6 +128,8 @@ class RayTrainGroup:
                     placement_group_bundle_index=reordered_bundle_indices[rank],
                 ),
             ).remote(world_size, rank, master_addr, master_port)
+            # 先等待首 actor 构造并取得 rendezvous 地址，其他 rank 才能用相同地址入组。
+            # 这里只完成基础 actor 构造；加载权重/建 optimizer 的 async_init 在后面统一提交。
             if rank == 0:
                 master_addr, master_port = ray.get(actor.get_master_addr_and_port.remote())
             self._actor_handlers.append(actor)

@@ -197,6 +197,8 @@ class SglDecodeEngineMixin:
         min_new_tokens = getattr(self.args, "decode_min_new_tokens", 2)
         if min_new_tokens < 0:
             raise ValueError(f"decode.min_new_tokens must be >= 0, got {min_new_tokens}")
+        # 配置 min=0 或1虽允许发请求，但结果仍按下方 completion_tokens<=1 过滤；
+        # 采样约束和训练可用性筛选不是同一层规则，不应据 min=0 推断零长度轨迹会进训练。
         if min_new_tokens > max_new_tokens:
             raise ValueError(
                 f"decode.min_new_tokens ({min_new_tokens}) cannot exceed "
@@ -226,6 +228,8 @@ class SglDecodeEngineMixin:
         # 最终仍须返回 [甲结果, None, 丙结果]，否则后面的标签会配到错误样本。
         outputs: list[dict[str, Any] | None] = [None for _ in range(batch_size)]
         active_indices = list(range(batch_size))
+        # 例长度上限10、min_new_tokens=2：prompt 长9会被预筛，长8仍可发起请求。
+        # 文本估长失败返回 None 时保留请求；这一步不是后端分词/多模态展开后的最终长度验证。
         max_seq_length = getattr(self.args, "max_seq_length", None)
         if max_seq_length:
             prompt_lengths = self._decode_prompt_token_lengths(
@@ -330,6 +334,7 @@ class SglDecodeEngineMixin:
                     metrics_msg += f", spec_accept_length={meta_info['spec_accept_length']:.2f}"
                 logger.debug(metrics_msg)
 
+            # decode 每条输入只返回一个槽，当前取第一把键，不展开多个键；与普通 prefill 分支不同。
             key = store_keys[0]
             prompt_tokens = meta_info.get("prompt_tokens", 0)
             completion_tokens = meta_info.get("completion_tokens", 0)
@@ -355,6 +360,8 @@ class SglDecodeEngineMixin:
             # 例如 prompt 有 4 个 token、completion 有 3 个，则可存训练长度为 6。
             # 最后生成 token 尚无后续目标；对应 mask 的段长为 [4, 2]，只让 completion 的有效位置参与 loss。
             # 这里处理数据长度；draft 多步训练中的进一步位置平移仍由训练模型负责。
+            # 手算 prompt=[a,b,c,d]、completion=[e,f,g]：声明6行，packed mask 展开为000011。
+            # 此处只依据计数声明协议，没有取回张量检查实际 token 内容；不是把7行在 actor 中切成6行。
             seq_len = prompt_tokens + completion_tokens - 1
             logger.debug(
                 f"SglEngine rank {self.rank}: decode mode - "
@@ -396,6 +403,8 @@ class SglDecodeEngineMixin:
             # 附带接受率等指标用于观察在线推理性能，它们不是 loss mask 或 teacher 概率分布。
             output_dict.update({k: meta_info[k] for k in _METRIC_KEYS if k in meta_info})
 
+            # result_index 是压缩后回包位置，i 才是原始输入位置；active=[0,2] 时第二条写outputs[2]。
+            # 替换成 append 会丢掉预筛/失败占位，破坏上层严格zip的样本对应。
             outputs[i] = output_dict
 
         accepted_count = sum(output is not None for output in outputs)
@@ -422,6 +431,8 @@ class SglDecodeEngineMixin:
         if self._engine is None:
             return {"success": False, "message": "Engine not initialized"}
 
+        # 这是磁盘路径上的 draft 权重热更新请求，不是 optimizer.step，也不在这里传教师权重。
+        # 返回 success/message 仅反馈后端请求结果；调用方仍负责与训练 checkpoint 及并发请求协调。
         obj = UpdateWeightFromDiskReqInput(
             model_path=model_path,
             update_draft_model=True,

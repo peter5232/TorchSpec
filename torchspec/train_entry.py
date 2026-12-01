@@ -84,6 +84,8 @@ class _InitTimer:
         """Time a synchronous phase."""
         start = time.time()
         yield
+        # append 在 yield 正常返回后执行；阶段抛异常时不会自动留下失败阶段耗时，
+        # 计时器也不负责释放该阶段已经启动的 actor/客户端，不能把它当资源管理器。
         self._phases.append(_Phase(name, time.time() - start, is_async=False, blocked=0.0))
 
     # 在提交远程任务附近记录时间，不等待结果；同名阶段的起点会被更新。
@@ -145,6 +147,8 @@ def parse_config():
 
     logger.info("Resolved config:\n%s", OmegaConf.to_yaml(config))
 
+    # load_config 已在上面尝试写 output_dir/config.yaml；print-only 不创建训练 actor，
+    # 但不是零文件副作用的 dry-run，也不会运行下面的 batch/USP 等全部运行期校验。
     if args.print_config_only:
         sys.exit(0)
 
@@ -390,6 +394,8 @@ def train_async_no_generation(args):
     # [1] Create controller early (lightweight: only needs args + dp_size)
     with timer.phase("Create controller"):
         driver_node_id = ray.get_runtime_context().get_node_id()
+        # .remote(args, ...) 将此时的参数交给另一个进程；随后给 driver 的 args 加字段
+        # 不等于修改 actor 已持有的对象。下面 load_dataset.remote(args) 再显式传入新参数。
         controller = AsyncTrainingController.options(
             runtime_env={"env_vars": get_torchspec_env_vars()},
             scheduling_strategy=NodeAffinitySchedulingStrategy(node_id=driver_node_id, soft=False),

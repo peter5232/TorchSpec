@@ -358,6 +358,8 @@ class Trainer(abc.ABC):
             cpu_sample = {
                 k: v.cpu() if isinstance(v, torch.Tensor) else v for k, v in sample.items()
             }
+            # 每项代表一次 fetcher 产出，而非按 tensor 的第 0 维拆成多个缓存项。
+            # 若有人改 eval fetcher batch_size 为 2，count=3 就是最多消费 3 批，不再是 3 条序列。
             self._eval_cache.append(cpu_sample)
         return len(self._eval_cache)
 
@@ -368,6 +370,8 @@ class Trainer(abc.ABC):
             return
         self._wait_for_eval_cache_save()
 
+        # 例如保存开始后 append 新样本只改变原列表，当前快照不含它；
+        # 但对已有 sample["input_ids"] 做原地修改会影响快照共享的同一 tensor。
         cache_snapshot = list(self._eval_cache)
         rank = self.cache_rank
 
@@ -430,6 +434,8 @@ class Trainer(abc.ABC):
             # 先完成本步 CUDA 提交再读取上步 CPU buffer；等待上步事件可与本步设备计算重叠。
             # 例如提交 step=7 时兑现 step=6，返回字典中的 _metrics_step 才是日志归属。
             # 控制器据它匹配等待时间；不能把本次 RPC 的 step 直接当作返回指标的 step。
+            # 第一次无 previous，返回 {}；第二次提交后兑现第一次，flush 最后只兑现剩余一份。
+            # flush 不再取 batch，也不调用 optimizer，因此不能将它记作额外训练更新。
             previous_metrics = self._pending_train_metrics
             self._pending_train_metrics = metrics
             metrics = previous_metrics.finalize() if previous_metrics is not None else {}
@@ -516,6 +522,8 @@ class Trainer(abc.ABC):
             if is_last:
                 # dump 捕获的是本窗口全部 microbatch 已累积后的梯度，以及更新之前的模型参数。
                 # 随后 optimizer 会清掉梯度并回写新权重，因此挪到 step 之后就失去这组对照关系。
+                # 但 batch/step_metrics 只属于最后一批：K=3 时 loss 来自 batch 2，梯度含 batch 0..2。
+                # 单凭这份 dump 的输入重跑一次 backward，不能复现整个窗口的梯度。
                 self._maybe_dump(batch, step_metrics, step, batch_idx)
                 _evt_opt_s = torch.cuda.Event(enable_timing=True)
                 _evt_opt_e = torch.cuda.Event(enable_timing=True)
@@ -537,6 +545,7 @@ class Trainer(abc.ABC):
 
         # 当前实现无条件推进计数：若队列提前结束，is_last 未成立，就没有 optimizer.step，
         # 也不会在这里清除未完成窗口的梯度。排查步数时要同时核对实际消费的 batch 数。
+        # 这个调用计数也不等于 AdamW 成功更新数：非有限梯度会跳过 AdamW，仍走到这里。
         self.global_step += 1
 
         # 模型 loss 的分母与日志指标的分母由子类决定；基类不尝试再次平均 loss。

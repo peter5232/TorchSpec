@@ -28,6 +28,8 @@ from pydantic import BaseModel
 
 
 # Pydantic 校验的模板数据；描述分隔符和选择哪个 parser，不直接执行编码。
+# None 能通过数据模型校验，不代表每个 parser 都能消费：GeneralParser 会 re.escape(end_of_turn_token)，
+# 而 Harmony 自己生成协议，不依赖这些分隔符。选择 parser_type 后还需满足该实现的字段要求。
 class ChatTemplate(BaseModel):
     assistant_header: str | None
     user_header: str | None
@@ -53,6 +55,7 @@ class TemplateRegistry:
 
     # 获取模板对象供 parser 使用；不存在名称直接失败。
     def get(self, name: str) -> ChatTemplate:
+        # 返回注册对象本身而非副本；就地改它会影响之后创建的 parser，但不会自动更新磁盘缓存 key。
         return self.templates[name]
 
     # 返回已注册名称，用于输入校验及错误提示。
@@ -178,6 +181,8 @@ TEMPLATE_REGISTRY.register(
 
 
 TEMPLATE_REGISTRY.register(
+    # 空 think 区块在 assistant_header 内，所以该区块不属于 GeneralParser 的正文捕获组；
+    # 与把 <think> 放在正文里并监督它的模板，训练目标边界不同。
     name="qwen3-instruct",
     template=ChatTemplate(
         assistant_header="<|im_start|>assistant\n<think>\n\n</think>\n",
@@ -222,6 +227,8 @@ TEMPLATE_REGISTRY.register(
 )
 
 TEMPLATE_REGISTRY.register(
+    # image_placeholder 是展平结构化 content 后的文本标记，不是图片 URL，也不是视觉 patch 数。
+    # KimiK25Parser 再决定是否展开为 media token 结构；实际图片编码仍在推理侧完成。
     name="kimi-k25-vlm",
     template=ChatTemplate(
         assistant_header="<|im_assistant|>assistant<|im_middle|>",

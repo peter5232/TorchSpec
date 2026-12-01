@@ -168,6 +168,8 @@ class TokenSpeedEngine(InferenceEngine, RayActor):
             )
             extra = {key: value for key, value in extra.items() if key not in blocked}
 
+        # protected 集合中的名字不代表下面全部显式设置：例如 enforce_eager/disable_overlap_schedule
+        # 并未写进 engine_kwargs；被过滤后由所安装 TokenSpeed 的默认行为决定，不能在这里推断实际执行模式。
         max_seq_length = int(getattr(self.args, "max_seq_length", 8192))
         engine_kwargs = {
             "log_level": "warning",
@@ -252,6 +254,8 @@ class TokenSpeedEngine(InferenceEngine, RayActor):
         if isinstance(results, dict):
             results = [results]
 
+        # 逐条消费后端结果，未按 data_id 重排，也未在这里检查返回数量；上层 manager 检查批次等长。
+        # 这里已丢弃 packed_loss_mask_list，返回值没有原始 mask；不能假设与 HF 的 mask 透传相同。
         outputs = []
         for index, result in enumerate(results):
             keys = result.get("meta_info", {}).get("spec_training_mooncake_store_keys", [])
@@ -261,11 +265,15 @@ class TokenSpeedEngine(InferenceEngine, RayActor):
                     f"TokenSpeed did not return exactly one Mooncake key for result {index}: {keys}"
                 )
             seq_len = result["meta_info"].get("prompt_tokens")
+            # 文本模式expected_lengths=None，不能拿字符串字符数冒充分词长度；
+            # token模式回退的是该结果同序输入的长度，因此依赖后端不重排输出。
             if seq_len is None and expected_lengths is not None:
                 seq_len = expected_lengths[index]
             if seq_len is None:
                 raise RuntimeError("TokenSpeed did not report prompt_tokens")
             # 元数据只保留每样本 S、层拼接宽度 K×H 和真实存储 dtype，网络返回体无需携带隐藏张量。
+            # 例 S=5、H=16、K=3：aux=[5,48]，last=[5,16]，ids=[5]；这里不返回 target/logits。
+            # 默认层号公式也不证明外部模型全部支持相同捕获边界，需与后端实际实现/版本一起核对。
             outputs.append(
                 {
                     "mooncake_key": keys[0],

@@ -94,7 +94,12 @@ class MooncakeConfig:
             if isinstance(val, str):
                 setattr(self, field_name, self.parse_size(val))
 
+        # dataclass 构造只计算数字，不在此分配 CPU/GPU 内存，也不验证总内存是否足够。
+        # 手填较小 buffer 会跳过自动估算；后续实际传输才可能暴露容量不足。
         if self.host_buffer_size is None:
+            # S=1024,H=4096,K=3 时，BF16 辅助24MiB+末层8MiB+token8192B，
+            # raw=33562624B；发送余量2.0后为67125248B。接收默认余量1.1则对齐到36919040B。
+            # 此估算不含模型、optimizer、KV cache 或媒体载荷；K 是采集层数，不是草稿深度。
             # put() stages one sample at a time, so batch_size=1
             self.host_buffer_size = calculate_eagle3_buffer_size(
                 max_seq_len=self.max_seq_len,
@@ -104,6 +109,8 @@ class MooncakeConfig:
                 safety_margin=2.0,
             )
 
+        # host_buffer 是一个 staging 槽的大小；异步池有多个槽时不能只预算一份内存。
+        # global_segment 是对象存储容量，两者都在主机侧但不是同一块可互相借用的空间。
         if self.async_put_pool_size is None:
             self.async_put_pool_size = 1
 
@@ -159,6 +166,9 @@ class MooncakeConfig:
         if local_hostname is None or local_hostname == "localhost":
             local_hostname = RayActor.get_node_ip()
 
+        # from_flat_args 是显式白名单，不会把所有 mooncake_* 字段自动透传到 dataclass。
+        # 例如本函数没有读取 store_full/get_retry 参数；要核对它们是走构造器还是环境入口。
+        # 另：getattr 的 fallback 只处理字段不存在；字段存在但为 None 会继续传 None。
         kwargs = {
             "local_hostname": local_hostname,
             "master_server_address": master_server_address or "localhost:50051",
@@ -200,6 +210,9 @@ class MooncakeConfig:
         read during initialization. The caller is responsible for setting
         ``local_hostname`` to the correct value beforehand.
         """
+        # 环境协议不是 dataclass 的无损序列化：这里未导出 gpu_buffer_size/get_batch_size/
+        # max_seq_len/hidden_dim/replica_num，from_env 会用各自默认值重新推导未传容量。
+        # 因此不能用 from_env(export_env(config)) 验证任意配置都原样往返。
         os.environ["MOONCAKE_LOCAL_HOSTNAME"] = self.local_hostname
         os.environ["MOONCAKE_METADATA_SERVER"] = self.metadata_server
         os.environ["MOONCAKE_MASTER_SERVER"] = self.master_server_address

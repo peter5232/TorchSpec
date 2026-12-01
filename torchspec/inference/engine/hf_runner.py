@@ -202,6 +202,8 @@ class HFRunner:
             pretrained_model_name_or_path=self.config.model_path,
             torch_dtype=torch_dtype,
         )
+        # 层号是 decoder block 的零基输出位置，而不是 HF output_hidden_states tuple 下标。
+        # 例如选 [1,3,5] 就 hook 三个 block 的输出并按此顺序拼接；final norm 另设 hook。
         self.target_model.set_aux_hidden_states_layers(self.config.aux_hidden_states_layers)
 
     # 同时更新配置和已加载目标模型，让后续前向使用同一组捕获层。
@@ -238,6 +240,8 @@ class HFRunner:
         if not self._initialized:
             self.setup()
 
+        # “批次”在此是请求列表：长5和长3的两条输入不会合成[2,5]再补padding。
+        # 原来已在 CUDA 的张量不会迁移设备；调用方仍需让它与当前模型的设备安排一致。
         input_ids_list = [ids.cuda() if not ids.is_cuda else ids for ids in input_ids_list]
 
         # 先取得完整 teacher 输出；这里不做优化器更新，也不为 teacher 构建梯度图。
@@ -250,6 +254,8 @@ class HFRunner:
             if self.mooncake_store is not None:
                 # 每次发布用新 UUID，即使同一 data_id 重放也不覆盖尚未消费的旧样本。
                 key = str(uuid.uuid4())
+                # 无存储分支保留 [1,S,...]；Mooncake 分支应以 put 返回的真实 shape 为准，
+                # 不把 runner 局部 batch 维硬编码进网络协议，也不把 None 的 target 当作已写字段。
                 store_meta = self.mooncake_store.put(
                     key=key,
                     hidden_states=sample["hidden_states"],
@@ -297,12 +303,16 @@ class HFRunner:
             attention_mask = torch.ones_like(ids)
             loss_mask = torch.ones_like(ids)
 
+            # 例 S=5、H=16、捕获3层：aux=[1,5,48]，last=[1,5,16]，token=[1,5]。
+            # 全一 attention_mask 只是没有 padding；实际因果性由目标模型实现，不是这里改成双向。
             output = self.target_model.generate_eagle3_data(
                 input_ids=ids,
                 attention_mask=attention_mask,
                 loss_mask=loss_mask,
             )
 
+            # 当前 HFTargetModel 返回的 target 默认为 None；模型内部可能算过 logits，
+            # 但这里不会把它们保存为监督分布。消费者需要时用 post-norm last_hidden_states 接教师 head。
             results.append(
                 {
                     "input_ids": output.input_ids,
@@ -317,6 +327,8 @@ class HFRunner:
     # 关闭拥有的存储、放开模型引用并重置初始化标志；再次 setup 可以重新加载。
     def shutdown(self) -> None:
         """Clean up resources including mooncake store."""
+        # 即使 store 是构造时注入的现有实例，也会在这里 close；没有“借用不拥有”的独立分支。
+        # 释放本地连接并不遍历删除之前写出的 UUID 对象，样本回收属于消费端生命周期。
         if self.mooncake_store is not None and hasattr(self.mooncake_store, "close"):
             self.mooncake_store.close()
             tp_rank = self._get_tp_rank()

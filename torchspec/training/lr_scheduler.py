@@ -86,6 +86,10 @@ class LRSchedulerWithWarmup(LRScheduler):
         if self.decay_style == "WSD":
             assert self.wsd_decay_steps is not None, "WSD decay requires wsd_decay_steps"
 
+        # 使用默认 last_epoch=-1 时，PyTorch LRScheduler 构造会进行初始调度到 step 0。
+        # 如 warmup=2、init_lr=0、max_lr=1e-4，初始参数组 lr=0；首次 AdamW 使用 0，
+        # 其后 scheduler.step 到 step 1 写 5e-5，第二次更新才使用 5e-5。
+        # warmup=0 则跳过此升温分支，step 0 直接使用所选曲线的初始值。
         super().__init__(optimizer, last_epoch)
 
         logger.debug(
@@ -98,8 +102,12 @@ class LRSchedulerWithWarmup(LRScheduler):
         """Compute learning rate for a specific parameter group."""
         max_lr = param_group.get("max_lr", self.max_lr)
         min_lr = param_group.get("min_lr", self.min_lr)
+        # last_epoch 是 scheduler 的计数，不是 Trainer.global_step 的别名。
+        # BF16Optimizer 在 AdamW 之后推进它，因此当前组 lr 用于本次更新，新的 lr 用于下一次。
         step = self.last_epoch
 
+        # warmup 终点包含在此分支：上例 step 2 恰为峰值 1e-4，之后才进入衰减。
+        # 这个边界与“执行了第几次 AdamW”相差调用时序，核对日志时先看 step 在更新前还是更新后。
         if self.warmup_steps > 0 and step <= self.warmup_steps:
             return self.init_lr + (max_lr - self.init_lr) * step / self.warmup_steps
 
@@ -257,6 +265,8 @@ def get_lr_scheduler_from_args(args, optimizer: torch.optim.Optimizer) -> LRSche
         * args.n_samples_per_prompt
         // (args.per_dp_rank_batch_size * args.dp_size)
     )
+    # 本公式未除梯度累积 K；如产生 120 条、每次 DP microbatch 消费 12 条，估计为 10。
+    # 若每 2 个 microbatch 才更新，完整窗口只对应 5 次更新，调用方须核对实际调度总步数。
     args.train_iters = train_iters
 
     lr_decay_iters = getattr(args, "lr_decay_iters", None) or train_iters

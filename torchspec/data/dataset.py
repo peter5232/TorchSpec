@@ -84,6 +84,7 @@ def _is_pretokenized_dataset(dataset) -> bool:
             "Pretokenized datasets must provide input_ids together with "
             "packed_loss_mask or loss_mask"
         )
+    # schema 判断只检查列是否存在，不检查每行非空或 token 值是否合法；逐行校验在下一层。
     return has_ids
 
 
@@ -170,6 +171,8 @@ def _load_pretokenized_dataset(dataset, *, max_length: int, total=None):
                 f"Pretokenized sample {idx} loss_tokens metadata disagrees with packed mask"
             )
 
+        # or 按真假值选 ID：数值 0 或空串不会作为身份保留；转 str 后再查重。
+        # 此预分词路径拒绝重复 ID，原始对话路径没有同样的 seen_ids 检查。
         data_id = str(sample.get("data_id") or sample.get("id") or f"sample_{idx}")
         if data_id in seen_ids:
             raise ValueError(f"Duplicate pretokenized data_id: {data_id}")
@@ -214,6 +217,8 @@ def _init_tokenize_worker(
 # auto 模式在原始消息中检测真实思考内容，再决定是否只监督最后一轮；显式布尔值直接遵从。
 def _resolve_last_turn_loss_only(messages):
     ltlo = _worker_state.get("last_turn_loss_only", False)
+    # “user 提到 <think>”不会触发；assistant 的非空 reasoning 字段会触发。
+    # 这个决定是样本级的：只要任一 assistant 有真实思考，就选整个样本的最后一轮监督。
     if ltlo == "auto":
         return has_thinking_content(messages)
     return bool(ltlo)
@@ -240,6 +245,8 @@ def _tokenize_single(args):
     last_turn_only = _resolve_last_turn_loss_only(messages)
     auto_metadata = _auto_decision_metadata(last_turn_only)
     renderer = _worker_state.get("renderer")
+    # tools/generation_config 只在 renderer 分支传入 render；下方模板分支没有转交这两列。
+    # 因而不能仅因数据行含 generation_config 就假定所有 parser 都会使用其思考选项。
     if renderer is not None:
         if train_with_decode:
             raise ValueError("Registered dataset renderers do not support train_with_decode=True")
@@ -309,6 +316,8 @@ def _format_single(args):
     messages, _, _, _, train_with_decode = args
     messages = _normalize_conversation(messages)
 
+    # 此处不看 max_length，也不检查 min_loss_tokens；format-only 只能剔除空文本，
+    # 实际 token 长度及监督可用性留给引擎/训练侧，不能与本地 tokenization 的过滤结果等同。
     result = _auto_decision_metadata(_resolve_last_turn_loss_only(messages))
 
     parser = _worker_state["parser"]
@@ -422,6 +431,8 @@ def load_conversation_dataset(args):
     last_turn_loss_only_flag = getattr(args, "last_turn_loss_only", False)
     train_with_decode = getattr(args, "train_with_decode", False)
     min_loss_tokens_val = getattr(args, "min_loss_tokens", 0)
+    # 同一路径下换 tokenizer 文件，或修改普通模板正文但不改模板名，不必然改变 key；
+    # 目录/Hub 数据也没有逐文件内容指纹。缓存一致性不是“路径相同就能自动检查全部内容”。
     renderer_version = RENDERER_REGISTRY.cache_version(renderer_name) if renderer_name else None
     # 缓存 key 同时包含语料位置、模型、最大长度、模板/renderer 版本和监督策略。
     # 这些因素改变时通常应重新生成 ID/mask；本地单文件还纳入大小/修改时间，但这不是完整内容哈希。
@@ -436,6 +447,8 @@ def load_conversation_dataset(args):
     cache_dir = os.path.join(getattr(args, "cache_dir", "./cache"), "tokenized_dataset")
     cache_path = os.path.join(cache_dir, f"{cache_key}.pt")
 
+    # dynamic_loss_mask 不在 key 中，命中后靠 _drop_stale_multimodal_masks 调整条目；
+    # prompt_key 也不在 key 中，切换同一语料的消息列时不能假定自动获得新缓存。
     dynamic_loss_mask = getattr(args, "dynamic_loss_mask", False)
 
     # 命中缓存节省的是格式化/分词成本；它不是目标 hidden states 缓存。
@@ -510,6 +523,8 @@ def load_conversation_dataset(args):
             messages = _normalize_conversation(raw_prompt)
             # 必须先提取结构化媒体引用，再将 content 展平为占位符文本；顺序颠倒会丢失图片地址。
             # 保留媒体与 tokenized 文本两种表示，让推理引擎后续执行自己的视觉预处理。
+            # 例 [{image_url:{url:"a.png"}},{text:"描述它"}] 先保存 images=["a.png"]，
+            # 再把 content 改成“<占位符>\n描述它”。仅字符串里写 <image> 不会自动生成媒体引用。
             multimodal_inputs = extract_media_urls(messages)
             if custom_template is not None:
                 flatten_multimodal_content(messages, custom_template.image_placeholder)
@@ -583,6 +598,8 @@ def load_conversation_dataset(args):
             entry["input_ids"] = torch.from_numpy(result["input_ids"])
             if multimodal_inputs is None:
                 entry["packed_loss_mask"] = result["packed_loss_mask"]
+            # 不是给旧 mask 补几个 0：多张图/不同尺寸会各自改变位置，回答起点需重新匹配。
+            # min_loss_tokens 已在未展开的本地结果上过滤；这里不会用展开后的真实长度再过滤一遍。
             elif not dynamic_loss_mask:
                 raise ValueError(
                     "Multimodal samples require dynamic_loss_mask=True because "

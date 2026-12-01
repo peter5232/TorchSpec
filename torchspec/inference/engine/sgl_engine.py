@@ -202,6 +202,7 @@ class SglEngine(SglDecodeEngineMixin, InferenceEngine, RayActor):
             )
 
         # 此开关必须同时影响后端写入和本类返回的字段，否则消费者会等待一个从未写出的 _lhs。
+        # 此启动配置决定是否写 last_hidden_states；单次 generate 的 return_last_hidden_states 不改它。
         self._store_last_hidden_states = getattr(self.args, "store_last_hidden_states", True)
 
         # Get configuration
@@ -476,12 +477,16 @@ class SglEngine(SglDecodeEngineMixin, InferenceEngine, RayActor):
         if image_data is not None:
             engine_kwargs["image_data"] = image_data
 
+        # prefill 的 token 是完整已知训练文本，例如 [a,b,c,d] 只捕获这四个位置；
+        # max_new_tokens=0 不表示省略 forward，表示此入口没有新增 completion 的训练监督。
         results = self._engine.generate(**engine_kwargs)
 
         # Extract mooncake keys and construct shapes based on actual sequence length
         outputs = []
         for i, result in enumerate(results):
             store_keys = result["meta_info"].get("spec_training_mooncake_store_keys", [])
+            # 缺键会少返回一项；InferenceManager 随后发现数量不等，整批标失败。
+            # 若未来改写这里，不能只删除 B 的回包却让 [A,C] 与输入 [A,B,C] 按位置配对。
             if not store_keys:
                 logger.error(
                     f"SglEngine rank {self.rank}: ERROR: No mooncake keys returned for "
@@ -513,6 +518,7 @@ class SglEngine(SglDecodeEngineMixin, InferenceEngine, RayActor):
                     f"tensor_shapes={tensor_shapes}"
                 )
 
+                # 这里按配置推导 shape，并未读回或校验物理对象；元数据正确依赖已安装的后端捕获补丁。
                 output = {
                     "mooncake_key": key,
                     "tensor_shapes": tensor_shapes,
@@ -539,6 +545,7 @@ class SglEngine(SglDecodeEngineMixin, InferenceEngine, RayActor):
         if self._mooncake_store is not None:
             self._mooncake_store.close()
             self._mooncake_store = None
+        # 顺序是调用后端退出，再置空引用；shutdown 若抛错，下行不会执行，health 仍可能看到旧对象。
         if self._engine is not None:
             self._engine.shutdown()
             self._engine = None
@@ -596,6 +603,8 @@ class SglEngine(SglDecodeEngineMixin, InferenceEngine, RayActor):
 
         # Concatenated hidden states from all aux layers
         # Sglang concatenates hidden states from all specified layers along the last dimension
+        # S=5、K=3、H=16、BF16：aux 有5*48*2=480字节，last另占5*16*2=160字节。
+        # 这只计算字段payload，不含协议开销；错误地多加batch或层轴会改变消费者分配/解释的形状。
         concat_hidden_size = num_aux_layers * hidden_size
 
         # IMPORTANT: Sglang stores tensors WITHOUT batch dimension in mooncake

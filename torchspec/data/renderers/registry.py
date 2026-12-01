@@ -52,10 +52,13 @@ class RendererRegistry:
 
     # 取得类后传入 tokenizer 创建独立实例。
     def create(self, name: str, tokenizer: Any) -> ConversationRenderer:
+        # 没有复用实例缓存：每次 create 都重新构造，K3 的协议探测也会再执行。
+        # 数据 worker 把实例留在 _worker_state，才避免对每行重复做初始化探测。
         return self.get(name)(tokenizer)
 
     # 读取实现声明的缓存版本，未声明则使用协议默认版本。
     def cache_version(self, name: str) -> str:
+        # override 换实现但沿用同名/同版本时，数据缓存 key 仍可能相同；注册表不会自动清旧缓存。
         return getattr(self.get(name), "CACHE_VERSION", DEFAULT_CACHE_VERSION)
 
     # 列举可选名称，供配置校验和错误提示使用。

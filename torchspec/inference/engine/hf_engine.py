@@ -93,6 +93,8 @@ class HFEngine(InferenceEngine, RayActor):
                 mooncake_config.master_server_address, mooncake_config.metadata_server
             )
 
+        # 这里调用 runner 的配置包装；max_seq_length/trust_remote_code 虽被保存到配置，
+        # runner 的 _setup_target_model 当前只传模型路径和 dtype，不能据此声称已截断或透传信任开关。
         self._engine = HFRunner.from_pretrained(
             pretrained_model_name_or_path=self.args.target_model_path,
             max_seq_length=getattr(self.args, "max_seq_length", 8192),
@@ -140,6 +142,8 @@ class HFEngine(InferenceEngine, RayActor):
         else:
             input_ids_list = input_ids_ref
 
+        # ID 列表这里只被拼为日志标识，没有按 ID 查询或重排输入；mask 仍以相同 i 配对。
+        # 所以调用方必须同时保持 ids_list 和 packed_loss_mask_list 的顺序、数量一致。
         if isinstance(data_id, list):
             batch_data_id = ",".join(data_id)
         else:
@@ -149,6 +153,8 @@ class HFEngine(InferenceEngine, RayActor):
             f"HFEngine rank {self.rank}: processing data_id={batch_data_id}, shapes: {[ids.shape for ids in input_ids_list]}"
         )
 
+        # 例如 ids=[A的5个token,B的3个token]：runner 仍分别前向两次，返回顺序 A、B。
+        # batch_data_id 用于标识调用，不是存储键；runner 每次 put 都另建 UUID。
         result = self._engine.generate(
             data_id=batch_data_id,
             input_ids_list=input_ids_list,

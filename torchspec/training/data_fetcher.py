@@ -185,6 +185,8 @@ class MooncakeDataset(IterableDataset):
             # 例如 batch_size=2，collator 先收下第一个样本再获取第二个。
             # 若两个样本引用同一接收 buffer，第二次 GET 会让第一个样本也变成第二份数据。
             # clone 隔离底层存储，但 CPU clone 不再保证 pinned，可能牺牲 H2D 重叠能力。
+            # 所有权顺序是 GET(A)→clone(A)→GET(B)→collate(A,B)，不是先 GET 两次再一起 clone。
+            # 后一种顺序在第二次 GET 后才复制 A，已经无法恢复被覆盖的数据。
             if self._batch_size > 1:
                 # Clone to prevent use-after-free: collator holds sample N while
                 # fetching N+1, but cleanup frees the Mooncake buffer (Issue 31).
@@ -657,6 +659,8 @@ def create_mooncake_dataloader(
 
     # IterableDataset 没有随机索引；每次 next 都消费队列并推进远端数据生命周期。
     # num_workers=0 让 store/进程组在当前进程使用，避免 fork/spawn 后复制 CUDA 和通信资源。
+    # 未设置 drop_last：例如 batch_size=2、流结束前只剩 1 条，仍可产出 B=1 的最后一批。
+    # “batch 内样本不足”和“Trainer 少收到整个 microbatch”是两种边界，后者才会错过 is_last。
     return DataLoader(
         dataset,
         batch_size=batch_size,
@@ -757,6 +761,8 @@ class PrefetchedDataFetcher:
         self.inner = inner
         self.prefetch_depth = prefetch_depth
         self.target_device = target_device
+        # depth=2 时可能同时驻留：队列 A/B、生产线程等待 put 的 C、消费者计算的前一批。
+        # 因此 CPU 内存峰值不能简单按 depth*单批字节估算；还须计 collate 的临时分配。
         self._queue: queue.Queue = queue.Queue(maxsize=prefetch_depth)
         self._thread: Optional[threading.Thread] = None
         self._started = False
@@ -797,6 +803,8 @@ class PrefetchedDataFetcher:
         """Move a batch of tensors to the target device (GPU)."""
         if self.target_device is None:
             return batch
+        # 此处只有当前消费 batch 的 H2D，没有为下一批建立独立 CUDA stream/event 预搬运协议。
+        # 因此预取主要隐藏 CPU GET/collate 等待，不能从后台线程存在推断 H2D 与前向完全重叠。
         return {
             k: v.to(self.target_device, non_blocking=True) if isinstance(v, torch.Tensor) else v
             for k, v in batch.items()
@@ -804,6 +812,8 @@ class PrefetchedDataFetcher:
 
     # 先传播后台错误，再等待队列元素；sentinel 转为 StopIteration，普通 batch 在消费线程搬目标设备。
     def __next__(self) -> Dict[str, torch.Tensor]:
+        # 若生产者读 C 失败，队列里可能还有 A/B；这里先查 error，可能直接跳过它们并抛错。
+        # 有界队列保证背压，但并不提供失败后排空成功样本、重试 GET 或恢复游标的事务语义。
         if self._error is not None:
             raise self._error
         # 这是主机线程等待，既不是 CUDA barrier，也不表示后台新样本的 H2D 已完成。

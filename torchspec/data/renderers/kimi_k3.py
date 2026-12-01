@@ -131,6 +131,8 @@ class K3Renderer:
     ) -> tuple[bool, str | None]:
         # A row that carries no config at all asks for nothing in particular,
         # so no effort is forwarded and the tokenizer's own default stands.
+        # None 与 {} 不同：前者默认 (True,None)，后者会因缺少布尔 thinking 报错；
+        # 显式 {thinking:True,thinking_effort:"high"} 才要求 tokenizer 注入对应 effort 语义。
         if generation_config is None:
             return True, None
         if not isinstance(generation_config, dict):
@@ -175,6 +177,8 @@ class K3Renderer:
         for index, message in enumerate(messages):
             if message.get("role") != "assistant":
                 continue
+            # 只校验独立 reasoning 字段；不扫描 content 内的 <think> 字面量。
+            # 因而不能把这段校验描述为“关闭思考时保证任何形式的思考文本都不丢失”。
             if any(message.get(field) for field in cls._REASONING_FIELDS):
                 raise ValueError(
                     "Kimi-K3 thinking-disabled rendering would discard non-empty "
@@ -203,6 +207,8 @@ class K3Renderer:
                 "Kimi-K3 assistant probe is missing its outer <|open|>...<|sep|> header"
             ) from exc
 
+        # 这里只取外层 header，不拿正文中的嵌套 open/close 当角色；从末个 EOM 往前定位，
+        # 是为了排除 tokenizer 为 thinking effort 自动加在前面的系统消息。
         header = assistant_probe[header_start:header_end]
         if not header or header[0] != self.open_id:
             raise ValueError("Could not derive a valid Kimi-K3 assistant header")
@@ -230,6 +236,8 @@ class K3Renderer:
             ],
             tools=None,
         )
+        # 这是有限的协议探测：比较四种控制 ID 的计数，不是对任意文本/工具载荷的形式化证明。
+        # 测试用 stub 的字符编码与真实 checkpoint 的 BPE 不同，不能据此保证任意 tokenizer 的分词边界。
         for token_id, token in (
             (self.open_id, self._OPEN_TOKEN),
             (self.close_id, self._CLOSE_TOKEN),
@@ -252,6 +260,8 @@ class K3Renderer:
                 i += 1
                 continue
 
+            # header 后可带 name 等属性，因此静态扫描先找 sep，不假定它紧挨固定 header。
+            # 例如 [H...,name属性,SEP,答案,CLOSE,EOM]，属性/SEP 不监督，答案和 CLOSE 都在正文区间。
             body_start = i + header_len
             while body_start < len(input_ids) and input_ids[body_start] != self.sep_id:
                 body_start += 1
@@ -262,6 +272,8 @@ class K3Renderer:
             body_end = body_start
             while body_end < len(input_ids) and input_ids[body_end] != self.eom_id:
                 body_end += 1
+            # 找不到 EOM 时 body_end=len(input_ids)，仍保留到尾部；缺 sep 才在上面抛错。
+            # CLOSE 不是停止条件：所谓“正文”不等于仅自然语言字符，还包括正文内的结构 token。
             spans.append((body_start, body_end))
             i = body_end + 1
         return spans
@@ -295,6 +307,8 @@ class K3Renderer:
         """
         # 假设结构是 [open, assistant, sep, 内容, eom]，静态 span 从 sep 后开始。
         # 动态 matcher 也必须匹配到 sep 才开始监督，否则会把结构 token 错标为回答内容。
+        # 动态 matcher 匹配固定连续 header+sep；若远端流在两者间插入 name 属性，
+        # 不具备上方 _assistant_spans 的“向后找 sep”能力，不能据普通无属性样本测试推断两者总等价。
         return [*self.assistant_header_ids, self.sep_id], [self.eom_id], 0
 
     # 先校验样本生成选项并完整编码、计算 mask，再对两者执行相同右截断。
@@ -320,6 +334,8 @@ class K3Renderer:
             thinking=thinking,
             thinking_effort=thinking_effort,
         )
+        # 若两轮回答在 [10,15)、[90,95)，last_turn_only=True 且 max_seq_length=80，
+        # 截断后 mask 全零；不会回退监督第一轮。数据 worker 随后将该样本过滤。
         loss_mask = self.compute_loss_mask(input_ids, last_turn_only=last_turn_only)
         if len(input_ids) != len(loss_mask):
             raise RuntimeError("Kimi-K3 renderer produced mismatched input_ids and loss_mask")

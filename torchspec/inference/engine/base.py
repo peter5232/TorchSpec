@@ -51,6 +51,8 @@ class InferenceEngine(ABC):
 
     # 输入可以是 token 张量引用或已格式化文本；结果通常是每条样本的 Mooncake 键及解释字节所需的元数据。
     # 这是后端共享的签名，各实现支持的参数不同，应继续阅读具体 generate 的校验和返回字段。
+    # 上层 InferenceManager 按输入位置配对，而非按返回字典的 data_id 重排；正常批次须等长同序。
+    # return_logits=True 也不是存在 target 张量的保证：多个实现忽略此参数，只发布 hidden。
     @abstractmethod
     def generate(
         self,
@@ -93,6 +95,7 @@ class InferenceEngine(ABC):
         """Check if the engine is healthy."""
 
     # 约定释放模型、后台进程和存储连接的入口，由具体后端决定清理顺序。
+    # shutdown 不等于删除已发布样本，也不等于 ray.kill；对象/actor/存储键是三个不同的生命周期。
     @abstractmethod
     def shutdown(self) -> None:
         """Clean up resources."""

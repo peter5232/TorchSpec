@@ -170,6 +170,8 @@ class TrtllmEngine(InferenceEngine, RayActor):
         # Per-engine Mooncake key prefix: each data-parallel engine has its own
         # LLM request_id counter, so without a prefix they collide in the shared
         # store. Set before LLM build so the MPI worker (the patch) inherits it.
+        # 两个副本都可能有request_id=0，rank前缀使同一组actor得到e0_0、e1_0。
+        # 前缀没有包含engine_group；此处不能宣称不同actor组或重启后的键空间全局唯一。
         self._key_prefix = f"e{self.rank}_"
         os.environ["TORCHSPEC_TRTLLM_KEY_PREFIX"] = self._key_prefix
         self._mooncake_config = mooncake_config
@@ -280,6 +282,8 @@ class TrtllmEngine(InferenceEngine, RayActor):
         # The resource manager orders -1 last in the capture buffer, which is the
         # split point the patch relies on (aux = [:, :-H], last = [:, -H:]).
         # 辅助层在特征轴前部，-1 的最终 post-norm 表示放最后；补丁据最后 H 列切出 last_hidden_states。
+        # set 会去重且不保留用户列表顺序，shape 却仍按原列表长度计算；因此重复辅助层不能视为有效配置。
+        # 任意层顺序是否被后端按预期重排也需核对，不能仅凭 shape 相同断言各 H 列语义一致。
         layers_to_capture = set(self.aux_hidden_state_layer_ids) | {-1}
 
         # output_directory is a required field on the config even though the
@@ -338,6 +342,8 @@ class TrtllmEngine(InferenceEngine, RayActor):
         #  - chunked prefill off: we need each request's full prefill in one
         #    forward so the patch's per-request token offsets stay contiguous.
         # 捕获区每次前向复用，必须等本次读取完才能让下一次写入；这是生命周期约束而非单纯性能调优。
+        # 例本次捕获区是A的5行+B的3行：发布者必须按同一顺序读取前5行/后3行；
+        # 若下一次forward先重写该缓冲区，即使shape与key都正确，读到的内容也可能属于下一批。
         engine_kwargs["disable_overlap_scheduler"] = True
         engine_kwargs["enable_chunked_prefill"] = False
 
@@ -435,9 +441,13 @@ class TrtllmEngine(InferenceEngine, RayActor):
         for i, output in enumerate(outputs):
             did = data_ids[i]
             seq_len = len(output.prompt_token_ids)
-            # 后端 patch 使用内部 request_id 写入；不能改用 data_id 猜存储键，两个编号空间并不相同。
+            # 当前本地补丁优先用 py_client_id，缺失时才退到 py_request_id；本侧使用公开 request_id。
+            # 旧 docstring 的“等于内部 py_request_id”不宜当契约：内部 warmup 可使两个计数器错开。
+            # 例如 actor rank=2、公开 request_id=7，拼出 e2_7；业务 data_id 不参与这个键。
             mooncake_key = _sanitize_mooncake_key(f"{self._key_prefix}{output.request_id}")
 
+            # 这里重建键，不查询 Mooncake 是否实际写入成功；本地补丁初始化/put 失败会记录日志。
+            # 因而一个格式正确的回包不能替代存储侧读回验证，尤其不能将 health_check 当发布成功证明。
             result: dict[str, Any] = {
                 "mooncake_key": mooncake_key,
                 "tensor_shapes": self._get_tensor_shapes(seq_len),

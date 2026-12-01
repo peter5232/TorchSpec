@@ -399,6 +399,8 @@ class DFlashTrainer(Trainer):
         # detach 阻断的是归一化分母的梯度路径；clone 另给 all_reduce 可原地修改的存储，
         # 防止把本地累积计数覆盖成全局计数。D-PACE 的权重也已在模型中按 no_grad 构造，
         # 本步骤优化的是“固定本次权重”的加权损失，不对权重选择策略本身求导。
+        # 单卡 K=2：两批分子梯度 6/3、分母 2/1，backward 后梯度=4.5，
+        # 这里 D=3、scale=2/3，最终梯度=3；等权平均两批均值只在各批分母相同才通常等价。
         denominator = local_denominator.detach().clone()
         group = getattr(self, "dp_group", None)
         world_size = 1
@@ -413,6 +415,8 @@ class DFlashTrainer(Trainer):
             (world_size * accumulation_steps) / denominator.clamp(min=1e-6),
             torch.zeros_like(denominator),
         )
+        # 空窗口把梯度置零不等于跳过 AdamW：零梯度仍可能触发动量和 weight decay。
+        # 这里没有把 p.grad 设为 None，也没有设置 found_inf 来要求优化器跳过。
         with torch.no_grad():
             for parameter in self.optimizer.model_params:
                 if parameter.grad is not None:
@@ -479,6 +483,8 @@ class DFlashTrainer(Trainer):
         pred_acc_pp: torch.Tensor,
         pred_count_pp: torch.Tensor,
     ) -> Tuple[float, float]:
+        # 这里跨位置也按 count 加权，与 Eagle 的跨深度等权 avg_acc 不同。
+        # 如 accuracy=[.9,.5]、count=[100,2]，得到 91/102，而不是 (.9+.5)/2。
         safe_total_count = pred_count_pp.sum().clamp(min=1.0)
         avg_acc = ((pred_acc_pp * pred_count_pp).sum() / safe_total_count).item()
 
@@ -489,6 +495,8 @@ class DFlashTrainer(Trainer):
         else:
             weights = torch.ones_like(pred_loss_pp)
 
+        # 例 pred_loss=[2,4]、count=[2,1]、weights=[1,.5]：
+        # 展示 loss=(2*2+4*.5)/(2+.5)=2.4；accuracy 不使用这组位置衰减权重。
         weighted_counts = pred_count_pp * weights
         safe_weighted_count = weighted_counts.sum().clamp(min=1.0)
         avg_loss = ((pred_loss_pp * weighted_counts).sum() / safe_weighted_count).item()
@@ -554,6 +562,8 @@ class DFlashTrainer(Trainer):
 
         eval_mbs = getattr(self.args, "eval_micro_batch_size", None) or self.args.micro_batch_size
 
+        # eval 不冻结随机数生成器：base DFlash 的 backbone 仍调用 anchor 采样器。
+        # 同一 CPU 特征缓存可消除 teacher 重跑差异，但不保证每轮选择完全相同的监督块。
         self.model.eval()
         all_metrics: list[dict] = []
         for i in range(0, len(self._eval_cache), eval_mbs):
@@ -561,6 +571,8 @@ class DFlashTrainer(Trainer):
             # 此处只组合缓存项，不按 attention_mask 去 padding；collator 普通分支还会
             # 重建 attention_mask。解释“无 padding 样本”的 docstring 时应以这条实际数据流为准。
             chunk = self._eval_cache[i : i + eval_mbs]
+            # eval_mbs 只控制这次前向组合多少缓存项，不增加 optimizer 更新，也不改变原缓存。
+            # 模型仍会重新选 anchors；不同 chunk 形状会改变随机数消费方式和统计分母分布。
             batch = self._eval_collator(chunk)
             gpu_batch = {
                 k: v.cuda() if isinstance(v, torch.Tensor) else v for k, v in batch.items()

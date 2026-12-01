@@ -42,12 +42,16 @@ class ConversationRenderer(Protocol):
     # Folded into the dataset tokenization cache key. Bump whenever rendering
     # semantics change in a way that can alter input_ids or loss masks, so
     # stale caches are not silently reused.
+    # 版本是人工维护的语义标记，不是实现源码哈希；改变 header、思考选项或监督结束边界都可能需要升级。
     CACHE_VERSION: ClassVar[str] = DEFAULT_CACHE_VERSION
 
     # 接口约定接收目标 tokenizer，确保训练格式与目标模型的 token 编码相符。
     def __init__(self, tokenizer: Any) -> None: ...
 
     # 提供训练时动态重建 mask 的 header、end 和额外跳过长度，适用于媒体占位展开后的实际 token 流。
+    # 例如流 [H1,H2,SEP,答案,EOM]，若返回 header=[H1,H2,SEP]、end=[EOM]、skip=0，
+    # 重建后只有答案为 1。skip 是 token 数，不能用字符串换行的字符数直接代替。
+    # 这是固定子串匹配协议；若具体模型允许可变 header 属性，需要另行核对动态 matcher 是否能表达。
     def get_assistant_token_ids(self) -> tuple[list[int], list[int], int]:
         """Return ``(header_ids, end_ids, skip_after_header)`` for dynamic masks.
 

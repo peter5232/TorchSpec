@@ -165,6 +165,8 @@ def _normalize_node_constraints(
     for selector in node_selectors:
         if not isinstance(selector, Mapping) or not selector:
             raise ValueError(f"{selector_field} entries must be non-empty mappings")
+        # 标签字典排序只让约束表示可稳定比较，不对集群节点排序；IP与selector不能混配同一角色。
+        # 空/错误约束在这里拒绝，是否真的存在满足标签且有空闲GPU的机器留给Ray调度。
         normalized = tuple(sorted((str(key), str(value)) for key, value in selector.items()))
         constraints.append(_NodeConstraint(label_selector=normalized))
     return constraints
@@ -201,6 +203,9 @@ def _build_custom_bundles(
     GPU ids; the ordinal lets us restore user node order while still sorting
     GPUs within a node by physical GPU id.
     """
+    # 例 total=10、每节点4卡：必须给3份节点约束，生成4+4+2个bundle，
+    # node_group_indices=[0,0,0,0,1,1,1,1,2,2]。最后节点不必占满4卡。
+    # 标签条件是每个bundle的筛选条件，不能当作“自动选择互不相同的三台机器”的额外约束。
     expected_nodes = _expected_node_count(total_gpus, gpus_per_node, role)
     if len(constraints) != expected_nodes:
         raise ValueError(
@@ -296,6 +301,8 @@ def _create_placement_group(
     )
     num_bundles = len(bundles)
 
+    # 上游等待的是集群注册 GPU 总数；这里才等待 bundle 实际可调度，且本调用没有 timeout。
+    # 集群总数满足仍可能因资源已占用/节点约束而等待，不能把前一阶段的 300 秒当作此处上限。
     ray.get(pg.ready())
     # use info actor to get the GPU id
     info_actors = []
@@ -313,6 +320,9 @@ def _create_placement_group(
         ray.kill(actor)
 
     sorted_bundle_infos = _sort_probed_bundle_infos(gpu_ids, node_group_indices)
+    # 例：原 bundle 0→节点B卡0，1→节点A卡1，2→节点A卡0；排序后原索引为 [2,1,0]。
+    # 逻辑 rank 0 应绑定 bundle 2，而不是假设 bundle 0 就在第一台机器的第一张卡。
+    # 排序仅固定已分配集合内的顺序；PACK 本身不保证每次重启得到完全相同的一组机器。
     pg_reordered_bundle_indices = [info[0] for info in sorted_bundle_infos]
     # Map from logical index -> physical GPU ID
     pg_reordered_gpu_ids = [gpu_ids[info[0]][1] for info in sorted_bundle_infos]
@@ -578,6 +588,8 @@ def create_placement_groups(args, roles: set[str] | None = None):
         pg, bundle_indices, gpu_ids = _create_placement_group(
             num_gpus, strategy="PACK", name=f"{role}_pg"
         )
+        # offline 仅需要训练 GPU，但调用方仍按两个角色取字典项；空列表表示另一角色
+        # 没有分配位置，复用 pg 句柄不表示它也获得了同样的 GPU 配额。
         empty = (pg, [], [])
         result = {"training": empty, "inference": empty}
         result[role] = (pg, bundle_indices, gpu_ids)

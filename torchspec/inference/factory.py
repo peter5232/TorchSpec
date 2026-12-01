@@ -107,6 +107,8 @@ def prepare_inference_engines(args, inference_pg, mooncake_config, engine_group:
             args, inference_pg, mooncake_config, engine_group
         )
 
+    # 这些ref覆盖远端init完成点，不是每次generate的结果；调用者只需在首次分发前汇合初始化。
+    # prepare期间的IP/端口查询仍可能阻塞，“非阻塞”特指不在此等待模型加载完成。
     return engines, init_refs
 
 
@@ -174,6 +176,8 @@ def _prepare_hf_engines(args, pg, mooncake_config=None, engine_group: int = 0) -
     num_gpus_per_node = getattr(args, "inference_num_gpus_per_node", 8)
 
     num_gpus_per_engine = min(num_gpus_per_engine, num_gpus_per_node)
+    # 此处只是用卡数分组计算 actor 数；公共构建器没把该值传给 HFEngine，也不创建 HF TP 进程组。
+    # 因而“每引擎分配2卡”不自动证明 HF 以 TP=2 执行，要继续检查目标加载与可见设备。
     num_engines = num_gpus_total // num_gpus_per_engine
 
     logger.info(f"Initializing {num_engines} HF engines ({num_gpus_per_engine} GPU(s) each)")
@@ -336,6 +340,7 @@ def _prepare_sgl_engines(
         head_engines = [engines[i] for i in range(num_engines) if i % nnodes == 0]
         worker_engines = [engines[i] for i in range(num_engines) if i % nnodes != 0]
         # Keep worker engines alive (they participate in NCCL TP) via module-level ref
+        # 保活引用没有附带shutdown回调，也不会在init超时后自动撤销；退出时仍需考虑worker资源。
         _alive_worker_engines.extend(worker_engines)
         logger.info(
             f"Prepared multi-node Sgl engines: {len(head_engines)} heads + "
@@ -480,6 +485,7 @@ def _prepare_vllm_engines(
         head_engines = [engines[i] for i in range(num_engines) if i % nnodes == 0]
         worker_engines = [engines[i] for i in range(num_engines) if i % nnodes != 0]
         # 保存非请求入口的强引用，避免局部列表退出作用域后 worker actor 被回收。
+        # 保活引用没有附带shutdown回调，也不会在init超时后自动撤销；退出时仍需考虑worker资源。
         _alive_worker_engines.extend(worker_engines)
         logger.info(
             f"Prepared multi-node vLLM engines: {len(head_engines)} heads + "
@@ -742,6 +748,8 @@ def _wait_for_init(init_handles: list, engine_label: str, timeout: int = 300):
         ray.get(init_handles, timeout=timeout)
     except ray.exceptions.GetTimeoutError:
         logger.error(f"Timeout waiting for {engine_label} engines to initialize after {timeout}s")
+        # timeout=0 是状态快照，不会 cancel init 或回收 actor；not_ready 表示未完成，不等于已失败。
+        # 下方日志用 Failed 命名这部分，但原初始化任务仍可能在后台继续运行。
         ready, not_ready = ray.wait(init_handles, num_returns=len(init_handles), timeout=0)
         logger.error(f"Initialized: {len(ready)}/{len(init_handles)}, Failed: {len(not_ready)}")
         raise

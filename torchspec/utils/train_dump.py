@@ -45,6 +45,8 @@ def extract_gradients(model: nn.Module) -> Dict[str, torch.Tensor]:
     Returns:
         Dict mapping parameter names to gradient tensors (cloned and detached).
     """
+    # 这里只遍历 param.grad：冻结参数或本批未参与的参数缺键，不记录一个假造的零梯度。
+    # 这是模型侧梯度，不是 fused AdamW 裁剪后的 FP32 buffer，也不包含 optimizer moments。
     gradients = {}
     for name, param in model.named_parameters():
         if param.grad is not None:
@@ -128,6 +130,8 @@ def dump_eagle3_batch(
     path = Path(path_template.format(step=step, rank=rank, batch_idx=batch_idx))
     path.parent.mkdir(parents=True, exist_ok=True)
 
+    # 基类在最后一批调用：batch_idx=K-1，但 gradients 已含整个 K 批窗口。
+    # 本函数不会从梯度反推出其他批输入；文件中 loss/输入范围与梯度范围有意不同。
     data = {
         "step": step,
         "batch_idx": batch_idx,
@@ -204,6 +208,8 @@ def compare_eagle3_outputs(
                 results["match"] = False
                 results["diffs"][name] = {"diff_count": diff_count, "total": t1.numel()}
         else:
+            # 容差按参考 t2 的尺度判断：atol=1e-5、rtol=1e-3，参考值 1 的容许差约 .00101；
+            # 参考值 0 的容许差只有 1e-5。dtype 先转 FP32，所以不是原 dtype 的位级比较。
             match = torch.allclose(t1.float(), t2.float(), rtol=rtol, atol=atol)
             if not match:
                 diff = (t1.float() - t2.float()).abs()
@@ -219,6 +225,8 @@ def compare_eagle3_outputs(
     # Compare batch inputs
     # 建议先核对输入再解释梯度差异：mask/位置错一位会让整条监督链都不一致。
     # 此循环只检查两边共同有的输入字段，因此阅读报告时还要人工确认两边 dump 的采集配置一致。
+    # 比较清单是白名单：position_ids、last_hidden_states 及顶层可选 target/hidden 不在此循环。
+    # 因而 match=True 只说明被选择且共同存在的字段通过，不能证明两份完整训练输入等价。
     for key in ["input_ids", "attention_mask", "loss_mask", "target", "hidden_states"]:
         if key not in data1.get("batch", {}) or key not in data2.get("batch", {}):
             continue

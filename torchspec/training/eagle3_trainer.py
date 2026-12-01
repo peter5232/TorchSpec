@@ -357,6 +357,8 @@ class Eagle3Trainer(Trainer):
     # 将各展开深度 loss 乘权重后求和，再除 microbatch 累积次数并 backward。
     # 注意这里不除权重总和；日志 avg_loss 除权重和，因而日志尺度与实际反向标量不同。
     def _backward(self, plosses: List[torch.Tensor], accumulation_steps: int = 1) -> torch.Tensor:
+        # K=2、两深度 loss=[2,3]、权重=[1,.8]：这次 backward 的标量为 2.2。
+        # 展示加权均值则是 4.4/1.8，不能以日志标量是否等于 2.2 判断累积缩放对错。
         ploss = (
             sum(self._ploss_weights[i] * plosses[i] for i in range(len(plosses)))
             / accumulation_steps
@@ -371,6 +373,7 @@ class Eagle3Trainer(Trainer):
     # no_grad 前向返回逐深度 loss、accuracy、有效计数和 alpha 的 detached 向量，不更新优化器。
     def eval_forward(self, batch: dict) -> dict:
         """Single forward pass without backward — returns per-position metrics."""
+        # no_grad 只关闭 autograd，不能替代 eval()；直接调用本入口时模式仍由调用者负责。
         with torch.no_grad():
             _plosses, vlosses, acces, acc_counts, alphas = self._forward(batch)
         return {
@@ -548,6 +551,8 @@ class Eagle3Trainer(Trainer):
         # directly: microbatches can carry very different numbers of loss positions,
         # so a mean-of-means over/under-weights small microbatches relative to a true
         # token-weighted mean across both gradient-accumulation steps and DP ranks.
+        # 例如同一深度两批 accuracy=[.5,1]、count=[10,2]：correct=5+2=7，count=12，
+        # 该深度 accuracy=7/12，而非 .75；alpha 同理先乘 count 恢复加权总量。
         acc_counts_sum = torch.stack([m["acc_counts"] for m in all_step_metrics]).sum(dim=0)
         acc_correct_sum = torch.stack([m["acces"] * m["acc_counts"] for m in all_step_metrics]).sum(
             dim=0
@@ -580,6 +585,7 @@ class Eagle3Trainer(Trainer):
             .float()
         )
         metric_step = self.global_step
+        # optimizer.step 内已 scheduler.step；日志快照是为下次更新准备的 lr，非刚执行 AdamW 的 lr。
         learning_rate = self.optimizer.get_learning_rate()
 
         # 闭包固定本次 global_step、学习率和深度数，延迟读取时仍生成本步而非下步的指标。
@@ -607,6 +613,8 @@ class Eagle3Trainer(Trainer):
                 for _ in range(2)
             ]
         # 两个 buffer 对应交替步号：本步复制不覆盖仍待兑现的上一步 CPU 数值。
+        # 如步 1/2 分别写 buffer 1/0，提交步 2 后才读取步 1；到步 3 复用 buffer 1 时，
+        # 步 1 已兑现。安全性依赖基类逐步提交/兑现的节奏，不支持任意堆积多个未读指标。
         cpu_values = self._metric_buffers[metric_step % len(self._metric_buffers)]
         cpu_values.copy_(packed_metrics, non_blocking=True)
         ready_event = torch.cuda.Event()
@@ -652,6 +660,9 @@ class Eagle3Trainer(Trainer):
             sum(loss * weight for loss, weight in zip(ploss_values, self._ploss_weights))
             / self._ploss_weight_sum
         )
+        # 两层计数不要合并：每个深度内部按 token 数池化，跨深度却是等权平均。
+        # 例如 correct=[90,1]、count=[100,2]，avg_acc=(.9+.5)/2=.7，而非 91/102。
+        # 若某深度完全无监督，其 accuracy=0，仍占据这个深度均值的一个位置。
         avg_acc_scalar = sum(acc_values) / num_depths
         avg_alpha_scalar = sum(alpha_values) / num_depths
         cumulative = 1.0

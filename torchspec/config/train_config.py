@@ -260,6 +260,9 @@ def _resolve_relative_paths(
         if not (isinstance(val, str) and val):
             continue
 
+        # CWD=/run、YAML=/cfg/train.yaml 时，YAML 的 ./data.jsonl→/cfg/data.jsonl，
+        # output_dir=./out 则留到总合并阶段变 /run/out；CLI 新给的数据路径也按 /run 解析。
+        # 只有上述白名单键进入此循环，不能据 path 后缀假定任意自定义字段都会被改写。
         expanded = os.path.expanduser(val)
         if os.path.isabs(expanded):
             if expanded != val:
@@ -359,6 +362,9 @@ def _save_config_snapshot(config: DictConfig) -> None:
     output_dir = OmegaConf.select(config, "output_dir", default=None)
     if not output_dir:
         return
+    # 这里保存的是 load_config 阶段的结构化配置，不是后续 flat args 的完整运行快照。
+    # dp_size/global_batch_size、自动推导的步数、offline 元数据和目标层选择还可能随后改变；
+    # 排查复现时需要同时看入口派生逻辑与启动日志，不能只比较这个 YAML。
     dest = Path(output_dir) / "config.yaml"
     try:
         dest.parent.mkdir(parents=True, exist_ok=True)
@@ -396,6 +402,9 @@ def load_config(
         cli_config = OmegaConf.from_dotlist(cli_args)
         configs_to_merge.append(cli_config)
 
+    # 优先级为 schema < base_config < YAML < CLI，逐字段覆盖而非替换整个 training 段。
+    # 例如 YAML 的 learning_rate=1e-4 被 CLI 改为 2e-4，其余 YAML 训练字段仍保留。
+    # 文件内数据路径已按 YAML 目录处理；CLI 覆盖来的相对数据路径此刻才按 CWD 解析。
     config = OmegaConf.merge(*configs_to_merge)
     _resolve_relative_paths(config, os.getcwd())
 
@@ -444,6 +453,8 @@ def config_to_flat_args(config: DictConfig) -> argparse.Namespace:
         for key, val in section.items():
             # Nested sub-config (e.g. inference.sglang) — flatten with its
             # own prefix so consumers keep seeing ``sglang_tp_size`` etc.
+            # 不是任意深度递归展开：只展开登记过的子段。sglang.extra_args 仍是一个
+            # 字典值，最终叫 sglang_extra_args，由引擎适配器再决定哪些值覆盖公共参数。
             if isinstance(val, DictConfig) and key in _PREFIXED_SECTIONS:
                 sub_prefix = _PREFIXED_SECTIONS[key]
                 for sub_key, sub_val in val.items():
@@ -465,6 +476,9 @@ def config_to_flat_args(config: DictConfig) -> argparse.Namespace:
     # the engine knows the final token IDs. Renderers need it too: a renderer
     # emits its mask before the engine expands media placeholders, so any
     # multimodal sample's mask has to be recomputed after expansion.
+    # 例：renderer 输出 6 个占位 token，引擎将媒体扩成 20 个 token，原 mask 的坐标已失效。
+    # 所以在返回的最终 token 上重建监督区间；offline 记录已有最终 mask，decode 另建生成段 mask。
+    # 这项派生会覆盖同名 flat 值，不能把 dynamic_loss_mask 当作独立手工开关理解。
     flat["dynamic_loss_mask"] = (
         flat.get("inference_engine_type") != "offline"
         and (flat["defer_tokenization"] or bool(flat.get("renderer")))

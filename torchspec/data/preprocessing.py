@@ -77,6 +77,8 @@ def _normalize_conversation(conversation: Conversation) -> Conversation:
     if not conversation:
         return conversation
 
+    # 分支只由第一条决定，不逐条探测混合格式；ShareGPT 与标准消息混装不能靠此函数自动纠正。
+    # 标准格式会直接返回同一列表；ShareGPT 会新建消息字典，但嵌套 tool_calls/content 仍共享引用。
     first_msg = conversation[0]
     if "role" in first_msg and "content" in first_msg:
         return conversation
@@ -91,6 +93,8 @@ def _normalize_conversation(conversation: Conversation) -> Conversation:
                 if key not in {"from", "value", *_REASONING_FIELDS}
             }
             entry.update(role=role, content=msg["value"])
+            # 若 thinking="A"、reasoning="B" 同时存在，按字段顺序选 A，不拼成 A+B；
+            # from/value 在 entry.update 中覆盖旧 role/content，避免保留导出文件中的过期重复字段。
             for field in _REASONING_FIELDS:
                 if msg.get(field):
                     entry["reasoning_content"] = msg[field]
@@ -156,6 +160,8 @@ def preprocess_conversations(
 
     parser = create_parser(tokenizer, chat_template)
 
+    # kwargs 是“每列一个列表”，如 tools=[tools_for_row0, tools_for_row1]，
+    # 不是把同一份工具列表广播给整批；调用者必须维持列长与 conversations 对齐。
     kwargs_list = [{} for _ in range(len(conversations))]
     for key, value_list in kwargs.items():
         for i, value in enumerate(value_list):
@@ -181,9 +187,13 @@ def preprocess_conversations(
         # Skip sequences with insufficient supervised tokens. For DFlash, anchor
         # sampling needs enough valid positions; sequences with near-zero loss_mask
         # produce zero gradients and waste training compute.
+        # 即使 min_loss_tokens=0，仍至少要有 1 个监督 token。统计发生在截断之后，
+        # 所以原始回答很长也可能因 prompt 占满 max_length 被过滤；不是按未截断字符数判断。
         if loss_mask.sum() < max(1, min_loss_tokens):
             continue
 
+        # 例 loss_mask=[0,0,1,1,0]，attention_mask 仍为 [1,1,1,1,1]：
+        # 前两个提示 token 不直接算 loss，却是教师必须读取的上下文；这里没有左/右 padding。
         results["input_ids"].append(input_ids[None, :])
         if use_packed_loss_mask:
             packed = pack_loss_mask(loss_mask)
@@ -298,6 +308,8 @@ def build_eagle3_dataset(
         cache_file_name = None
         print("dataset is not cached")
     else:
+        # 此旧入口只警告，没有在该分支初始化下面 map 所需的两个局部变量；
+        # 因此只传其中一个参数不能视作安全的“禁用缓存”模式，应同时提供或同时省略。
         warnings.warn("cache_dir and cache_key must be provided together to make caching work")
 
     batch_size = 1000
@@ -352,6 +364,8 @@ class OfflineEagle3Dataset(torch.utils.data.Dataset):
 
         input_ids = data["input_ids"][:max_len][None, :]
         loss_mask = data["loss_mask"][:max_len][None, :]
+        # 旧对齐例：input=[10,11,12]→[11,12,0]，target 同样向左移，aux hidden 留在原位置。
+        # loss_mask 是切片视图时，这次写入也会修改传入 data 的末位；它不是完全无副作用的转换。
         loss_mask[0, -1] = 0
 
         new_data["attention_mask"] = torch.ones_like(loss_mask, dtype=torch.long)
@@ -419,6 +433,8 @@ def _count_token_frequencies(prompts: list) -> Counter:
         else:
             ids_np = np.array(input_ids, dtype=np.int64)
 
+        # 这里不读取显式 loss_mask：只有 packed_loss_mask 决定筛选。
+        # 比如 ids=[10,20,10],mask=[0,1,1] 时计数 20:1、10:1；缺 packed 则把 10 计两次。
         packed = item.get("packed_loss_mask")
         if packed is not None:
             mask_np = unpack_loss_mask(packed).numpy().astype(np.int64)
@@ -513,6 +529,8 @@ def process_token_dict_to_mappings(
         top_N_ratio = top_N_frequency_sum / total_frequency
 
     print(f"top {draft_vocab_size} token frequency ratio: {top_N_ratio:.2%}")
+    # 先按频率取 top_N，再剔除越界 ID，而不是剔除后补足；异常输入可能使输出少于 draft_vocab_size。
+    # 排序后列号才稳定对应目标 ID；频率高低只决定入选集合，不决定模型输出列的最终顺序。
     used_tokens = sorted(key for key, freq in top_N if key < target_vocab_size)
     used_arr = torch.tensor(used_tokens, dtype=torch.long)
 

@@ -104,6 +104,8 @@ class BF16Optimizer:
         Returns:
             grad_norm: The gradient norm before clipping (for logging).
         """
+        # 同一参数存在三份相关存储：模型 p、master mp、持久梯度 g。
+        # mp.grad=g 只建立梯度引用，不把 p.grad 移走；copy 后裁剪修改 g，dump 的模型梯度已另存。
         with torch.no_grad():
             grad_destinations = []
             grad_sources = []
@@ -136,7 +138,11 @@ class BF16Optimizer:
             dist.all_reduce(collective_found_inf, op=dist.ReduceOp.MAX)
         # 标记留在设备端让 fused AdamW 判断，避免 Python if isfinite(...).item() 的主机同步。
         # 跨 rank MAX 保证一个分片发现 NaN/Inf 时其他分片也不更新，避免模型版本彼此分叉。
+        # 若 rank 0 本地范数有限、rank 1 发现 Inf，MAX 后所有 rank 都跳过。
+        # 返回的 grad_norm 仍是原先取得的范数，不因远端标记变成 Inf；
+        # 因而仅看某 rank 的有限 train/grad_norm，不能证明整个分布式更新未被跳过。
         self.optimizer.found_inf = found_inf
+        # 有限但全零梯度仍允许 AdamW 使用旧动量/weight decay；只有 found_inf 才要求跳过本次。
         self.optimizer.step()
 
         # 两份 .grad 属于不同对象：此调用清 master.grad，末尾循环才清 model.grad。
@@ -144,6 +150,8 @@ class BF16Optimizer:
         # 不等于释放这块持久存储，也不是把模型参数数值清零。
         self.optimizer.zero_grad()
         # 即使 found_inf 让 fused AdamW 跳过更新，这里的调度步仍然推进；读曲线时需注意这一约定。
+        # 例如进入时 lr=1e-4，AdamW 已用此值；若调度到 9e-5，随后 train/lr 读到的是 9e-5。
+        # 不要据此把本次参数差值按 9e-5 反推；scheduler 次数与成功 AdamW 更新次数也可能不同。
         self.scheduler.step()
         with torch.no_grad():
             # 回写会按模型参数 dtype 转换；因此模型中的 BF16 值可被视为 master 的计算副本。

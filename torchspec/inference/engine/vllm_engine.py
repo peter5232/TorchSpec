@@ -221,6 +221,9 @@ class VllmEngine(InferenceEngine, RayActor):
         # can apply the model's final norm itself on top of this.
         # 最后槽用于训练端重建目标分布，保存的是 final norm 之前的残差流。
         # 其他后端可能已经做过 norm，消费者必须根据来源决定，不能重复归一化。
+        # 例 L=8、用户辅助层[1,3,4]：捕获槽先成[2,4,5]，再追加8；
+        # connector 把前三槽作 aux、槽8作 last。若用户已选最后层，槽8不会重复成为一份 aux。
+        # 此处不排序/去重；connector 要求严格递增，所以乱序或重复配置不能靠 +1 自动修复。
         final_layer_id = num_layers
         if final_layer_id not in self.aux_hidden_state_layer_ids:
             self.aux_hidden_state_layer_ids.append(final_layer_id)
@@ -472,6 +475,8 @@ class VllmEngine(InferenceEngine, RayActor):
             name=f"vllm-headless-monitor-rank-{self.rank}",
             daemon=True,
         )
+        # daemon监视线程随executor参与运行，但init到这里完成不等于执行过一条真实请求。
+        # follower不是请求入口，_engine仍为None，不能直接调用它的generate。
         self._headless_monitor_thread.start()
 
     _VLLM_DEFAULT_GPU_MEMORY_UTILIZATION = 0.9
@@ -504,6 +509,8 @@ class VllmEngine(InferenceEngine, RayActor):
 
         # Peak per-request: _extract_from_kv_cache materialises
         # (seq_len, num_aux_layers * hidden_size) in bf16.
+        # 例 max_len=8192、4个捕获槽(含final)、H=4096：一次约256MiB，余量约512MiB。
+        # 此公式没有乘并发请求数，也没有按各PP阶段实际层数分别估算，故只是启动时的保守调节项。
         connector_bytes = max_len * num_aux_layers * hidden_size * 2
         # 2x safety for PyTorch allocator fragmentation + small extras
         reserved_bytes = int(connector_bytes * 2)
@@ -588,6 +595,8 @@ class VllmEngine(InferenceEngine, RayActor):
                 if i < len(packed_loss_mask_list):
                     packed_loss_mask_map[did] = packed_loss_mask_list[i]
 
+        # 请求中没有传 TorchSpec data_ids 给后端作 request_id；下方依赖结果顺序映射到 data_ids[i]。
+        # Mooncake key 来自 connector 的独立请求身份，不能用业务样本 ID 替代它推导物理键。
         outputs = self._engine.generate(prompts, sampling_params, use_tqdm=False)
 
         results = []
@@ -597,6 +606,7 @@ class VllmEngine(InferenceEngine, RayActor):
 
             # 元数据由 connector 调度端预先生成并随 RequestOutput 回传；这里不直接访问 worker 缓存。
             kv_params = getattr(output, "kv_transfer_params", None)
+            # 缺元数据时 continue 会缩短列表，上游数量检查将整批标失败，并非保留一个 None 槽。
             if kv_params is None:
                 logger.error(
                     f"VllmEngine rank {self.rank}: No kv_transfer_params for data_id={did}. "
@@ -616,6 +626,8 @@ class VllmEngine(InferenceEngine, RayActor):
                 "seq_len": seq_len,
             }
             # 清单使训练端知道需要读取哪些层对象；即使单 PP 阶段也可沿用同一逐层协议。
+            # 例如三个 aux 槽加一个 final 槽，逻辑 hidden=[S,3H]，物理上却可有四个 layer 对象。
+            # vllm_pp_complete 是清单协议标记，不是在这个 actor 中逐键读取后做出的数据完整性证明。
             pp_layer_manifest = kv_params.get("pp_layer_manifest")
             if pp_layer_manifest is not None:
                 result["metadata"] = {
@@ -784,6 +796,7 @@ class VllmEngine(InferenceEngine, RayActor):
 
         monitor_thread = getattr(self, "_headless_monitor_thread", None)
         if monitor_thread is not None:
+            # join最多等30秒；超时只警告并清线程引用，不在这里强制杀死仍存活的Python线程。
             monitor_thread.join(timeout=self._HEADLESS_MONITOR_JOIN_TIMEOUT_S)
             if monitor_thread.is_alive():
                 logger.warning(

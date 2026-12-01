@@ -93,6 +93,9 @@ class RayActor:
         if base_gpu_id is None:
             gpu_ids = ray.get_gpu_ids()
             base_gpu_id = int(float(gpu_ids[0])) if gpu_ids else 0
+        # 若物理卡列表为 CUDA_VISIBLE_DEVICES=4,7，则物理 7 对应进程 cuda:1。
+        # 训练全局 rank 可能是 5，但这里的 LOCAL_RANK 仍为 1；不能直接 torch.cuda.set_device(rank)。
+        # 此辅助映射解析的是整数卡号，不能据此假定支持 UUID/MIG 格式的可见设备字符串。
         local_gpu_id = self.resolve_local_gpu_id(base_gpu_id)
         torch.cuda.set_device(local_gpu_id)
         os.environ["LOCAL_RANK"] = str(local_gpu_id)

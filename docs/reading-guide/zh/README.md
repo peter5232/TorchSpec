@@ -112,6 +112,21 @@ KV cache 保存 attention 的历史 key/value；Mooncake 在本训练流水线�
 3. [MTP 位置与权重演算](mtp-walkthrough.md)：为何第 t 行监督 x[t+2]，如何导入教师 MTP 参数。
 4. [MoE 路由与梯度演算](moe-walkthrough.md)：本地专家计算与跨卡专家并行的区别。
 
+### 连续阅读：从一条原始对话到一次参数更新
+
+这一组八章可连着读，不必每章重新寻找入口。先追数据身份与 token 坐标，再追张量所在进程，最后核对更新和指标的单位：
+
+1. [配置逐层演算](configuration-walkthrough.md)：YAML/CLI、路径、派生参数和配置快照。
+2. [启动、GPU 与容量](startup-resources-walkthrough.md)：rank/bundle/设备坐标、初始化依赖、buffer 字节预算。
+3. [原始数据到监督样本](data-construction-walkthrough.md)：对话标准化、分词、mask、截断与缓存。
+4. [多模态与 renderer](multimodal-walkthrough.md)：角色边界、媒体占位、展开后重新对齐。
+5. [教师推理逐步演算](teacher-inference-walkthrough.md)：已知序列怎样产生草稿需要的特征。
+6. [引擎生命周期与结果协议](engine-lifecycle-walkthrough.md)：后端适配、请求身份、初始化与释放。
+7. [训练更新全程演算](training-step-walkthrough.md)：供料、前反向、优化器与学习率步数。
+8. [评估与指标演算](evaluation-metrics-walkthrough.md)：不同分母、随机锚点、缓存和诊断 dump。
+
+读完后先完成[五个贯通全链路的练习](end-to-end-exercises.md)，再尝试为一条样本同时记录三条线：数据 ID 是否变化、token/hidden/mask 是否仍对齐、哪些阶段已完成而哪些只提交了异步工作。再用损失和模型演算章节解释每个梯度从哪里来。
+
 ## 4. 读每个函数时固定问这六个问题
 
 如果已经完成概念阅读，下一步用[监督与损失手算](loss-walkthrough.md)对照真实数组，逐项核对聊天 mask、锚点坐标、gather、CE/KL 和裁剪词表概率质量。不要只记住公式；尝试解释每个中间量在源码中来自哪一行，以及改掉它会破坏什么条件。

@@ -86,6 +86,8 @@ def resolve_rope_theta(config, default: Optional[float] = 10000.0) -> Optional[f
     params = getattr(config, "rope_parameters", None)
     nested = params.get("rope_theta") if isinstance(params, dict) else None
 
+    # 例：顶层 10000、嵌套 1000000 不是可互换的默认写法。RoPE 的频率依赖 theta，
+    # 形状一致仍会旋转成不同的 Q/K；因此这里比较数值并拒绝冲突，而非自动迁移旧字段。
     if top_level is not None and nested is not None and float(top_level) != float(nested):
         raise ValueError(
             f"Conflicting rope_theta: attribute is {top_level} but rope_parameters "
@@ -130,6 +132,8 @@ def generate_draft_model_config(
         target_model_path, cache_dir=cache_dir, trust_remote_code=True
     )
     tokenizer_vocab_size = len(tokenizer)
+    # len(tokenizer) 包含新增 token；此处扩大的是配置尺寸，不会扩展或初始化 checkpoint 权重。
+    # 后续 embedding/head 加载仍须与实际权重匹配，不能把这个 max 操作当成完整的词表迁移。
     if tokenizer_vocab_size > text_config.vocab_size:
         logger.warning(
             f"Tokenizer vocab size ({tokenizer_vocab_size}) > config vocab_size "
@@ -168,6 +172,9 @@ def generate_draft_model_config(
         "torch_dtype": "torch_dtype",
     }
 
+    # 模板给架构及未覆盖字段提供底稿，但下列共有字段以目标配置为准；
+    # 例如模板 hidden_size=1024、目标 hidden_size=4096，生成结果为 4096。
+    # 使用 text_config 优先适配多模态包装；并不复制视觉塔或目标模型的全部层。
     for target_param, draft_param in param_mappings.items():
         if hasattr(text_config, target_param):
             value = getattr(text_config, target_param)

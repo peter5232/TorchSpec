@@ -154,6 +154,8 @@ class Parser(ABC):
         input_ids = encoding.input_ids[0]
         loss_mask = torch.zeros(len(input_ids), dtype=torch.long)
 
+        # 先在完整文本选最后一轮，再把其 token 边界裁到 input_ids；若末轮完全落在截断点之后，
+        # 不会改选截断后“看得见的最后一轮”，而是得到零监督，交预处理器过滤。
         matches = list(re.finditer(assistant_pattern, text))
         if last_turn_only and matches:
             matches = matches[-1:]
@@ -167,6 +169,9 @@ class Parser(ABC):
             prefix_ids = self.tokenizer.encode(text[:content_start_char], add_special_tokens=False)
             full_ids = self.tokenizer.encode(text[:content_end_char], add_special_tokens=False)
 
+            # 如正文字符区间 [20,24)，两段前缀编码长度分别为 8、11，监督的是 token [8,11)。
+            # 这里假设分词在角色/正文边界能按前缀长度定位；BPE 可能跨边界合并，不能把它当精确 offset。
+            # 也没有解析正文里的伪造 header 字面量；正确性依赖选定模板和 tokenizer 的协议配合。
             start_token_idx = len(prefix_ids)
             end_token_idx = len(full_ids)
 
@@ -229,10 +234,14 @@ class GeneralParser(Parser):
                         f"An 'assistant' message must follow a 'user' or 'tool' message, but was preceded by '{prev_role}'. Conversation truncated."
                     )
                     break
+            # 这是有限顺序检查，并非完整对话状态机：例如 user→user 未被此处禁止。
+            # tool_calls/name 等扩展字段不重建，原消息一并交给 tokenizer 的模板处理。
             messages.append(sentence)
 
         try:
             return self._apply_chat_template(messages, **kwargs)
+        # 捕获的不只“没有模板”：模板内部 ValueError/TypeError 同样进入回退。
+        # 回退循环没有 tool 分支，也不序列化 tool_calls，不能当作原生工具协议的等价实现。
         except (ValueError, TypeError):
             warnings.warn("Tokenizer does not have a chat_template, using fallback rendering.")
             add_generation_prompt = kwargs.get("add_generation_prompt", False)
@@ -374,6 +383,8 @@ class HarmonyParser(Parser):
             end_char = match.end(1)
 
             for idx, (ts, te) in enumerate(offsets):
+                # 只有整个 token 的字符范围都落在区间内才监督；跨边界 token 被排除。
+                # 例如区间 [10,20)，offset=(9,12) 不选，(10,13) 选；不是“有交集就选”。
                 if ts >= start_char and te <= end_char:
                     loss_mask[idx] = 1
 
@@ -391,6 +402,8 @@ class ThinkingParser(GeneralParser):
     def _apply_chat_template(self, messages, **kwargs) -> str:
         # ThinkingParser always generates prompt before appending last assistant content
         kwargs.pop("add_generation_prompt", None)
+        # 例历史 user=“1+1?”，生成头已包含 <think> 时，保存回答可能仅有“推导</think>2”。
+        # 拼接保留这段原始输出；并不是对每轮 assistant 内容重新添加相同的思考标签。
         if messages[-1]["role"] == "assistant":
             conversation_history = self.tokenizer.apply_chat_template(
                 messages[:-1],
@@ -506,6 +519,8 @@ class KimiK25Parser(Parser):
         expand_media_tokens = kwargs.pop("expand_media_tokens", True)
         parts = []
 
+        # 这里找最后一条 assistant，不是最后一条消息：assistant 工具调用后即使还有 tool 回包，
+        # 该 assistant 仍是末轮并保留思考。MiniMax 则以最后 user 为界，保留范围不同。
         last_assistant_idx = max(
             (i for i, msg in enumerate(conversation) if msg["role"] == "assistant"),
             default=-1,
@@ -533,6 +548,8 @@ class KimiK25Parser(Parser):
                 if expand_media_tokens:
                     content = self._format_content(content, role)
 
+            # 历史“推导</think>答案”先补开标签再 strip，最终只剩“答案”；
+            # 随后仍会补空 <think></think>。空标签是格式要求，不应反过来触发 auto 思考检测。
             if role == "assistant" and idx != last_assistant_idx:
                 content = self._recover_missing_think_open(content)
                 content = self._strip_thinking(content)
@@ -677,6 +694,8 @@ class MiniMaxParser(Parser):
 
         parts.append(f"{self.SYSTEM_HEADER}{system_content}{self.END_TOKEN}\n")
 
+        # user→assistant(tool_call)→tool→assistant(answer) 都属于最后 user 后的链，
+        # 这两条 assistant 的 reasoning 都可保留；与 Kimi 只保留最后 assistant 的策略不可互换。
         last_user_idx = max(
             (i for i, msg in enumerate(messages) if msg["role"] == "user"),
             default=-1,
