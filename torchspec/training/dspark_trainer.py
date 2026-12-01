@@ -50,6 +50,8 @@ class DSparkTrainer(DFlashTrainer):
         super().__init__(args)
         # DSpark uses its own knobs; override the dflash_* defaults read by the
         # parent so the shared init_model / wrapper builders pick them up.
+        # DSpark 也读 dflash_block_size，不存在此处单独读取的 dspark_block_size；
+        # N 个采样块乘 K 个槽是一次前向的训练并行度，不是部署时一次必然接受 N*K 个 token。
         self.block_size = getattr(args, "dflash_block_size", 7)
         self.num_anchors = getattr(args, "dspark_num_anchors", 512)
         self.num_target_layers = getattr(args, "dspark_num_target_layers", 5)
@@ -57,6 +59,7 @@ class DSparkTrainer(DFlashTrainer):
         self.ce_loss_alpha = getattr(args, "dspark_ce_loss_alpha", 0.1)
         self.l1_loss_alpha = getattr(args, "dspark_l1_loss_alpha", 0.9)
         self.confidence_head_alpha = getattr(args, "dspark_confidence_head_alpha", 1.0)
+        # 只改变父类汇总逐槽指标时的切片起点；实际 +1 标签位移由 DSparkModel.forward 完成。
         self._anchor_slot_offset = 0
 
     # ------------------------------------------------------------------
@@ -70,6 +73,9 @@ class DSparkTrainer(DFlashTrainer):
         return DSparkDraftModel(config)
 
     # 把 draft 封装为 DSparkModel，传入 CE/L1/confidence 系数供其构造训练目标。
+    # 返回的 loss 是本地分子/分母；父类 train_step 实际对分子反向，并在累积窗口末统一归一化。
+    # 例如两个 microbatch 的 (num,den)=(2,1),(9,3)，优化目标为 11/4，不是两份均值的平均 2.5。
+    # Markov/confidence 是 draft 子模块，随父类 optimizer/FSDP 一起管理；只有 token embedding 被冻结。
     def _build_training_wrapper(self, draft_model):
         return DSparkModel(
             draft_model=draft_model,

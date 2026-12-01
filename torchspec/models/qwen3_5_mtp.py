@@ -159,6 +159,8 @@ def build_qwen35_mtp_model(
     mtp_layer.mtp_model_layer.mlp.set_layer_number(1)
 
     # 阶段三：配置冻结的 embedding/head 容器和部分旋转 RoPE，输出包装为 batch-first 训练接口。
+    # 此处只建模型、不执行 HF 导入；embedding/head 是独立分配的两个权重矩阵，冻结不代表已加载。
+    # 必须再调用 load_qwen35_mtp_weights；这里也没有把教师模型对象或它的显存引用接进来。
     model = MegatronMTPModel(
         mtp_layer=mtp_layer,
         embedding=torch.nn.Embedding(config.vocab_size, config.hidden_size),
@@ -196,6 +198,9 @@ def pack_qwen35_qkv(
         raise ValueError(f"unexpected q_proj shape {tuple(q_proj.shape)}")
     if k_proj.shape[0] != num_key_value_heads * head_dim or k_proj.shape != v_proj.shape:
         raise ValueError(f"unexpected k/v_proj shapes {tuple(k_proj.shape)}, {tuple(v_proj.shape)}")
+    # 例如 H=16、Q头=4、KV头=2、D=4：q=[32,16]，k/v 各 [8,16]，输出 [48,16]。
+    # 每个 KV 组有 2 个 Q 头；保持每个头内部 D 行的顺序，仅改变头/门控/键值的拼接顺序。
+    # 当前导入始终要求 q_proj 带 gate（2*Q*D 行），不能据 config 的布尔字段推断支持无 gate 权重。
     q_and_gate = q_proj.view(num_attention_heads, 2, head_dim, hidden_size)
     key = k_proj.view(num_key_value_heads, head_dim, hidden_size)
     value = v_proj.view(num_key_value_heads, head_dim, hidden_size)
@@ -226,6 +231,9 @@ def load_qwen35_mtp_weights(
     another EP rank).
     """
 
+    # 当前读入契约是带索引的 HF safetensors 分片，且必须有显式 lm_head.weight；
+    # 不会为省略 head 的 tied-embedding checkpoint 自动补键，也不接受任意模型系列的键名。
+    # 本函数会先破坏旧参数值再写新值；失败后的 model 不能继续当作加载前的可用模型。
     root = Path(checkpoint_dir)
     weight_map = json.loads((root / "model.safetensors.index.json").read_text())["weight_map"]
     handles: dict[str, Any] = {}
@@ -271,6 +279,7 @@ def load_qwen35_mtp_weights(
             )
         if parameter.shape != value.shape:
             raise ValueError(f"{keys}: shape {tuple(value.shape)} != {tuple(parameter.shape)}")
+        # copy_ 复制数值并转换到目的 dtype/device，不把源 tensor 与 Parameter 绑定共享存储。
         parameter.copy_(value)
         expected = value.to(device=parameter.device, dtype=parameter.dtype)
         entries.append(
@@ -290,7 +299,8 @@ def load_qwen35_mtp_weights(
             }
         )
 
-    # 共享 embedding/head 与 MTP 内部参数分开加载；MTP 的 embedding/hidden norm 都要执行 Qwen 的 +1 转换。
+    # 复用教师的 embedding/head 权重数值，与 MTP 内部参数分开加载；这里不是 Parameter 级共享。
+    # MTP 的 embedding/hidden norm 都要执行 Qwen 的 +1 转换，例如 HF 的 0 对应 Megatron 的 1。
     norm = "rmsnorm_one_plus_delta"
     attn = "mtp.layers.0.self_attn."
     load(model.embedding.embedding.weight, ["model.language_model.embed_tokens.weight"])
@@ -347,6 +357,8 @@ def load_qwen35_mtp_weights(
         raise RuntimeError(
             f"MTP import failed: unexpected={unexpected}, missing={missing}, nonfinite={nonfinite}"
         )
+    # 这是导入审计报告，不含模型权重，也不是 HF 导出结果；误差比较基准已转到目的 dtype，
+    # 因而为 0 只说明 copy 正确，不能证明 BF16 无量化误差或 Megatron/HF 前向数值等价。
     return {
         "checkpoint_root": str(root),
         "owning_rank": rank,

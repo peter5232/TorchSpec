@@ -136,6 +136,9 @@ class DSparkModel(DFlashModel):
         # 把平铺的 draft 序列恢复块结构，后续 Markov、confidence 和逐槽统计都按 [B,N,K,...] 对齐。
         hidden_4d = draft_hidden.view(bsz, n_blocks, self.block_size, -1)
 
+        # 形状例：B=2,N=3,K=4,H=64,V=128 时，hidden=[2,12,64]，
+        # logits=[2,12,128] 再 view 为 [2,3,4,128]；view 不改变 token 的先后顺序。
+        # 此处直接用外部 LM head，并未调用父类 _compute_logits；要求 draft 输出宽度匹配该权重。
         base_logits = F.linear(draft_hidden, lm_head_weight)
         base_logits_4d = base_logits.view(bsz, n_blocks, self.block_size, -1)
         vocab_size = base_logits_4d.size(-1)
@@ -145,8 +148,12 @@ class DSparkModel(DFlashModel):
         # slot 0). All block_size slots are supervised — there is no masked
         # anchor slot, unlike DFlash.
         # 例如 anchor=4、K=3，此处预测 x5/x6/x7，三个槽均有效；与 DFlash 的 x4/x5/x6 约定不同。
+        # RoPE 仍在 anchor+j，预测的是其后一格：位置 4/5/6 的输出分别监督 x5/x6/x7。
+        # 输入骨干的仍是 [x4,MASK,MASK]；真实 x5/x6 只在下面 Markov 前驱分支进入。
         label_offsets = torch.arange(1, self.block_size + 1, device=device).view(1, 1, -1)
         label_indices = anchor_positions.unsqueeze(-1) + label_offsets  # [B, nb, bs]
+        # 共享采样器允许 anchor=S-K：例如 S=8,K=3,anchor=5，标签 [6,7,8]
+        # 的最后一格越界。clamp 只是让 gather 安全，valid_label_mask 会去掉这格，不能算三次监督。
         valid_label_mask = label_indices < seq_len
         safe_label_indices = label_indices.clamp(max=seq_len - 1)
         safe_label_indices = torch.where(
@@ -216,11 +223,15 @@ class DSparkModel(DFlashModel):
                 bsz, n_blocks, self.block_size, vocab_size
             )
             draft_probs = torch.softmax(logits_4d.float(), dim=-1)
+            # 正常 trainer 提供冻结权重/采集来的教师特征；本函数没有对教师分布显式 detach。
+            # 单独调用若把 requires_grad=True 的教师张量传进来，L1 也能沿教师支路反传。
             target_probs = torch.softmax(aligned_target_logits.float(), dim=-1)
             l1_per_token = (draft_probs - target_probs).abs().sum(dim=-1)  # [B, nb, bs]
             if self.l1_loss_alpha > 0:
                 l1_num = (l1_per_token * decay_weight_mask).sum()
             # 两个完整归一化分布满足 sum(min(p,q))=1-TV=1-L1/2，故此处得到精确分布重合质量。
+            # 例 p=[0.6,0.3,0.1],q=[0.2,0.5,0.3]：L1=0.8，重合质量=0.6。
+            # 这是同一前缀下按 draft 分布采样、做概率比验证的期望接受率，不是 argmax 是否命中。
             accept_rate = (1.0 - 0.5 * l1_per_token).clamp(0.0, 1.0)
 
         # ---- Confidence head BCE ----
@@ -236,6 +247,8 @@ class DSparkModel(DFlashModel):
                 conf_features = hidden_4d
             confidence_pred = self.draft_model.confidence_head(conf_features).float()
             # detach 阻止置信度分支通过“改变自己的标签”降低 BCE；分布匹配仍由 CE/L1 项驱动。
+            # detach 只切断标签侧；BCE 仍通过 conf_features 更新骨干和（若拼接）markov_w1，
+            # 不经该输入路径更新 markov_w2。令 logit=0、软标签=0.6，dBCE/dlogit=0.5-0.6=-0.1。
             conf_bce = (
                 F.binary_cross_entropy_with_logits(
                     confidence_pred, accept_rate.detach(), reduction="none"
@@ -268,6 +281,8 @@ class DSparkModel(DFlashModel):
         }
 
         # ---- Metrics (cross-entropy based; all block_size slots are productive) ----
+        # accuracy 比较 argmax 与真实 token；loss_per_position 是未乘 decay 的 CE。
+        # 二者都不是上面的分布重合质量，也不包含置信度 BCE，更不能直接代表服务端速度。
         with torch.no_grad():
             flat_binary = eval_mask.reshape(-1)
             pred_ids = torch.argmax(flat_logits, dim=-1)

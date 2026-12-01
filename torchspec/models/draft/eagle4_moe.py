@@ -20,6 +20,8 @@
 
 # EAGLE4 的稀疏 FFN 与服务权重布局。路由选择使用带偏置 sigmoid 分数，混合权重使用未加偏置的分数。
 # 训练步骤结束再更新负载平衡 bias，不增加 auxiliary loss；latent 变体在较小宽度运行 experts。
+# 本文件的 experts 全在当前模块内，grouped_mm 只是本地按专家分组的矩阵乘法，不做 EP all-to-all。
+# Megatron MTP 的专家分片/通信是另一套模块，不能把 megatron.py 的 EP 梯度规则直接套在这里。
 """EAGLE-4 MoE draft MLPs, in the weight layout SGLang's EAGLE-4 loader reads."""
 
 import re
@@ -71,6 +73,10 @@ class Eagle4Router(nn.Module):
             dist.all_reduce(load)
         self.load.zero_()
 
+        # 例如全局 load=[6,2,4,4]，均值为 4：bias 分别减/加/不变/不变一个 update_rate。
+        # 这里是默认进程组的 SUM，不是指定 EP 组；各 rank 必须以相同顺序调用。
+        # 计数来自所有实际 forward 行（含未被 loss 监督的行），不是有效 label 数。
+        # 若累计负载全为零，下面的 max/mean 指标为 NaN；此处没有空步保护。
         # Under-loaded experts step up, over-loaded ones down.
         self.e_score_correction_bias += self.update_rate * (load.mean() - load).sign()
         return (load.max() / load.mean()).item()
@@ -139,10 +145,14 @@ class Eagle4MoE(nn.Module):
     # 可归一化所选权重后乘 routed_scaling_factor，平衡偏置只改变选择而不直接改变混合概率。
     def route(self, x):
         """DeepSeek-V3 routing: top-k experts per token and their combine weights."""
+        # x=[T,H]，scores=[T,E]：每个专家各自 sigmoid，并非在 E 维 softmax。
+        # 路由分数用 FP32；top-k 的离散索引不求导，选中分数仍通过 gather 接回 router 梯度。
         scores = F.linear(x.float(), self.gate.weight.float()).sigmoid()
         biased = scores + self.gate.e_score_correction_bias
 
         # Group-limited routing keeps the topk_group groups with the best top-2 biased scores.
+        # 分组时 E 必须能整除 n_group，每组至少两个专家；保留组内的专家总数应不少于 top_k。
+        # 当前没有显式校验这些条件；不要把被掩码的 -inf 当作不足 top_k 时的自动降级策略。
         if self.n_group > 1:
             groups = biased.unflatten(-1, (self.n_group, -1))
             best = groups.topk(2, dim=-1).values.sum(-1).topk(self.topk_group, dim=-1).indices
@@ -151,6 +161,9 @@ class Eagle4MoE(nn.Module):
 
         # The bias only selects experts; the unbiased scores weight them.
         idx = biased.topk(self.top_k, dim=-1).indices
+        # 不分组的例子：scores=[.8,.6,.2]，bias=[0,-.5,.6]，k=2，选专家 0、2。
+        # 归一化权重是 [.8,.2]；若 scaling=2.5，则为 [2.0,.5]。
+        # 权重总和此时是 2.5；norm_topk_prob=False 时直接为原分数乘 scaling，不强求和为 1。
         weights = scores.gather(1, idx)
         if self.norm_topk_prob:
             weights = weights / weights.sum(-1, keepdim=True)
@@ -169,6 +182,10 @@ class Eagle4MoE(nn.Module):
         order = idx.flatten().argsort()
         # flatten 后第 p 个 token-expert 对的 token id 为 p//top_k；排序只重排执行顺序，不改变归属。
         tokens = order // self.top_k
+        # 例如 idx=[[2,0],[1,2]]：一种合法 order=[1,2,0,3]，tokens=[0,1,0,1]，
+        # counts=[1,1,2]，offs=[1,2,4]。offs 是各专家片段的结束位置，不是专家编号。
+        # argsort 默认不保证同专家项的稳定次序；tokens 和 weights 同用 order，合并语义不依赖它。
+        # 重复出现的 token 行是 top-k 分支，合并时必须分别使用原 (token,slot) 对应的权重。
         offs = counts.cumsum(0).int()
         h = self.fc1_latent_proj(x) if self.latent else x
         up, down = (self.experts[name] for name in self.expert_names)
@@ -186,6 +203,7 @@ class Eagle4MoE(nn.Module):
         out = h.new_zeros(h.shape).index_add_(0, tokens, out)
         if self.latent:
             out = self.fc2_latent_proj(out)
+        # shared 分支不参与 top-k，也不乘 routed_scaling_factor；latent 模式仍用原始 H 维 x。
         if self.shared_experts is not None:
             out = out + self.shared_experts(x)
         return out.view_as(hidden_states)

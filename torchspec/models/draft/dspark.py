@@ -93,11 +93,15 @@ class VanillaMarkov(nn.Module):
         assert self.markov_rank > 0, (
             f"VanillaMarkov requires markov_rank > 0, got {self.markov_rank}."
         )
+        # 例如 V=128,R=16：查表把 [B,N,K] id 变成 [B,N,K,16]，
+        # w2.weight=[128,16] 再还原词表分数；同一前驱总得到同一偏置，上下文差别来自 base_logits。
+        # 这是 additive logits，并非单独归一化的转移概率；也不把整个 draft 模型变成一阶 Markov 链。
         self.markov_w1 = nn.Embedding(self.vocab_size, self.markov_rank)
         # TODO: markow_w2 out_features should match "draft_vocab_size" if pruning is used.
         self.markov_w2 = nn.Linear(self.markov_rank, self.vocab_size, bias=False)
 
     # 将真实前驱 token id 转 long 并查低秩码本，保留任意前导 batch/块维。
+    # 方法本身不区分真实/生成 token；teacher forcing 是训练 wrapper 的选择。
     def get_prev_embeddings(self, token_ids: torch.Tensor) -> torch.Tensor:
         return self.markov_w1(token_ids.long())
 
@@ -133,6 +137,7 @@ class AcceptRatePredictor(nn.Module):
 
     # 移除最后的单通道维，返回每预测槽一个 logit；sigmoid 由 BCEWithLogits 在 loss 内处理。
     def forward(self, features: torch.Tensor) -> torch.Tensor:
+        # 输出 0 表示 sigmoid 后为 0.5；forward 没有阈值、停止规则或动态截断 block 的操作。
         return self.proj(features).squeeze(-1)
 
 
@@ -340,6 +345,8 @@ class K3DSparkMLAAttention(nn.Module):
         kv_compressed, k_rope = torch.split(
             kv_combined, [self.kv_lora_rank, self.qk_rope_head_dim], dim=-1
         )
+        # 这里立即把压缩 latent 展开为所有头的 K/V，是训练 attention 的表达；
+        # 没有维护推理中的压缩 KV cache，也未实现逐步解码缓存更新。
         kv = self.kv_b_proj(self.kv_a_layernorm(kv_compressed))
         kv = kv.view(bsz, total_len, self.num_heads, self.qk_nope_head_dim + self.v_head_dim)
         k_nope, value = torch.split(kv, [self.qk_nope_head_dim, self.v_head_dim], dim=-1)
@@ -352,6 +359,8 @@ class K3DSparkMLAAttention(nn.Module):
 
         # Q 与 K 长度/坐标集合不同，必须分别调用单张量 RoPE helper，不能使用同索引成对旋转接口。
         full_position_ids = torch.cat([context_position_ids, draft_position_ids], dim=1)
+        # 缓存长度按物理 ctx_len+draft_len 请求；共享 wrapper 的位置从完整上下文内的 anchor 产生。
+        # 若脱离 wrapper 传入更大的外部绝对位置，本层不会按 max(position_ids)+1 自动扩缓存。
         cos, sin = self.rotary_emb(q_rope, seq_len=total_len)
         cos = cos.to(draft_hidden.device)
         sin = sin.to(draft_hidden.device)

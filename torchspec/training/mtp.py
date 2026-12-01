@@ -59,14 +59,23 @@ def compute_mtp_objective(
     accumulating gradients over micro-batches).
     """
 
+    # mask 属于目标 token，而非输入行：x=[a,b,c,d,e]、mask=[0,0,1,0,1] 时，
+    # 选输出行 0、2，标签是 c、e；行 1 仍可能作为后续 attention 的上下文参与梯度计算。
+    # 这不是 attention mask：把 padding/跨样本文本拼进 input_ids 后仅屏蔽 loss，不能隔断上下文。
     valid = loss_mask[:, 2:].bool()
     targets = input_ids[:, 2:][valid]
     if targets.numel() == 0:
+        # 不创建新的常数叶子，保留到 MTP 的图；前提是 hidden 有图且值有限（NaN * 0 仍是 NaN）。
         return MTPObjective(loss=hidden_states.sum() * 0.0, num_targets=0)
+    # 布尔索引将 [B,S-2,H] 收成 [N,H]，先筛行再过大词表 head，避免计算所有 [B,S,V]。
+    # 倒数第二行虽有输入 token，却没有 x[t+2]；最后一行还会遇到移位卷回，两者都不监督。
     logits = model.compute_logits(hidden_states[:, :-2][valid])
     if normalizer is None:
         loss = F.cross_entropy(logits.float(), targets)
     else:
+        # 例两个 micro-batch 各有 3、2 个有效目标：都除以 5，累计才等于五个 token 的均值。
+        # 本函数无跨 rank 通信；分布式梯度之后是否再除 DP 大小，应由训练循环与此分母一起核对。
+        # 未检查分母为正；调用方须传入正确的有效 token 数，不能用序列总长替代。
         loss = F.cross_entropy(logits.float(), targets, reduction="sum") / normalizer
     if not keep_logits:
         return MTPObjective(loss=loss, num_targets=targets.numel())

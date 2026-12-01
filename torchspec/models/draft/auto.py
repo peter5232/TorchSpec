@@ -66,6 +66,10 @@ class AutoEagle3DraftModel(AutoModelForCausalLMBase):
     # 按配置的精确类型选择模型类，再按需转换浮点 dtype；不会自动加载预训练权重。
     @classmethod
     def from_config(cls, config: PretrainedConfig, torch_dtype=None, **config_kwargs):
+        # 这是精确 type 查表，不是 isinstance 分派；新增配置子类必须显式登记，
+        # 否则即便继承了 LlamaConfig 也会 KeyError。配置合法不等于此工厂已支持。
+        # config_kwargs 进入模型构造器；torch_dtype 的转换发生在构造之后，
+        # 所以它不承诺消除构造时默认 dtype 的峰值内存，也不指定模型所在设备。
         _model_cls = cls._model_mapping[type(config)]
         model = _model_cls(config, **config_kwargs)
 
@@ -129,11 +133,16 @@ class AutoDraftModelConfig:
         if len(architectures) != 1:
             raise ValueError("Only one architecture is supported")
 
+        # architecture 字符串先决定配置类，随后配置的精确类型决定骨干类：
+        # Eagle3/Eagle4 两个名字都变成 EagleLlamaConfig，最终都是 LlamaForCausalLMEagle3。
+        # 是否启用 Eagle4 的 MoE 还取决于 enable_moe；不能仅凭 architecture 名判断算子。
         architecture = architectures[0]
 
         if architecture not in cls._config_mapping:
             raise ValueError(f"Architecture {architecture} not supported")
 
+        # 这里只补尺寸，不创建 d2t/t2d 映射，也不验证 checkpoint 的输出 head 形状。
+        # 例如 V=100、draft_vocab_size=20 仍需要后续加载与这 20 列对应的词表映射。
         if "draft_vocab_size" not in config or config["draft_vocab_size"] is None:
             config["draft_vocab_size"] = config.get("vocab_size", None)
 

@@ -37,6 +37,8 @@ DRAFT_WEIGHT_KEY_REMAP = [
 # 依次匹配内部前缀并替换第一个命中项，如 midlayer.→layers.0.；未知键原样保留。
 def to_export_keys(tensors: dict) -> dict:
     """Rename internal draft keys to HF/SGLang export names (forward direction)."""
+    # 新建的是容器，值仍指向同一 tensor；改输出张量会影响原字典中的对应值。
+    # 此函数不做 shape 校验、dtype 转换或 clone，也不处理词表列顺序。
     remapped = {}
     for k, v in tensors.items():
         new_key = k
@@ -44,6 +46,8 @@ def to_export_keys(tensors: dict) -> dict:
             if k.startswith(internal_prefix):
                 new_key = export_prefix + k[len(internal_prefix) :]
                 break
+        # 输入若同时含 final_norm.weight 和 norm.weight，会落到同一导出键，
+        # 后遍历的值覆盖前者；调用方应传一个模型家族的内部 state_dict，不能混装命名。
         remapped[new_key] = v
     return remapped
 
@@ -58,6 +62,9 @@ def to_internal_keys(tensors: dict, model_keys: Collection[str]) -> dict:
     only renamed when *model_keys* does not already contain it. Unknown keys pass through for the
     caller's own strictness check to report.
     """
+    # 同一个 norm.weight：EAGLE 模型若已有此键则原样保留；DFlash 模型若只拥有
+    # final_norm.weight 则反向映射。因而 model_keys 必须来自真正要加载的模型，
+    # 不能使用源 checkpoint 的键集合，否则每个键都被视为已认识而不再转换。
     model_keys = set(model_keys)
     remapped = {}
     for k, v in tensors.items():

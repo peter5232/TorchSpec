@@ -20,6 +20,8 @@
 
 # Megatron-Core 仅提供模型/专家并行组和梯度辅助函数，训练循环与优化器仍由 TorchSpec 管理。
 # 专家参数分片与 dense 参数复制拥有不同归约组，范数统计也必须避免重复计数。
+# 这里的 all_reduce 是反向后的梯度/范数同步，不是前向把 token 送往专家的 all-to-all。
+# qwen3_5_mtp.py 将 token dispatcher 配置为 alltoall；实际分发、专家计算和返回由 Megatron 层执行。
 
 """Megatron-Core process groups and expert-parallel gradient helpers.
 
@@ -94,6 +96,8 @@ def initialize_model_parallel(
 
 
 # 以 Megatron 的 allreduce=False 标记判断专家分片；没有该标记的参数视为复制参数。
+# 分类依据是参数所有权，不是名字中是否有 expert：shared expert/router 等复制参数仍走 dp。
+# 这个函数不切分权重；普通 Eagle4MoE 的打包专家也不会仅因名称而自动获得 EP 分片语义。
 def is_expert_parameter(parameter: torch.nn.Parameter) -> bool:
     return getattr(parameter, "allreduce", True) is False
 
@@ -109,6 +113,12 @@ def synchronize_gradients(module: torch.nn.Module, groups: "ProcessGroupCollecti
     both are divided by the dense DP size.
     """
 
+    # 例：dense DP=4、EP=2、expert-DP=2；A/B 是不同 batch，各自在 EP 内复制。
+    # 某复制参数单份梯度 gA=2、gB=6，四 rank 为 [2,2,6,6]，SUM/4=4。
+    # 某专家分片已收齐各 EP rank 的 token，两个副本梯度为 [2*gA,2*gB]=[4,12]，
+    # expert-DP SUM/4 同样为 4；若误除 expert-DP=2，就会多出 EP=2 倍。
+    # 前提是 EP 内相同 batch 且 loss 缩放一致；此函数不检查输入，也不修正错误的数据分片。
+    # 每个归约组的 grad 存在性/参数遍历顺序也须一致，否则跳过 None 可能造成 collective 不匹配。
     dp_size = dist.get_world_size(groups.dp)
     for parameter in module.parameters():
         if parameter.grad is None:
@@ -127,6 +137,11 @@ def clip_grad_norm_(
 ) -> torch.Tensor:
     """Clip by the global norm, counting each expert shard once and replicated params once."""
 
+    # 在 synchronize_gradients 之后调用：复制梯度已一致，专家副本也已同步。
+    # 例：复制部分平方和=9，EP 两个不同专家分片平方和=16、144，则全局 norm=13。
+    # 若把复制部分也跨 EP 求和会得到 sqrt(178)，重复计算；若只看本地则可能误得 5。
+    # max_norm=6.5 时所有 rank 的所有梯度乘约 0.5，保留各分片间相对尺度。
+    # 不再跨 expert-DP 累加范数：那里存的是同一专家的副本，而不是新的参数。
     grads = [p for p in module.parameters() if p.grad is not None]
     replicated_sq = torch.zeros((), device=grads[0].device)
     expert_sq = torch.zeros((), device=grads[0].device)

@@ -38,6 +38,10 @@ from torchspec.utils.logging import setup_file_logging
 
 # 先判断 DFlash2/DSpark 等更具体的配置子类，再判断 DFlash，剩余走 Eagle Trainer。
 def _trainer_class_for_config(draft_model_config):
+    # 这里选择训练目标/供料逻辑，不负责选择层内 MLP 或 attention 实现。
+    # DSparkConfig 属于 DFlashConfig 家族，若先判断父类便会丢失 Markov/confidence 目标。
+    # Eagle4 的 MoE 则沿用 Eagle3Trainer；独立 Megatron MTP API 没有在这里注册。
+    # 最后的 Eagle 回退不是任意配置都可运行的保证，具体构造器仍有自己的约束。
     if isinstance(draft_model_config, DFlash2Config):
         from torchspec.training.dflash2_trainer import DFlash2Trainer
 

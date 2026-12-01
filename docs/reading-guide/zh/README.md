@@ -105,6 +105,13 @@ KV cache 保存 attention 的历史 key/value；Mooncake 在本训练流水线�
 
 这一组章节尤其要区分“参数名字相同”和“实现契约相同”：attention_mask 未必被每个后端读取，序列切片与参数分片不是一回事，REPLICATE 的梯度通信规则也不能直接套到 FULL_SHARD。
 
+继续比较不同模型家族时，从配置追到实际目标和算子：
+
+1. [模型路由与权重命名](model-routing-walkthrough.md)：architecture、训练器、层内算子为何要分别确认。
+2. [DSpark 目标与置信度演算](dspark-walkthrough.md)：块预测、Markov 输入和置信度监督如何配合。
+3. [MTP 位置与权重演算](mtp-walkthrough.md)：为何第 t 行监督 x[t+2]，如何导入教师 MTP 参数。
+4. [MoE 路由与梯度演算](moe-walkthrough.md)：本地专家计算与跨卡专家并行的区别。
+
 ## 4. 读每个函数时固定问这六个问题
 
 如果已经完成概念阅读，下一步用[监督与损失手算](loss-walkthrough.md)对照真实数组，逐项核对聊天 mask、锚点坐标、gather、CE/KL 和裁剪词表概率质量。不要只记住公式；尝试解释每个中间量在源码中来自哪一行，以及改掉它会破坏什么条件。
