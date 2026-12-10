@@ -7,8 +7,8 @@ Thank you for your interest in contributing to TorchSpec! This guide will help y
 1. Clone the repository and create the conda environment:
 
 ```bash
-git clone https://github.com/torchspec-project/TorchSpec.git
-cd torchspec
+git clone https://github.com/lightseekorg/TorchSpec.git
+cd TorchSpec
 ./tools/build_conda.sh
 micromamba activate torchspec
 ```
@@ -41,20 +41,30 @@ pre-commit install
 
 Key style rules:
 - Line length: 100 characters
-- Python 3.12+
+- Package metadata: Python 3.11+; the environment builder defaults to 3.12, and some optional backends require 3.12. Ruff targets Python 3.11 syntax.
 - Absolute imports only (no relative imports)
 - Imports sorted with `isort` (via Ruff)
 
-Run the linter manually:
+Run the complete repository checks before committing:
+
+```bash
+pre-commit run --all-files
+```
+
+For focused lint/format diagnostics:
 
 ```bash
 ruff check .
 ruff format --check .
 ```
 
+## 中文开发阅读入口
+
+先读[工程环境与 CI](docs/reading-guide/zh/engineering-walkthrough.md)，区分包元数据、开发环境与已打补丁的后端镜像。`pip install -e ".[dev]"` 安装本包、基础运行依赖与 dev 额外依赖，不能替代 CUDA、特定推理后端或模型权重。运行前按[模型测试](docs/reading-guide/zh/model-tests-walkthrough.md)和[系统测试](docs/reading-guide/zh/system-tests-walkthrough.md)确认各用例的设备与服务要求。
+
 ## Running Tests
 
-Run the full test suite:
+Invoke pytest over the tests directory (this does not automatically launch standalone integration scripts with only a `main()` entry point):
 
 ```bash
 ./tools/run_all_tests.sh
@@ -70,7 +80,7 @@ pytest tests/test_eagle3_loss.py -v
 
 1. Fork the repository and create a feature branch from `main`.
 2. Make your changes and ensure all tests pass.
-3. Run `ruff check .` and `ruff format .` before committing.
+3. Run `pre-commit run --all-files` before committing and include any formatter changes.
 4. Write a clear PR description explaining what changed and why.
 5. Link any related issues.
 

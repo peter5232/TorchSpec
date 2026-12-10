@@ -1,12 +1,12 @@
 #!/bin/bash
 # 把已固定版本的 SGLang 源码恢复到基线，再应用 TorchSpec 的采集补丁；不是只读验证命令。
 # 执行会丢弃该外部 checkout 的已跟踪修改，并删除未跟踪文件；不会为旧修改建立备份。
-# 旧 Usage 中的路径参数没有被脚本读取，实际路径来自 sglang_lib.sh 的环境变量。
+# 路径来自 sglang_lib.sh；用 SGLANG_FOLDER_NAME 指定其他 checkout，不读取位置参数。
 
 # Apply the TorchSpec sglang patch onto a local sglang checkout.
 #
 # Usage:
-#   ./tools/apply_sglang_patch.sh <path-to-sglang-repo>
+#   SGLANG_FOLDER_NAME=/path/to/sglang ./tools/apply_sglang_patch.sh
 #
 # Please note that this will overwrite all local changes and delete untracked files.
 

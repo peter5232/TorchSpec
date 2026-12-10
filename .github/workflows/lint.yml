@@ -1,5 +1,7 @@
+# 中文导读：静态质量门禁；训练数值与 GPU 环境由其他工作流验证。
 name: Lint
 
+# main 的 push 与目标为 main 的 PR 都触发；与 run-tests 标签入口不同。
 on:
   push:
     branches: [main]
@@ -20,5 +22,6 @@ jobs:
       - name: Install pre-commit
         run: pip install pre-commit
 
+      # 执行整仓 hook，包含 Ruff 自动修复与 actionlint；仅在 CI 跳过禁止提交保护分支的 hook。
       - name: Run pre-commit checks
         run: SKIP=no-commit-to-branch pre-commit run --all-files --show-diff-on-failure

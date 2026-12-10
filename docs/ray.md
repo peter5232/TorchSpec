@@ -1,8 +1,10 @@
-> **中文阅读入口：Ray actor、资源预留与集群连接。** 从[原理与源码导读](reading-guide/zh/startup-resources-walkthrough.md)建立阅读顺序，再查[配套细节](reading-guide/zh/engine-lifecycle-walkthrough.md)。下文保留原有说明；具体配置和支持边界请对照当前源码。
+> **中文阅读入口：Ray actor、资源预留与集群连接。** 从[原理与源码导读](reading-guide/zh/startup-resources-walkthrough.md)建立阅读顺序，再查[配套细节](reading-guide/zh/engine-lifecycle-walkthrough.md)。下文已按本地实现校订；历史实验与外部后端边界另行标注。
 
 # Ray Architecture in TorchSpec
 
-TorchSpec uses Ray as its distributed orchestration layer. All GPU workloads (inference, training, mooncake master) run as Ray actors, coordinated by a central controller.
+中文说明：Ray head 是集群控制节点，不天然等于训练节点。placement group 先预留资源，再按实际节点/GPU映射分配角色；要固定训练/推理机器应显式配置 custom 节点选择。连接已有集群时，driver 新设的 `CUDA_VISIBLE_DEVICES` 不会重写该集群已注册的 GPU 资源。offline 仍有 CPU 回放 actor 和 Mooncake，但只预留训练 GPU。
+
+TorchSpec uses Ray as its distributed orchestration layer. Inference and training are orchestrated through Ray actors. The Mooncake master actor manages a CPU-side subprocess; it is not a GPU model workload.
 
 ## Package Layout & Actor Hierarchy
 
@@ -50,7 +52,7 @@ Each placement group probes bundles with a temporary `InfoActor` to discover the
 
 ## Ray Cluster Setup
 
-TorchSpec connects to Ray via `_ensure_ray_initialized()` in `placement_group.py`. It reads the `RAY_ADDRESS` environment variable (defaulting to `"auto"`) and calls `ray.init(address=...)`. If no cluster is found, it falls back to starting a local instance.
+TorchSpec connects to Ray via `_ensure_ray_initialized()` in `placement_group.py`. It reads `RAY_ADDRESS` (default `"auto"`) and calls `ray.init(address=...)`. A `ConnectionError` in `auto` mode falls back to a local instance; failure for an explicit non-auto address raises an error instead.
 
 ### Single-node (local)
 
@@ -76,7 +78,7 @@ Start Ray manually before launching TorchSpec. Run these commands on each node:
 
 ```bash
 ray start --head \
-  --port 6379 \
+  --port 6380 \
   --node-ip-address <HEAD_IP> \
   --num-gpus <N> \
   --temp-dir /tmp/ray_$(id -u) \
@@ -87,7 +89,7 @@ ray start --head \
 
 ```bash
 ray start \
-  --address <HEAD_IP>:6379 \
+  --address <HEAD_IP>:6380 \
   --num-gpus <N> \
   --temp-dir /tmp/ray_$(id -u) \
   --disable-usage-stats
@@ -96,12 +98,13 @@ ray start \
 **3. Run TorchSpec on the head node:**
 
 ```bash
-./examples/kimi-k25-3node-h100/run.sh
+RAY_ADDRESS=<HEAD_IP>:6380 ./examples/kimi-k25-3node-h100/run.sh \
+  dataset.train_data_path=./examples/data/sample_kimi_k25_conversations.jsonl
 ```
 
-TorchSpec auto-detects the cluster via `address="auto"`. Worker nodes don't
+The explicit `RAY_ADDRESS` above selects the intended cluster. Worker nodes don't
 need to be up before the script starts — `_wait_for_gpu_resources()` will block
-for up to 300 seconds until all expected GPUs are visible in the cluster.
+for up to 300 seconds until all expected GPUs are registered in the cluster. This checks total registered resources, not free schedulable GPUs; the subsequent placement-group ready wait has no matching timeout.
 
 See `examples/kimi-k25-3node-h100/setup_ray_cluster.sh` for a concrete 3-node example.
 
@@ -113,7 +116,8 @@ autoscaling, and fault recovery. Once the `RayCluster` resource is running,
 point TorchSpec at it with:
 
 ```bash
-RAY_ADDRESS=ray://<kuberay-head-svc>:10001 ./examples/kimi-k25-3node-h100/run.sh
+RAY_ADDRESS=ray://<kuberay-head-svc>:10001 ./examples/kimi-k25-3node-h100/run.sh \
+  dataset.train_data_path=./examples/data/sample_kimi_k25_conversations.jsonl
 ```
 
 ### NCCL / Gloo networking
@@ -133,7 +137,7 @@ Find your interface with `ip -o addr show | grep <your_node_ip>`.
 ### Training across nodes
 
 `RayTrainGroup` creates `training_num_nodes × training_num_gpus_per_node` actors.
-The PACK placement strategy spreads them across nodes automatically.
+PACK tries to pack bundles into nodes; it does not by itself guarantee a specified per-node layout. Use custom placement for explicit node ownership.
 
 | Key | Default | Description |
 |-----|---------|-------------|
@@ -217,7 +221,7 @@ Example: 16-GPU TP across 2 nodes, 8 GPUs each
 | Key | Default | Description |
 |-----|---------|-------------|
 | `inference.sglang.nnodes` | 1 | Nodes per inference replica |
-| `inference.inference_num_gpus` | 1 | Total inference GPUs across all nodes |
+| `inference.inference_num_gpus` | null | Total inference GPUs across all nodes; online recipes must configure it |
 | `inference.inference_num_gpus_per_node` | 8 | GPUs per inference node |
 | `inference.sglang.dist_init_addr` | auto | Override dist init address (auto-negotiated if unset) |
 | `inference.sglang.dist_timeout` | 60 | Dist init timeout in seconds |

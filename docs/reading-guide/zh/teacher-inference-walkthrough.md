@@ -50,7 +50,7 @@ prefill 是让一个已知序列经过教师，捕获其各位置表示。decode
 | TRT-LLM `generate` | `max_tokens=1` | `len(output.prompt_token_ids)`，不是再加 1 |
 | SGLang `generate_with_decode` | 配置的 min/max、temperature、top-p、top-k 等 | `prompt_tokens + completion_tokens - 1` |
 
-vLLM 的一个输出 token 用于结束请求和 connector 发布；TRT 的 SaveHiddenStates 模式也以一个输出 token 驱动捕获。这两条适配器没有因此进入 TorchSpec 的 completion 训练路径。
+`max_tokens=1` 是适配层传入的生成上限，不能读成实际必定生成一个 token。仓库内两份 vLLM 夜版 PP 补丁及 V2 路径使用 `prefill_only`，跳过 logits/采样，以空 sampled token 列表结束提取请求；详见[补丁导读](patches-walkthrough.md)。TRT 的 SaveHiddenStates 模式同样接收上限 1，但不能据此套用 vLLM 的补丁机制。两条适配器均按 prompt 长度返回训练特征，不属于 TorchSpec 的 completion 训练路径。
 
 ### SGLang decode 的手算例子
 

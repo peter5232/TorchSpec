@@ -3,7 +3,7 @@
 # Configuration for train_entry.py with vLLM Engine inference (nested config format)
 #
 # GPU allocation:
-#   - 2 GPUs for inference (duplicate mode: each engine has full model copy)
+#   - 2 GPUs for inference (one teacher replica with tensor parallelism TP=2)
 #   - 2 GPUs for training (DP/FSDP: model sharded across 2 GPUs)
 #   - Total: 4 GPUs
 #

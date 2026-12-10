@@ -1,16 +1,18 @@
-> **中文阅读入口：当前实现的模块边界与样本流转。** 从[原理与源码导读](reading-guide/zh/pipeline.md)建立阅读顺序，再查[配套细节](reading-guide/zh/source-map.md)。下文保留原有说明；具体配置和支持边界请对照当前源码。
+> **中文阅读入口：当前实现的模块边界与样本流转。** 从[原理与源码导读](reading-guide/zh/pipeline.md)建立阅读顺序，再查[配套细节](reading-guide/zh/source-map.md)。下文已按本地实现校订；历史实验与外部后端边界另行标注。
 
 # TorchSpec Code Architecture
+
+中文说明：下面目录图重点展开 Eagle3 在线路径，不是全仓清单。DFlash/DFlash2 有独立模型与训练器；MTP 提供 Megatron 组件接口；offline 复用控制器与训练消费协议。阅读样本流时区分 token、辅助层特征、末层特征与监督分布：Ray 队列主要传元数据，Mooncake 承载张量，教师全词表 logits 通常在训练端由冻结 head 重建，不能把下图泛化为所有方法都传 logits。
 
 ## Package Layout
 
 ```
 torchspec/
 ├── config/                  # Configuration system (OmegaConf-based)
-│   ├── train_config.py      #   Hierarchical dataclass configs (7 sections + Config root)
+│   ├── train_config.py      #   Hierarchical dataclass configs (Config root and nested sections)
 │   ├── inference_config.py  #   InferenceConfig + SGLangConfig (essential fields + extra_args passthrough)
 │   ├── mooncake_config.py   #   Mooncake runtime config (env-var, auto-calculated sizes)
-│   └── utils.py             #   Config loading utilities
+│   └── utils.py             #   Draft config derivation and RoPE normalization
 ├── ray/                     # Ray infrastructure (shared across all packages)
 │   ├── ray_actor.py         #   RayActor base class (GPU setup, network utils)
 │   ├── train_group.py       #   RayTrainGroup (manages training actor group)
@@ -42,7 +44,7 @@ torchspec/
 │       ├── loss_mask.py     #     Loss mask computation
 │       └── flex_attention.py #    FlexAttention utilities
 ├── training/                # Training actors and utilities
-│   ├── trainer_actor.py     #   TrainerActor (Ray actor, wraps Eagle3Trainer)
+│   ├── trainer_actor.py     #   TrainerActor (Ray actor, wraps the selected trainer)
 │   ├── trainer.py           #   Trainer (abstract base: device mesh, data fetcher, loop)
 │   ├── eagle3_trainer.py    #   Eagle3Trainer (model init, forward/backward, metrics)
 │   ├── fsdp.py              #   FSDP2 helpers (apply_fsdp2, fsdp2_load_full_state_dict)
@@ -82,15 +84,15 @@ torchspec/
 
 ### 1. Draft Model (`torchspec/models/draft/`)
 
-A lightweight transformer initialized from the target model's architecture:
+The Eagle3 draft interface supports several architectures; its geometry comes from the resolved draft config, while selected target weights can initialize frozen embedding/head tensors:
 
 - **`auto.py`**: `AutoEagle3DraftModel` - Factory that dispatches by model type
 - **`base.py`**: `Eagle3DraftModel` - Abstract base defining the interface (`embed_input_ids`, `backbone`, `compute_logits`)
 - **`llama3_eagle.py`**: `LlamaForCausalLMEagle3` - Llama-based draft model with:
-  - Shared embedding layer (from target)
+  - Embedding weights loaded from the target (not a shared cross-process Parameter)
   - Reduced number of layers
   - Hidden state projection from target model
-  - Token-to-draft vocabulary mapping (`t2d`)
+  - Target-vocabulary membership mask (`t2d`) and draft-to-target ID offsets (`d2t`)
 
 ### 2. Target Model (`torchspec/models/target/`)
 
@@ -98,11 +100,9 @@ Abstract interface for running the target model during inference:
 
 - **`eagle3_target_model.py`**: `Eagle3TargetModel` (ABC) with concrete implementation:
   - `HFTargetModel` - HuggingFace-based target model backend
-- **`target_utils.py`**: Hidden state layer selection utilities
+- **`target_utils.py`**: Frozen target head/norm loading utilities
 
-The target model extracts:
-- **Hidden states** from configurable layers (`aux_hidden_states_layers`)
-- **Logits** for computing soft labels (KL divergence targets)
+The target model supplies hidden states from configurable layers (`aux_hidden_states_layers`) and, when requested, final hidden states. The usual Eagle3 transfer path sends features rather than full-vocabulary logits; training reconstructs target logits with the frozen target head. Whether final hidden states are pre- or post-norm is an explicit backend/data contract.
 
 ### 3. Async Training Controller (`torchspec/controller/training_controller.py`)
 
@@ -127,7 +127,7 @@ The controller only manages metadata and Mooncake keys, never actual tensor data
 
 ### 4. Async Inference Manager (`torchspec/controller/inference_manager.py`)
 
-Self-regulating inference manager (Ray actor) that dispatches to `HFEngine` / `SglEngine` Ray actors with load balancing.
+Self-regulating inference manager (Ray actor) that dispatches to the selected HF, SGLang, vLLM, TRT-LLM, TokenSpeed or offline replay engines with load balancing.
 
 Includes Mooncake backpressure: pauses generation when `sample_pool` exceeds capacity, resuming when training catches up.
 
@@ -144,7 +144,7 @@ Factory function in `factory.py`: `create_inference_engines()`
 
 The training side is split across three layers:
 
-- **`trainer_actor.py`**: `TrainerActor` — the Ray actor. Owns the distributed process group (`dist.init_process_group`), holds a `Eagle3Trainer` instance, and exposes the remote API (`init`, `train_from_queue`, `save_model`, `set_vocab_buffers`, etc.)
+- **`trainer_actor.py`**: `TrainerActor` — the Ray actor. Owns the distributed process group (`dist.init_process_group`), holds the trainer selected by the draft config (Eagle3, DFlash, DFlash2 or DSpark), and exposes the remote API (`init`, `train_from_queue`, `save_model`, `set_vocab_buffers`, etc.)
 - **`trainer.py`**: `Trainer` — abstract base class. Sets up device mesh, `MooncakeDataFetcher`, checkpointing, profiling, and the training/eval loop skeleton
 - **`eagle3_trainer.py`**: `Eagle3Trainer(Trainer)` — Eagle3-specific logic: initialises `Eagle3Model` with the draft model under FSDP2, runs the forward/backward, and aggregates metrics
 - **`fsdp.py`**: FSDP2 helpers (`apply_fsdp2`, `fsdp2_load_full_state_dict`, `init_empty_weights`)
@@ -155,7 +155,7 @@ Distributed tensor transfer for multi-node training:
 
 - **`store.py`**: `MooncakeHiddenStateStore` - Base class with RDMA buffer management
 - **`eagle_store.py`**: `EagleMooncakeStore` - Eagle3-specific wrapper with:
-  - Zero-copy `batch_put_from` for tensor storage
+  - `batch_put_from` from registered staging buffers (packing/staging may still copy tensors)
   - Force deletion via `batch_remove(force=True)`
   - Lazy tensor retrieval interface
 - **`buffers.py`**: `HostBufferPool` (pre-allocated host buffers), `GPUReceiveBuffer` (GPU Direct RDMA)
@@ -167,14 +167,14 @@ Distributed tensor transfer for multi-node training:
 1. DATASET LOADING (train_entry.py)
    ├── Parse YAML config with OmegaConf
    ├── Preprocess prompts with chat template
-   ├── Tokenize to input_ids + loss_mask
+   ├── Tokenize to input_ids + loss_mask (or defer tokenization for media)
    ├── Auto-generate vocab mapping if needed
    └── Add to controller's prompt_buffer
 
 2. INFERENCE (Inference GPUs, async)
    ├── InferenceManager fetches prompts from controller
    ├── Dispatches to HFEngine / SglEngine Ray actors
-   ├── Target model produces hidden_states + logits
+   ├── Target model produces auxiliary and optional final hidden states
    ├── Store tensors in EagleMooncakeStore
    ├── Return mooncake keys to controller
    └── Backpressure: pause if sample_pool exceeds limit
@@ -191,20 +191,20 @@ Distributed tensor transfer for multi-node training:
 
 ## Configuration System (`torchspec/config/`)
 
-Hierarchical YAML configs powered by OmegaConf, with 9 typed dataclass sections:
+Hierarchical YAML configs powered by OmegaConf: seven typed sections (`dataset`, `debug`, `decode`, `inference`, `logging`, `model`, `training`) plus the `mooncake` dictionary. The following is an illustrative configuration fragment, not a complete runnable recipe:
 
 ```yaml
 dataset:
   chat_template: llama3
   train_data_path: /path/to/data
-  max_seq_length: 8192
 
 model:
   target_model_path: Qwen/Qwen3-8B
-  target_model_backend: sglang    # or "remote"
+  target_model_backend: sglang    # backend-specific validation; match the recipe
   draft_model_config: /path/to/config.json
 
 training:
+  max_seq_length: 8192
   num_epochs: 1
   micro_batch_size: 2
   learning_rate: 1e-4
@@ -215,9 +215,10 @@ training:
   training_node_ips: null             # custom placement only
 
 inference:
-  inference_engine_type: hf       # or "sgl"
+  inference_engine_type: sgl      # also hf, vllm, offline
   inference_batch_size: 1
-  inference_num_gpus: 4
+  inference_num_gpus: 8
+  inference_num_gpus_per_engine: 8
   inference_node_ips: null        # custom placement only
   sglang:                         # nested under inference
     tp_size: 8
@@ -225,7 +226,7 @@ inference:
       attention_backend: flashinfer
 
 mooncake:
-  master_addr: null
+  master_server_address: null
   protocol: rdma                  # or "tcp"
 
 logging:
@@ -236,9 +237,9 @@ debug:
   use_pytorch_profiler: false
 ```
 
-Configs support multi-file merging and CLI overrides:
+The CLI loads one YAML and applies dotlist overrides. The Python `load_config` API also accepts a `base_config`; its merge order is schema < base_config < YAML < CLI. Repeating `--config` is not a multi-file merge interface.
 ```bash
-python train.py --config base.yaml --config experiment.yaml training.learning_rate=1e-5
+python -m torchspec.train_entry --config configs/hf_qwen3_8b.yaml training.learning_rate=1e-5
 ```
 
 ## Module Reference
@@ -255,7 +256,7 @@ python train.py --config base.yaml --config experiment.yaml training.learning_ra
 | `torchspec/models/draft/base.py` | `Eagle3DraftModel` abstract base |
 | `torchspec/models/draft/llama3_eagle.py` | `LlamaForCausalLMEagle3` implementation |
 | `torchspec/models/target/eagle3_target_model.py` | `Eagle3TargetModel` ABC + `HFTargetModel` implementation |
-| `torchspec/models/target/target_utils.py` | Hidden state layer selection utilities |
+| `torchspec/models/target/target_utils.py` | Frozen target head/norm loading utilities |
 
 ### Ray Infrastructure
 
@@ -311,7 +312,7 @@ python train.py --config base.yaml --config experiment.yaml training.learning_ra
 
 | Module | Purpose |
 |--------|-------|
-| `torchspec/config/train_config.py` | `Config` root + 7 typed dataclass sections (`DatasetConfig`, `DebugConfig`, `InferenceConfig`, `LoggingConfig`, `ModelConfig`, `TrainingConfig`, plus `mooncake: dict`) |
+| `torchspec/config/train_config.py` | `Config` root + 7 typed sections (including `DecodeConfig`) and `mooncake: dict` |
 | `torchspec/config/inference_config.py` | `InferenceConfig`, `SGLangConfig` (essential fields + `extra_args` passthrough), `HFInferenceConfig` |
 | `torchspec/config/mooncake_config.py` | `MooncakeConfig` with env-var support and `from_flat_args()` |
 | `torchspec/config/utils.py` | Config loading helpers, `generate_draft_model_config` |

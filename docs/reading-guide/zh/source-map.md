@@ -53,11 +53,11 @@
 | [torchspec/models/draft/base.py](../../../torchspec/models/draft/base.py) | 24 | EAGLE draft 的参数层契约、因果掩码、输出头和检查点单张量读取。 | [阅读](model-routing-walkthrough.md) |
 | [torchspec/models/draft/deepseek_eagle.py](../../../torchspec/models/draft/deepseek_eagle.py) | 16 | DeepSeek MLA 版 EAGLE3：注意力输入是归一化 embedding 与隐藏态拼接的 2H 特征。 | [阅读](draft-attention-walkthrough.md) |
 | [torchspec/models/draft/dflash.py](../../../torchspec/models/draft/dflash.py) | 21 | DFlash 参数骨干：教师多层特征融合后，每层以 context+draft 为 K/V、仅 draft 为 Q。 | [阅读](draft-attention-walkthrough.md) |
-| [torchspec/models/draft/dflash2.py](../../../torchspec/models/draft/dflash2.py) | 15 | DFlash2 在双源 KV 骨干中加入块内动态分组卷积，并用低秩前驱/后继码本重排候选。 | [阅读](draft-attention-walkthrough.md) |
+| [torchspec/models/draft/dflash2.py](../../../torchspec/models/draft/dflash2.py) | 15 | DFlash2 在双源 KV 骨干中加入块内动态分组卷积，并用低秩前驱/后继码本给候选重新打分。 | [阅读](draft-attention-walkthrough.md) |
 | [torchspec/models/draft/dspark.py](../../../torchspec/models/draft/dspark.py) | 14 | DSpark 的 Markov 偏置和接受率预测头；K3 变体用 MLA 替换 DFlash 的 GQA。 | [阅读](dspark-walkthrough.md) |
 | [torchspec/models/draft/eagle4_moe.py](../../../torchspec/models/draft/eagle4_moe.py) | 10 | EAGLE4 的稀疏 FFN 与服务权重布局。路由选择使用带偏置 sigmoid 分数，混合权重使用未加偏置的分数。 | [阅读](moe-walkthrough.md) |
 | [torchspec/models/draft/keymap.py](../../../torchspec/models/draft/keymap.py) | 2 | 训练内部参数名与 HF/vLLM/SGLang 导出键之间的双向转换。 | [阅读](checkpoint-walkthrough.md) |
-| [torchspec/models/draft/llama3_eagle.py](../../../torchspec/models/draft/llama3_eagle.py) | 83 | Llama/GQA EAGLE3/4 参数骨干及多种等价训练注意力实现。 | [阅读](eagle-attention-walkthrough.md) |
+| [torchspec/models/draft/llama3_eagle.py](../../../torchspec/models/draft/llama3_eagle.py) | 83 | Llama/GQA EAGLE3/4 参数骨干及多种训练注意力后端；mask 等支持范围见专题。 | [阅读](eagle-attention-walkthrough.md) |
 | [torchspec/models/dspark.py](../../../torchspec/models/dspark.py) | 4 | DSpark 复用 DFlash 特征/掩码骨干，但改为每槽预测下一个 token，并组合 Markov CE、L1 蒸馏与置信度 BCE。 | [阅读](dspark-walkthrough.md) |
 | [torchspec/models/eagle3.py](../../../torchspec/models/eagle3.py) | 7 | EAGLE3 的训练展开与教师分布表示。输入已由 trainer 对齐，不能把 depth 当成 Transformer 层号。 | [阅读](model-walkthrough.md) |
 | [torchspec/models/mtp.py](../../../torchspec/models/mtp.py) | 5 | 批优先训练张量与 Megatron 原生 MTP 的序列优先接口之间的适配。 | [阅读](mtp-walkthrough.md) |

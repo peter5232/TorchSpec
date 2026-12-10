@@ -1,6 +1,8 @@
 # Examples
 
-Training examples ordered from simplest to most advanced.
+中文说明：先区分 YAML 本身与 `run.sh` 追加的覆盖值；单节点 Qwen 包装脚本会把单卡教师改为 TP=2。配置文件中的本地数据路径相对 YAML 所在目录，命令行数据路径与输出目录相对当前工作目录，因此以下示例统一从仓库根目录运行。
+
+Training examples ordered from simplest to most advanced. Run the commands from the repository root.
 
 | Example | GPUs | Backend | Model | Nodes | Difficulty |
 |---------|------|---------|-------|-------|------------|
@@ -25,14 +27,14 @@ For production workloads with async inference, use **qwen3-8b-single-node**:
 
 ## Switching inference backends
 
-Examples use SGLang by default. To use vLLM instead:
+The distributed examples use SGLang; hf-quickstart uses HuggingFace. To use vLLM instead:
 
 ```bash
 # Use vLLM backend with qwen3-8b-single-node example
 ./examples/qwen3-8b-single-node/run.sh \
-    --config configs/vllm_qwen3_8b.yaml \
+    configs/vllm_qwen3_8b.yaml
 ```
 
 ## Data
 
-Sample training data is in [`data/sample_conversations.jsonl`](data/sample_conversations.jsonl). All examples that use local data point to this file by default.
+Sample training data is in [`data/sample_conversations.jsonl`](data/sample_conversations.jsonl). HF, Qwen3 and Kimi 2-node configs use this file by default. The Kimi 3-node config has a required `dataset.train_data_path: ???`; supply a dataset override before running it.

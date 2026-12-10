@@ -1,5 +1,7 @@
+# 中文导读：手动发布多架构 PP 镜像；不会被 nightly GPU 工作流自动调用，也不启动训练服务。
 name: Publish Nightly Docker Image
 
+# 这里只有 workflow_dispatch；名称含 Nightly 不代表 cron 定时构建。
 on:
   workflow_dispatch:
     inputs:
@@ -20,6 +22,7 @@ env:
   VLLM_BASE_TAG: nightly-e9d1398d9edfd90fcc1cf783805240e3effec013
 
 jobs:
+  # 原仓库内分别构建 amd64/arm64；先推送内容 digest，再由 merge job 组合多架构标签。
   build:
     if: github.repository == 'lightseekorg/TorchSpec'
     name: Build ${{ matrix.platform }}
@@ -58,6 +61,7 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
+      # 固定 e9d1398 nightly Dockerfile；源码 revision 写入镜像元数据，不等于执行 GPU 验证。
       - name: Build and push by digest
         id: build
         uses: docker/build-push-action@v6
@@ -90,6 +94,7 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+  # 等待两种平台构建成功，下载 digest 文件名作为镜像引用；此处不重复构建。
   merge:
     if: github.repository == 'lightseekorg/TorchSpec'
     needs: build
@@ -112,6 +117,7 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
+      # 默认带短 SHA 的标签用于定位源码；nightly-vllm-pp 是每次更新的移动标签。自定义标签仍可被重复使用。
       - name: Derive image tags
         id: tags
         env:
@@ -128,6 +134,7 @@ jobs:
           echo "immutable=${immutable_tag}" >> "$GITHUB_OUTPUT"
           echo "moving=${moving_tag}" >> "$GITHUB_OUTPUT"
 
+      # manifest 让拉取方按自身平台选择对应 digest；不会把两种架构合并成一个文件系统。
       - name: Create multi-platform manifest
         env:
           IMMUTABLE_TAG: ${{ steps.tags.outputs.immutable }}

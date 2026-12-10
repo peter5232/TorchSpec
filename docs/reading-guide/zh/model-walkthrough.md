@@ -15,6 +15,9 @@
 | 教师目标所在行 | padded_target[1] | padded_target[2] |
 | 教师分布 | head(h2)，预测 x3 | head(h3)，预测 x4 |
 | 输出张量形状 | [1,6,4] | [1,6,4] |
+| 原始 loss mask 来源（未裁词表） | mask[1] | mask[2] |
+
+这里 loss mask 的索引不能由预测目标 x3/x4 的编号直接猜测：trainer 保留原 mask，wrapper 随展开逐轮移位；词表裁剪路径还结合对应 teacher argmax 是否落入保留词表。MTP 则直接按目标 token 的 mask 切片，两个训练约定不能互套。
 
 沿 `hidden_states = hidden_states_out` 向下读：先算当前 loss，再产生下一轮反馈 hidden。不要把这两处 norm 合并：loss 所需的输出归一化与反馈接口是两份约定。输入 token 仍用真值，所以该循环没有执行线上 token 采样。
 

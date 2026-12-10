@@ -1,3 +1,4 @@
+# 中文导读：维护者授权的真实 GPU 短训练；可信调度脚本与待测 PR 源码分开 checkout。
 name: GPU Integration
 
 # GPU jobs execute PR code and therefore require an explicit WRITE-access
@@ -20,6 +21,7 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # run-gpu-tests 标签或手动 PR 编号进入鉴权；merge SHA 用于执行，head SHA 用于关联提交状态。
   authorize:
     name: Authorize
     if: >-
@@ -107,6 +109,7 @@ jobs:
               });
             }
 
+  # 两卡标准链路覆盖 Eagle3、DSpark、DFlash2；runner 负责提交 Slurm，而非直接在 runner 上训练。
   integration:
     name: Qwen3.8 Eagle3 + DSpark + DFlash2 (GB200, 2 GPUs)
     needs: authorize
@@ -123,6 +126,7 @@ jobs:
       TORCHSPEC_CI_IMAGE: ${{ secrets.TORCHSPEC_CI_IMAGE }}
       TORCHSPEC_CI_MODEL_CACHE_HOST: ${{ secrets.TORCHSPEC_CI_MODEL_CACHE_HOST }}
     steps:
+      # 工作流版本提供 dispatch_slurm.sh 和 sbatch，避免让 PR 替换宿主侧调度逻辑。
       - name: Checkout trusted dispatcher
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5
         with:
@@ -130,6 +134,7 @@ jobs:
           path: trusted
           persist-credentials: false
 
+      # 待测 merge 代码放在 source；persist-credentials=false 不把 checkout 令牌留在该工作副本。
       - name: Checkout PR merge without credentials
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5
         with:
@@ -160,6 +165,7 @@ jobs:
           path: ${{ runner.temp }}/slurm-report
           if-no-files-found: warn
 
+  # 四卡任务复用同一个训练脚本，mode 参数切换为 TP/PP 短轨迹对比；相对 loss 阈值为 0.01。
   pp_convergence:
     name: Eagle3 TP vs PP convergence (GB200, 4 GPUs)
     needs: authorize
@@ -179,6 +185,7 @@ jobs:
       TORCHSPEC_CI_MODE: pp_convergence
       TORCHSPEC_CI_PP_MAX_REL_LOSS_DIFF: 0.01
     steps:
+      # 工作流版本提供 dispatch_slurm.sh 和 sbatch，避免让 PR 替换宿主侧调度逻辑。
       - name: Checkout trusted dispatcher
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5
         with:
@@ -186,6 +193,7 @@ jobs:
           path: trusted
           persist-credentials: false
 
+      # 待测 merge 代码放在 source；persist-credentials=false 不把 checkout 令牌留在该工作副本。
       - name: Checkout PR merge without credentials
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5
         with:
@@ -216,6 +224,7 @@ jobs:
           path: ${{ runner.temp }}/slurm-report
           if-no-files-found: warn
 
+  # 两个训练 job 分别回写状态；授权失败时不运行回写，训练失败时仍通过 always() 汇总。
   report:
     name: Publish GPU result
     needs: [authorize, integration, pp_convergence]

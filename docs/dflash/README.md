@@ -1,17 +1,21 @@
-> **中文阅读入口：DFlash 张量布局、锚点与分块预测。** 从[原理与源码导读](../reading-guide/zh/draft-attention-walkthrough.md)建立阅读顺序，再查[配套细节](../reading-guide/zh/model-tests-walkthrough.md)。下文保留原有说明；具体配置和支持边界请对照当前源码。
+> **中文阅读入口：DFlash 张量布局、锚点与分块预测。** 从[原理与源码导读](../reading-guide/zh/draft-attention-walkthrough.md)建立阅读顺序，再查[配套细节](../reading-guide/zh/model-tests-walkthrough.md)。下文已按本地实现校订；历史实验与外部后端边界另行标注。
 
 # DFlash
 
-DFlash is a block-diffusion draft model for speculative decoding. Unlike Eagle3's autoregressive approach, DFlash predicts 16-token blocks in parallel using dual-source KV attention from the target model's hidden states.
+中文说明：DFlash 用已知序列 token 做硬标签 CE，辅助层特征提供上下文；不应把 Eagle3 的逐深度软标签 KL 套到这里。锚点选择、块内 mask 与位置权重共同决定有效预测位置，block_size=16 不表示每个位置都是独立有效标签。当前 YAML 为 4 张训练卡、microbatch=1、累积2，因此完整更新窗口为8条样本；下面历史实验表另有设置，不能直接当作此 YAML 的复现结果。
+
+DFlash is a block-diffusion draft model for speculative decoding. Unlike Eagle3's autoregressive approach, the example DFlash configuration uses 16-token blocks in parallel using dual-source KV attention from the target model's hidden states.
 
 ## Architecture
+
+The counts below describe the bundled DFlash and Eagle3 examples; block size, TTT depth and captured layers are configurable. One forward pass means one micro-batch forward, not necessarily an entire accumulated optimizer step.
 
 | | DFlash | Eagle3 |
 |---|--------|--------|
 | Loss | CE (cross-entropy) | KL (forward KL) |
 | Prediction | Block-parallel (block_size=16) | Autoregressive (ttt_length=7) |
 | Target layers | 5 layers | 3 layers |
-| Mask | Block-causal (FlexAttention) | Causal |
+| Mask | Prefix before anchor + within-block visibility; blocks isolated (FlexAttention) | Causal |
 | Context | Dual-source KV (W_proj) | Input fusion (fc layer) |
 | Forward passes per step | 1 | 7 (sequential) |
 
@@ -21,7 +25,7 @@ DFlash is a block-diffusion draft model for speculative decoding. Unlike Eagle3'
 - **FlexAttention for block-causal mask**: Reuses TorchSpec's `compile_friendly_flex_attention` and `compile_friendly_create_block_mask` singletons.
 - **CE loss**: Cross-entropy against ground truth tokens (not KL divergence against target distribution like Eagle3). The default objective uses DFlash's static exponential position decay; `dflash_loss_objective: dpace` enables dynamic D-PACE position weights.
 - **Config-based trainer dispatch**: `TrainerActor.init()` resolves the draft config and uses `isinstance(config, DFlashConfig)` to select the trainer.
-- **Shared target model**: Reuses `Eagle3TargetModel` with generalized N-layer support. The same hook-based mechanism works for both 3 and 5 layers.
+- **Shared target model**: Reuses `Eagle3TargetModel` with generalized N-layer support. HF capture uses hooks for configurable layer lists; SGLang and vLLM use their patched backend capture interfaces.
 
 ---
 
@@ -31,7 +35,7 @@ DFlash is a block-diffusion draft model for speculative decoding. Unlike Eagle3'
 
 | Setup | GPUs | VRAM | Notes |
 |-------|------|------|-------|
-| **Multi-GPU (recommended)** | 4x H100 80GB | 320 GB total | 1 inference + 3 training (FSDP) |
+| **Bundled config** | 8 GPUs | Model/sequence dependent | 4 independent TP=1 inference replicas + 4 training GPUs (FSDP) |
 
 - **Disk**: ~100 GB free (model weights ~16 GB, dataset ~1 GB, checkpoints ~30 GB)
 - **CUDA**: 12.4+
@@ -72,7 +76,7 @@ Follow the [TorchSpec setup instructions](../../README.md#setup).
 
 ### Step 3: Set environment variables
 
-These are **required** for correct training behavior:
+These are optional cache, allocator and compilation tuning settings; the checked-in example does not require these exact values for its mathematical objective:
 
 ```bash
 export HF_HOME=/path/to/your/huggingface/cache
@@ -107,16 +111,16 @@ DFlash expects a JSONL file with conversation data:
 ```bash
 python scripts/tools/prepare_perfectblend.py \
   --output /path/to/data/perfectblend_50k.jsonl \
-  --max_samples 50000
+  --sample-size 50000
 ```
 
-Or bring your own JSONL in the same format. Sequences shorter than 32 tokens of supervised content are automatically filtered.
+Or bring your own JSONL in the same format. The bundled config sets `dataset.min_loss_tokens=32`, filtering samples with fewer than 32 supervised tokens; this is a recipe setting, not a universal DFlash requirement.
 
 ---
 
 ## Training
 
-Uses SGLang for inference on 1 GPU, FSDP training on 3 GPUs:
+The checked-in YAML uses four TP=1 SGLang inference replicas and four FSDP training GPUs. Run from the repository root:
 
 ```bash
 python -m torchspec.train_entry \
@@ -130,8 +134,8 @@ Key hyperparameters in `configs/sglang_qwen3_8b_dflash.yaml`:
 | Parameter | Value | Description |
 |-----------|-------|-------------|
 | `micro_batch_size` | 1 | Per-GPU batch size |
-| `draft_accumulation_steps` | 4 | Gradient accumulation |
-| `global_batch_size` | 12 | 1 x 3 GPUs x 4 accum |
+| `draft_accumulation_steps` | 2 | Gradient accumulation |
+| `global_batch_size` | 8 | Derived: 1 x 4 training GPUs x 2 accum |
 | `max_seq_length` | 2048 | Max tokens per sequence |
 | `learning_rate` | 6e-4 | AdamW learning rate |
 | `warmup_ratio` | 0.04 | Warmup fraction |
@@ -141,7 +145,7 @@ Key hyperparameters in `configs/sglang_qwen3_8b_dflash.yaml`:
 | `dflash_num_anchors` | 512 | Anchor positions per sequence |
 | `save_interval` | 1000 | Checkpoint every N steps |
 
-Expected throughput: **~5 step/s** (~15 samples/sec) on 4x H100.
+The earlier 4-GPU throughput estimate is not a benchmark of this checked-in 8-GPU recipe. Measure throughput for the actual sequence lengths, anchor count and hardware.
 
 ### Resume from Checkpoint
 
@@ -158,6 +162,8 @@ The trainer reads `latest_checkpointed_iteration.txt` and resumes from that step
 
 ## Monitoring
 
+The following numbers are historical observations, not acceptance thresholds for every run. Compare trends within the same configuration.
+
 | Metric | Healthy | Problem |
 |--------|---------|---------|
 | step time | ~1.0 s/step | >2 s/step |
@@ -165,7 +171,7 @@ The trainer reads `latest_checkpointed_iteration.txt` and resumes from that step
 | accuracy | Increasing (0 -> 0.25 over epoch 1) | Stuck at 0 |
 | data_time | <0.7 s | >1 s consistently |
 
-W&B logging is supported out of the box. Set `WANDB_API_KEY` and `WANDB_PROJECT` before launching.
+W&B logging is opt-in: pass `logging.report_to=wandb logging.wandb_project=<project>` and provide credentials (for example `WANDB_API_KEY`). The default `logging.report_to` is `none`.
 
 ---
 
@@ -192,6 +198,8 @@ huggingface-cli upload YOUR_ORG/dflash-qwen3-8b \
 ---
 
 ## Validation Results
+
+Historical experiment results follow. They are retained as reported results, not revalidated by this documentation review; the current example YAML does not select the WSD settings in the best-known table automatically.
 
 ### Best Model: P2-WSD
 
@@ -220,7 +228,7 @@ Trained on 800K PerfectBlend for 3 epochs with WSD (Warmup-Stable-Decay) LR sche
 | P2-accum1 | 800K PerfectBlend, cosine LR, accum=1 | 3 | 378K | 3.83 | 5.4% |
 | **P2-WSD** | **800K PerfectBlend, WSD LR** | **3** | **189K** | **3.94** | **2.7%** |
 
-**Key insight**: The WSD schedule outperforms cosine decay. Its stable LR phase (76% of training at peak LR) lets the model explore the loss landscape more thoroughly before settling, preventing the premature convergence seen with cosine decay.
+**Observation in these reported experiments**: The WSD schedule outperformed cosine decay. Its stable LR phase (76% of training at peak LR) lets the model explore the loss landscape more thoroughly before settling, preventing the premature convergence seen with cosine decay.
 
 ### Best Known Config
 
@@ -240,6 +248,8 @@ Trained on 800K PerfectBlend for 3 epochs with WSD (Warmup-Stable-Decay) LR sche
 
 ---
 
+The checked-in example inherits `training.lr_decay_style=cosine`. To select the historical WSD settings, explicitly set `training.lr_decay_style=WSD`, `training.wsd_decay_ratio=0.2` and `training.wsd_decay_style=cosine`.
+
 ## Configuration Reference
 
 ### DFlash-Specific Parameters
@@ -258,7 +268,7 @@ Trained on 800K PerfectBlend for 3 epochs with WSD (Warmup-Stable-Decay) LR sche
 Defined in `torchspec/config/dflash_draft_config.json`:
 
 - 5-layer transformer (~1.05B trainable parameters)
-- Frozen embedding + LM head shared from Qwen3-8B (~622M frozen)
+- Frozen embedding and LM-head weights loaded from Qwen3-8B (separate matrices when `tie_word_embeddings=false`; counts depend on whether both matrices are included)
 - Hidden size: 4096, 32 attention heads, 8 KV heads (GQA)
 - Target layer IDs: [1, 9, 17, 25, 33] (evenly spaced across Qwen3-8B's 36 layers)
 

@@ -1,6 +1,8 @@
-> **中文阅读入口：MTP 的布局转换与模型并行边界。** 从[原理与源码导读](reading-guide/zh/mtp-walkthrough.md)建立阅读顺序，再查[配套细节](reading-guide/zh/distributed-walkthrough.md)。下文保留原有说明；具体配置和支持边界请对照当前源码。
+> **中文阅读入口：MTP 的布局转换与模型并行边界。** 从[原理与源码导读](reading-guide/zh/mtp-walkthrough.md)建立阅读顺序，再查[配套细节](reading-guide/zh/distributed-walkthrough.md)。下文已按本地实现校订；历史实验与外部后端边界另行标注。
 
 # Megatron-Core MTP training
+
+中文说明：这是可由自定义 PyTorch 循环调用的 MTP 组件示例，不等于通用 `train_entry` 已提供同名模式。TP/PP 固定为1，EP 组内必须看到相同 batch；只在 expert-data-parallel 维度分不同数据。若输入长度为 S，输出前 S−2 行对应 token 索引2到S−1，mask也从第2列开始。冻结 embedding/head 是加载相同权重数值，不表示与外部教师共享 Parameter 存储；梯度归约和 loss 归一化必须一起考虑。
 
 TorchSpec can train a model's own MTP layer with Megatron-Core's native
 `MultiTokenPredictionLayer` (including native MoE and expert-parallel token
@@ -19,7 +21,7 @@ batches, loss, optimizer and checkpoints.
 
 ## Usage
 
-Megatron-Core 0.18 requires Python 3.12: `pip install -e '.[megatron]'`.
+The repository pins `megatron-core==0.18.0` in the `megatron` extra with a Python >=3.12 marker: use that Python version before `pip install -e '.[megatron]'`. The example below is a loop fragment; initialize `torch.distributed`, select each rank's CUDA device, and supply the checkpoint, target decoder and batch tensors first.
 
 ```python
 import torch
@@ -34,6 +36,7 @@ config = Qwen35MTPConfig.from_json_file(f"{checkpoint_dir}/config.json")
 model = build_qwen35_mtp_model(config, groups)  # fp32 parameters
 report = load_qwen35_mtp_weights(model, config, checkpoint_dir)
 optimizer = torch.optim.AdamW(p for p in model.parameters() if p.requires_grad)
+optimizer.zero_grad(set_to_none=True)  # repeat before each accumulation window
 
 # target_decoder: the frozen HF target's decoder, e.g. model.model.language_model
 hidden = capture_final_norm_boundary(target_decoder, input_ids=input_ids).post_norm
@@ -53,8 +56,7 @@ boundary on every call.
 MTP output row `t` combines `h_t` with the embedding of `x[t+1]` and is scored
 against `x[t+2]`, the next token after the MTP layer's own input token. Only
 targets with `loss_mask` set count. When accumulating gradients over
-micro-batches, pass `normalizer=<valid targets in the global batch>` so the
-step loss is the global token mean. Rows are unpadded; use one sequence per
+micro-batches within one replica, pass the valid-target count for that replica's accumulation window as `normalizer` to obtain its token mean. Across data-parallel replicas, `synchronize_gradients` additionally divides by dense DP size: a raw global token count alone would introduce another averaging factor. For unequal valid-token counts across distinct replica batches, explicitly account for that reduction when choosing loss scaling. Rows are unpadded; use one sequence per
 micro-batch or equal-length rows.
 
 Every rank in an EP group must receive the same batch; shard data by

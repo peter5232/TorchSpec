@@ -1,6 +1,8 @@
-> **中文阅读入口：教师特征捕获、层选择与外部后端接口。** 从[原理与源码导读](reading-guide/zh/teacher-inference-walkthrough.md)建立阅读顺序，再查[配套细节](reading-guide/zh/patches-walkthrough.md)。下文保留原有说明；具体配置和支持边界请对照当前源码。
+> **中文阅读入口：教师特征捕获、层选择与外部后端接口。** 从[原理与源码导读](reading-guide/zh/teacher-inference-walkthrough.md)建立阅读顺序，再查[配套细节](reading-guide/zh/patches-walkthrough.md)。下文已按本地实现校订；历史实验与外部后端边界另行标注。
 
 # Capturing Kimi-K3 Hidden States under AttnRes
+
+中文说明：本文讨论的是已固定版本的 vLLM 补丁。AttnRes 的辅助特征取决于消费层的打分权重：原始 prefix、混合结果、混合后再 norm 的输入是三个不同张量。跨 PP 边界必须保留相同取点语义；配置层号先加一再成为 capture id。下文硬件结果与临时脚本是历史记录，本次只对照本地补丁，未重跑上游内核或查询上游 PR 最新状态。
 
 This is the background you need before touching Kimi-K3 auxiliary hidden-state
 capture, and the record of two bugs we fixed in `vllm_k3.patch`. It is written
@@ -72,14 +74,14 @@ Three things make it a pure read, and all three matter:
 - the `prefix` passed in is `prefix_sum + pending_mlp_out`, freshly computed, not
   the live `prefix_sum`
 
-Verified directly (`.tmp/attnres-pp/verify_tap_is_pure_read.py`): after the call,
+Historically verified with a local, untracked harness (`.tmp/attnres-pp/verify_tap_is_pure_read.py`, not shipped in this checkout): after the call,
 `prefix` and the bank are bitwise unchanged, the output aliases neither, and
 running it twice gives the same answer.
 
 This is why the tap cannot reuse the consumer's call. The consumer's call has
 side effects — it folds the delta back into the prefix and commits a block into
-the bank — and it returns the *normed* value. `tests/models/kimi_k3/test_eagle3.py`
-pins both conditions (`delta is None`, `block_write_idx == -1`), because an
+the bank — and it returns the *normed* value. the upstream test additions carried in the local `vllm_k3_tests.patch`
+pin both conditions (`delta is None`, `block_write_idx == -1`), because an
 end-to-end PP comparison cannot catch a regression here: both sides would do the
 same corrupting tap and the damage would cancel.
 
@@ -122,7 +124,7 @@ If capture id `K` is exactly a non-last stage's `end_layer`, layer `K` lives on
 the next rank, so its score weights are not here.
 
 The upstream behaviour ([vLLM #50487](https://github.com/vllm-project/vllm/pull/50487),
-still open) is to fall back to the running prefix. In the language above, that
+as referenced when these notes were written) was to fall back to the running prefix. In the language above, that
 forces the softmax one-hot onto a single source and discards the rest. For a
 stage ending at layer 48 with `attn_res_block_size=8` that is 1 of 7 sources. In
 a harness driving the real kernel with synthetic weights, cosine similarity
@@ -168,6 +170,8 @@ the native path from either side, so the filler is skipped for them and a
 block-aligned partition allocates nothing.
 
 ## What was verified
+
+This section records earlier upstream-image/harness experiments. No GPU equivalence run was performed for this documentation review, and the `.tmp` harnesses are not repository test entry points.
 
 On GB300 against the real `attn_res` kernel, comparing a two-stage run against a
 single-stage one at every possible split point:
@@ -242,12 +246,10 @@ on the same multiples of 8 that make good block-aligned cuts.
 
 | | |
 |---|---|
-| model changes | `patches/vllm/nightly-7794b1e08.../vllm_k3.patch` |
-| tests | `patches/vllm/nightly-7794b1e08.../tests/vllm_k3_tests.patch` (not in `series`) |
+| model changes | [vllm_k3.patch](../patches/vllm/nightly-7794b1e08bf505ff28664515ffaaeeec955ab796/vllm_k3.patch) |
+| tests | [vllm_k3_tests.patch](../patches/vllm/nightly-7794b1e08bf505ff28664515ffaaeeec955ab796/tests/vllm_k3_tests.patch) (not in runtime `series`) |
 | equivalence harness | `.tmp/attnres-pp/verify_boundary_tap.py` |
 | purity check | `.tmp/attnres-pp/verify_tap_is_pure_read.py` |
 | dispatch probe | `.tmp/attnres-pp/verify_native_vs_triton.py` |
 
-Neither fix went upstream. Bug 2 would have made a clean standalone vLLM PR, and
-bug 1 belongs in #50487, which currently ships the fallback this replaces along
-with a test asserting it. See `UPSTREAM_EXPORT_PLAN.md` (M13) for that decision.
+The original notes recorded both fixes as local-only and associated bug 1 with #50487. That is historical provenance, not a current upstream-status claim. The referenced `UPSTREAM_EXPORT_PLAN.md` (M13) is not present in this checkout; use the checked-in patch and test patch above as the available implementation evidence.

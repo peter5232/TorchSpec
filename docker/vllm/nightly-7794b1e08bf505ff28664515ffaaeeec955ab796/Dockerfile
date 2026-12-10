@@ -1,3 +1,4 @@
+# 中文导读：单阶段扩展 vLLM 教师镜像；各版本补丁与依赖策略不同，详见 docker/README.zh.md。
 FROM vllm/vllm-openai:nightly-7794b1e08bf505ff28664515ffaaeeec955ab796
 
 WORKDIR /root/
@@ -9,6 +10,7 @@ RUN apt-get update && \
 # Applied in the order given by `series` rather than by shell glob order, so the
 # stack stays explicit as patches are added or renamed. See that file for what
 # each patch is and whether it is an upstream candidate.
+# series 明确补丁应用顺序，跳过空行与注释；补丁栈针对当前 nightly，不能直接挪用到其他基线。
 COPY patches/vllm/nightly-7794b1e08bf505ff28664515ffaaeeec955ab796/series \
      patches/vllm/nightly-7794b1e08bf505ff28664515ffaaeeec955ab796/*.patch \
      /tmp/patches/
@@ -26,6 +28,7 @@ RUN cd /usr/local/lib/python3.12/dist-packages && \
 # the generic wheel links libcudart.so.12 (broken on this CUDA 13 image) and
 # the cuda13 variant's aarch64 wheel needs glibc >= 2.39 (this image is
 # Ubuntu 22.04 / 2.35).
+# 把仓库源码放入镜像后 editable 安装；训练入口仍需运行时显式启动，本文件没有新增启动命令。
 COPY . /root/torchspec
 # The `fa` extra is deliberately not installed here, unlike in the v0.22.1
 # image. Its flash-attn-4 pins nvidia-cutlass-dsl==4.6.0.dev0 against this

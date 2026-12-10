@@ -2,17 +2,22 @@
 
 # Configs
 
-Training configuration files for TorchSpec Eagle3 distillation.
+Training configuration files for EAGLE3, DFlash, DFlash2, DSpark and related TorchSpec training paths.
 
 ## Config hierarchy
 
 ```
-default.yaml          Base defaults (all fields with sane values)
-  └── specific.yaml   Model/setup-specific overrides
-        └── CLI args   Runtime overrides (highest priority)
+Config dataclass schema  Typed defaults
+  └── base_config        Optional in-memory caller defaults
+        └── selected YAML  Model/setup-specific overrides
+              └── CLI args  Runtime overrides (highest priority)
 ```
 
-Any value in a config file can be overridden via CLI:
+`configs/default.yaml` is a template with required `???` placeholders; it is not automatically loaded before each selected YAML. `load_config()` merges the structured schema, optional caller-provided base, selected file and CLI overrides. Schema validation still applies to CLI keys.
+
+中文提示：读取后端时看合并后的 `inference_engine_type`，不是看文件里是否出现 `sglang` 小节；YAML 数据路径和 CLI 相对路径也有不同解析起点，见[配置加载导读](../docs/reading-guide/zh/configuration-walkthrough.md)。
+
+Override a configured value via CLI:
 
 ```bash
 python -m torchspec.train_entry --config configs/sglang_qwen3_8b.yaml training.learning_rate=5e-5
@@ -22,9 +27,9 @@ python -m torchspec.train_entry --config configs/sglang_qwen3_8b.yaml training.l
 
 | Config | Backend | Model | Use case |
 |--------|---------|-------|----------|
-| `default.yaml` | — | — | Base template with all defaults |
+| `default.yaml` | Schema default: HF | — | Template with mandatory model/data/output placeholders |
 | `hf_qwen3_8b.yaml` | HuggingFace | Qwen3-8B | Single-node, 3 GPUs |
-| `sglang_qwen3_8b.yaml` | SGLang | Qwen3-8B | Single-node, 4+ GPUs |
+| `sglang_qwen3_8b.yaml` | SGLang | Qwen3-8B | Direct YAML: 2 training + 1 teacher GPU; Qwen launcher overrides to 2 + 2 |
 | `sglang_kimi_k25_2node.yaml` | SGLang | Kimi-K2.5 | 2-node H200, 16 GPUs |
 | `sglang_kimi_k25_3node.yaml` | SGLang | Kimi-K2.5 | 3-node H100, 24 GPUs |
 | `vllm_kimi_k3_dflash2_mla_swa_gb300.yaml` | vLLM | Kimi-K3 | DFlash2 MLA+SWA, six-node GB300 recipe; replace placeholders |

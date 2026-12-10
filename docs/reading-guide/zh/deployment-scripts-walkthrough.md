@@ -13,7 +13,7 @@ TP 将一个模型的张量计算分到多卡；PP 将模型层分到多个阶�
 | 脚本 | 应追踪的行为与边界 |
 |---|---|
 | [HF quickstart](../../../examples/hf-quickstart/run.sh) | 默认暴露 3 卡，分配 2 张训练卡和 1 张 HF teacher 卡。没有完整的最小卡数预检；启动前仍需对照实际可见设备。 |
-| [Qwen 单机](../../../examples/qwen3-8b-single-node/run.sh) | 默认可见 8 卡，但默认申请 2 张训练卡、2 张推理卡；teacher 是 TP2 的一个副本。不要把旧注释中的复制措辞当成两个独立 teacher。脚本用文本匹配识别 YAML 引擎，不是完整配置解析。 |
+| [Qwen 单机](../../../examples/qwen3-8b-single-node/run.sh) | 默认可见 8 卡，但默认申请 2 张训练卡、2 张推理卡；teacher 是 TP2 的一个副本。这里两张卡共同执行一个 teacher，而不是两个独立副本。脚本用文本匹配识别 YAML 引擎，不是完整配置解析。 |
 | [Qwen decode](../../../examples/train-with-decode/run_qwen3_8b.sh) | 在生成 completion 后构造训练样本；teacher 的执行精度与 draft 训练精度是两个配置维度。热更新周期还需查 YAML。 |
 | [Kimi decode](../../../examples/train-with-decode/run_kimi_k25_nvfp4.sh) | 在相同生产—消费框架中使用量化 teacher。量化 teacher 不等于把训练梯度改成量化梯度；模型位置与依赖必须单独满足。 |
 
@@ -39,7 +39,7 @@ TP 将一个模型的张量计算分到多卡；PP 将模型层分到多个阶�
 |---|---|
 | [环境构建](../../../tools/build_conda.sh) | 默认 `MODE=1` 通过 micromamba 或 conda 创建 Python 3.12 环境。`MODE=current` 使用当前 Python/pip；`MODE=0` 跳过安装，选择 SGLang 时仍会执行 checkout/reset 和补丁操作。`both` 指 SGLang 与 vLLM。vLLM 版本范围安装并不等于自动应用仓库内所有 vLLM 补丁。TokenSpeed 路径检查 Python 3.12，依次安装 kernel、scheduler、runtime。 |
 | [SGLang 公共参数](../../../tools/sglang_lib.sh) | 统一解析源码位置、固定提交与补丁位置。把它视为其他脚本共享的路径契约，不是独立训练入口。 |
-| [应用 SGLang 补丁](../../../tools/apply_sglang_patch.sh) | 旧 usage 提到位置参数，但实现从公共脚本获得路径；会 hard reset 和 clean 后再应用补丁。应用失败没有自动恢复此前工作区。 |
+| [应用 SGLang 补丁](../../../tools/apply_sglang_patch.sh) | 通过 `SGLANG_FOLDER_NAME` 和公共脚本解析 checkout 路径，不读取位置参数；会 hard reset 和 clean 后再应用补丁。应用失败没有自动恢复此前工作区。 |
 | [更新 SGLang 补丁](../../../tools/update_sglang_patch.sh) | 要求工作区干净、固定基线存在且与 HEAD 不相同，再用两棵提交树的 diffstat 和 diff 重写补丁文件。脚本没有验证基线是 HEAD 的祖先，也没有在另一版本上试用补丁。 |
 
 补丁改变的是外部后端的能力；TorchSpec 适配层依赖这些能力，但无法替代它们。逐 hunk 阅读见[补丁导读](patches-walkthrough.md)。本次注释工作没有执行安装、重置或应用补丁。

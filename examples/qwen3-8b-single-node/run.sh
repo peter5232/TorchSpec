@@ -5,7 +5,7 @@
 # Train with SGLang/vLLM async inference (multi-GPU version)
 #
 # GPU allocation (default: 4 GPUs total):
-#   - 2 GPUs for inference (duplicate mode: each engine has full model copy)
+#   - 2 GPUs for inference (one teacher replica with tensor parallelism TP=2)
 #   - 2 GPUs for training (DP/FSDP: model sharded across 2 GPUs)
 #
 # Usage:

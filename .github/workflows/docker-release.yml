@@ -1,3 +1,4 @@
+# 中文导读：GitHub release published 后构建并推送 vLLM v0.22.1 镜像；不是 Python 包发布流程。
 name: Release Docker Images
 
 on:
@@ -22,6 +23,7 @@ jobs:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
+      # 从 docker 目录调用 just，recipe 再 cd .. 使用仓库根目录作为构建上下文。
       - name: Build release image
         working-directory: docker
         env:
@@ -31,6 +33,7 @@ jobs:
           VLLM_VERSION: v0.22.1
         run: just build
 
+      # 标签来自 release tag 加后端版本后缀；此工作流未调用 release-primary，也不会更新 latest。
       - name: Push release image
         env:
           IMAGE_REPO: ${{ env.IMAGE_REPO }}

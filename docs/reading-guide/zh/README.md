@@ -200,4 +200,22 @@ t2d[2], t2d[5], t2d[9] = True，其余为 False
 3. [配置逐文件索引](configuration-catalog.md)：逐份解释 YAML 与草稿 JSON，把尺寸与资源换成具体数量。
 4. [启动与部署脚本导读](deployment-scripts-walkthrough.md)：区分 shell 覆盖、Ray 调度和后端 TP/PP。
 5. [外部补丁导读](patches-walkthrough.md)：理解为什么适配器之外还需要修改后端，以及版本之间的接口差异。
-6. [覆盖台账](coverage.md)：检查哪些是源码内注释、哪些采用配套解释，以及仍不能声称完成的部分。
+6. [工程环境与 CI](engineering-walkthrough.md)：追踪依赖、镜像、补丁、GPU 作业与发布产物的关系。
+7. [覆盖台账](coverage.md)：核对收尾范围、验收证据与运行验证边界。
+
+
+## 跨章节统一的术语与单位
+
+| 术语 | 阅读时固定的含义 | 不应混用的对象 |
+|---|---|---|
+| teacher / target model | 生成训练特征与目标分布的目标模型 | 训练端只加载的冻结 head 不是整台 teacher |
+| draft / student | 被训练、在服务时提出候选的草稿模型 | 训练 wrapper 与参数骨干的 forward 职责不同 |
+| prefill / decode | 处理已知序列 / 在前缀上生成后续 token | 名为 generate 的方法未必执行 decode |
+| TP / PP / DP / SP | 张量并行 / 流水线并行 / 数据并行 / 序列并行 | teacher 副本数、训练 rank 数和数据副本数要分别计算 |
+| depth / layer / slot | 展开深度 / Transformer 层 / 张量或请求中的槽位 | EAGLE 展开深度不是模型层号；锚点槽号不是原 token 位置 |
+| loss mask / attention mask | 哪些位置计监督 / 查询可读哪些键 | 不计 loss 的 prompt 仍可成为可见上下文 |
+| micro batch / accumulation / optimizer step | 单次小批 / 梯度累积窗口 / 优化器更新尝试（非有限梯度等情况可跳过） | teacher 请求 batch 和队列 dispatch 各有自己的粒度 |
+| key / manifest / tensor | 存储标识 / 片段描述清单 / 实际字节数据 | 返回 key 不代表异步发布完成；每次 GET 的等待也不是整份 manifest 屏障 |
+| accuracy / 训练指标 alpha / throughput | 算法定义的 top-1 命中率（EAGLE 对教师 argmax，DFlash/DSpark 对真实 token） / 对应目标定义的概率重合量 / 单位时间处理量 | 配置中的 alpha 还可能是损失权重或平滑系数，不能与指标混用；训练统计也不能替代服务接受长度或加速比 |
+
+这些是阅读约定，不抹平算法差异：各算法的 label 位移、loss 分母和 attention 可见性仍以对应专题的具体公式为准。需要查实际字段时从[源码地图](source-map.md)回到实现，而不是根据名称推测语义。

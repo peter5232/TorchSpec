@@ -1,3 +1,4 @@
+# 中文导读：Conda 只提供 Python 3.12 与 uv 的引导环境；项目、PyTorch 和 GPU 后端不在这里安装。
 name: torchspec
 channels:
   - conda-forge

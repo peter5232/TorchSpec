@@ -3,9 +3,9 @@
 # Configuration for train_entry.py with SglEngine inference (nested config format)
 #
 # GPU allocation:
-#   - 2 GPUs for inference (duplicate mode: each engine has full model copy)
+#   - 1 GPU for inference when loading this YAML directly (one TP=1 teacher)
 #   - 2 GPUs for training (DP/FSDP: model sharded across 2 GPUs)
-#   - Total: 4 GPUs
+#   - Total: 3 GPUs directly; the Qwen launcher overrides inference to 2 GPUs (4 total)
 #
 # Usage:
 #   python -m torchspec.train_entry --config configs/sglang_qwen3_8b.yaml

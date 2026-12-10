@@ -1,9 +1,11 @@
+# 中文导读：本地与 lint CI 共享的静态检查入口；通过不代表 GPU 数值或分布式训练已验证。
 repos:
   - repo: https://github.com/pre-commit/pre-commit-hooks
     rev: v6.0.0
     hooks:
       - id: check-symlinks
       - id: destroyed-symlinks
+      # 补丁是要交给 patch/git apply 的原始 diff，空白修改会影响上下文，故这两个修整 hook 排除 patches。
       - id: trailing-whitespace
         exclude: ^patches/
       - id: end-of-file-fixer
@@ -17,13 +19,16 @@ repos:
       - id: check-shebang-scripts-are-executable
       - id: detect-private-key
       - id: debug-statements
+      # 本地保护分支的 hook；lint 工作流以 SKIP 显式跳过这一项，其余 hook 仍运行。
       - id: no-commit-to-branch
+  # ruff --fix 与 ruff-format 可修改文件；提交前需要检查并保留产生的格式修正。
   - repo: https://github.com/astral-sh/ruff-pre-commit
     rev: v0.9.4
     hooks:
       - id: ruff
         args: [--fix]
       - id: ruff-format
+  # 检查 GitHub Actions 表达式与工作流结构，补充一般 YAML 语法检查。
   - repo: https://github.com/rhysd/actionlint
     rev: v1.7.12
     hooks:

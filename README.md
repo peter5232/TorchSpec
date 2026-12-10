@@ -1,6 +1,6 @@
 # TorchSpec
 
-中文源码阅读：从熟悉的 PyTorch 训练循环入手，理解草稿模型、监督对齐、异步推理与分布式传输，见 [分层阅读教程与全文件导航](docs/reading-guide/zh/README.md)。本注释分支在源码中提供中文函数说明、关键步骤讲解和算例。
+中文源码阅读：从熟悉的 PyTorch 训练循环入手，理解草稿模型、监督对齐、异步推理与分布式传输，见 [分层阅读教程与全文件导航](docs/reading-guide/zh/README.md)。本注释分支在源码中提供中文函数说明、关键步骤讲解和算例。配置、测试、容器和 CI 的阅读入口及验收边界见[覆盖台账](docs/reading-guide/zh/coverage.md)。
 
 TorchSpec is a torch-native speculative decoding training framework. We introduce a disaggregated way of training speculative decoding draft models where inference and training are fully decoupled and stream hidden states directly from inference engine groups to distributed training workers via [Mooncake](https://github.com/kvcache-ai/Mooncake) store, allowing each side to scale independently.
 
@@ -149,7 +149,7 @@ Run inside the TensorRT-LLM image (`docker/trtllm/v1.3.0rc18/Dockerfile`), which
 
 Single-node tensor parallelism only for now (multi-node TP is not yet wired up).
 
-TorchSpec uses vLLM's **Worker Extension** mechanism to hook into the model forward pass and capture hidden states directly inside worker processes, which avoids RPC serialization overhead during extraction. For SGLang, TorchSpec applies a patch to the existing codebase to enable hidden-state extraction. For TensorRT-LLM, TorchSpec builds on its native **SaveHiddenStates** speculative mode and applies a small patch that redirects the captured aux + final hidden states to Mooncake instead of writing them to disk.
+TorchSpec configures vLLM's **extract_hidden_states** speculative method and **MooncakeHiddenStatesConnector**. Workers publish captured tensors to Mooncake; the engine returns request metadata and storage keys to the training pipeline. Pipeline-parallel recipes additionally depend on the version-specific extraction patches described in the [patch guide](docs/reading-guide/zh/patches-walkthrough.md). For SGLang, TorchSpec applies a patch to the existing codebase to enable hidden-state extraction. For TensorRT-LLM, TorchSpec builds on its native **SaveHiddenStates** speculative mode and applies a small patch that redirects the captured aux + final hidden states to Mooncake instead of writing them to disk.
 
 ### Updating the SGLang patch
 
@@ -176,7 +176,7 @@ Offline replay ([Docs](docs/offline_training.md)) is a training mode that separa
 
 ### Resume vs. Continual Training
 
-Both modes use `training.load_path`, but they restore different states:
+Both modes use `training.load_path`, but they restore different states. The table describes the intended restoration path; scheduler/RNG data may be absent in older checkpoints, and scheduler-load failures are logged rather than fatal. See the [checkpoint contract](docs/reading-guide/zh/checkpoint-walkthrough.md) for these limits:
 
 | Goal | `training.load_path` | `training.continual_training` | What gets restored |
 |------|----------------------|-------------------------------|--------------------|
@@ -210,9 +210,11 @@ Start a new run from an existing Hugging Face checkpoint. `--input` accepts a Hu
 ```bash
 python tools/convert_to_torchspec.py \
     --input org/dflash-checkpoint \
-    --config torchspec/config/dspark_draft_config_qwen36_35b.json \
+    --config /path/to/target_dspark_config.json \
     --output ./outputs/dspark_init
 ```
+
+The target config must match the source checkpoint geometry and vocabulary. `/path/to/target_dspark_config.json` is a user-supplied file, not a bundled Qwen3.6 recipe; see the [configuration catalog](docs/reading-guide/zh/configuration-catalog.md) for the actual bundled architectures.
 
 Then warm-start from the generated init:
 
@@ -236,7 +238,7 @@ Vocabulary pruning, which reduces the draft model `lm_head` to a smaller token s
 
 DFlash2 requires the full target vocabulary. Do not set `draft_vocab_size` or pass `--prune-vocab` for a DFlash2 model.
 
-- **Pre-pruning**: set `draft_vocab_size` in your training config. The checkpoint already contains the pruned `lm_head` and `d2t`/`t2d` buffers, so the basic conversion command is enough.
+- **Pre-pruning**: set `draft_vocab_size` in the draft architecture JSON referenced by `model.draft_model_config`. The checkpoint already contains the pruned `lm_head` and `d2t`/`t2d` buffers, so the basic conversion command is enough.
 - **Post-pruning**: train with the full vocabulary, then pass `--prune-vocab` at conversion time together with a representative dataset to compute token frequencies.
 
 ```bash

@@ -1,3 +1,4 @@
+# 中文导读：从 docker 目录运行 just；recipe 切回仓库根后构建，使 COPY patches 与 COPY . 路径成立。
 # Each backend version is a directory under docker/<backend>/<version>/ holding a
 # Dockerfile, paired with patches/<backend>/<version>/ if that version needs
 # patching. Select one with BACKEND plus the matching *_VERSION:
@@ -18,6 +19,7 @@
 # That Dockerfile applies patches/vllm/<version>/series in order rather than
 # globbing, so a patched image is reproducible from this repo alone; see the
 # series file for what each patch is for and which ones are upstream candidates.
+# 默认选 SGLang；选择后端只决定 Dockerfile，不自动给镜像标签附加后端名字。
 BACKEND := env("BACKEND", "sglang")
 SGLANG_VERSION := env("SGLANG_VERSION", "v0.5.14")
 VLLM_VERSION := env("VLLM_VERSION", "v0.22.1")
@@ -27,6 +29,7 @@ IMAGE_TAG := env("IMAGE_TAG", "")
 
 _dockerfile := if BACKEND == "vllm" { "docker/vllm/" + VLLM_VERSION + "/Dockerfile" } else if BACKEND == "trtllm" { "docker/trtllm/" + TRTLLM_VERSION + "/Dockerfile" } else { "docker/sglang/" + SGLANG_VERSION + "/Dockerfile" }
 
+# 只在本机构建；release-primary 还会推送远端。两者共用版本与可选后缀的命名规则。
 build:
     ARG_TAG_POSTFIX="${ARG_TAG_POSTFIX:-""}" ARG_BUILD_EXTRA_ARGS="" just _build-only
 
@@ -34,6 +37,7 @@ release-primary:
     ARG_TAG_POSTFIX="${ARG_TAG_POSTFIX:-""}" ARG_BUILD_EXTRA_ARGS="" just _release-raw
 
 
+# IMAGE_TAG 环境值优先，否则读取 docker/version.txt；版本文件保持纯文本，说明见 README.zh.md。
 _build-only:
     #!/bin/bash
     set -euxo pipefail
@@ -45,6 +49,7 @@ _build-only:
 
     docker build -f {{_dockerfile}} . $ARG_BUILD_EXTRA_ARGS -t "$IMAGE_NAME"
 
+# 只有未设置显式 IMAGE_TAG 且后缀为空时才额外推送 latest；发布工作流走独立 push 步骤。
 _release-raw:
     #!/bin/bash
     set -euxo pipefail

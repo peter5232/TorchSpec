@@ -10,7 +10,7 @@
 - **Decode**：已有 prompt 后继续逐步生成 token。SGLang 的 `generate_with_decode` 会产生 completion，再构建训练数据和 mask。
 - **Speculative decoding**：小 draft 提议多个 token，teacher 验证并决定接受多少。在线接受率是推理性能指标；训练代码的多步展开与 loss 是另一个过程。
 
-不要从函数名 `generate` 推断语义：[抽象接口](../../../torchspec/inference/engine/base.py)定义的是数据生产者。HF 的实现做已知序列前向，SGLang 普通入口设 `max_new_tokens=0`，vLLM/TRT-LLM 用一个生成 token 满足后端捕获生命周期，但本章这些入口返回的训练长度仍对应 prompt。真正的 completion 数据路线见 [SGLang decode mixin](../../../torchspec/inference/engine/sgl_engine_decode.py)。
+不要从函数名 `generate` 推断语义：[抽象接口](../../../torchspec/inference/engine/base.py)定义的是数据生产者。HF 的实现做已知序列前向，SGLang 普通入口设 `max_new_tokens=0`，vLLM/TRT-LLM 适配层都传 `max_tokens=1`，但这个上限不证明后端实际采样：仓库的 vLLM 夜版补丁在 `prefill_only` 路径跳过 logits/采样，以空 sampled token 列表完成请求；TRT-LLM 则使用 SaveHiddenStates 生命周期。本章这些入口返回的训练长度仍对应 prompt。真正的 completion 数据路线见 [SGLang decode mixin](../../../torchspec/inference/engine/sgl_engine_decode.py)。
 
 ## 2. 最接近 PyTorch 的 HF 路径
 
@@ -140,7 +140,7 @@ GPU Direct 省掉隐藏张量的 DtoH，但网卡仍在 CUDA stream 体系之外
 
 ## 9. 消费端不能把“拿到键”当作“拿到数据”
 
-[MooncakeHiddenStateStore.wait_for_keys](../../../torchspec/transfer/mooncake/store.py)先轮询元数据中全部必需键的可见性，再开始字节传输。它使用单调时钟计算截止时间；非正超时表示一直等待。缺一层或缺 `_ids` 都不能以半条样本继续训练。
+[MooncakeHiddenStateStore.wait_for_keys](../../../torchspec/transfer/mooncake/store.py)在每次 `EagleMooncakeStore.get` 内先轮询本次所需字段键的可见性，再开始该次字节传输。PP 消费端逐片 get/clone，并不在第一次读取前等齐整份 manifest；全部片段通过 token/shape 等校验并拼接后，才交给训练。等待使用单调时钟计算截止时间；非正超时表示一直等待。缺一层或缺 `_ids` 都不能以半条样本继续训练。
 
 [EagleMooncakeStore.get](../../../torchspec/transfer/mooncake/eagle_store.py)优先使用 GPU Direct，失败则走 host buffer。需要关注两种读取结果的存储所有权：
 

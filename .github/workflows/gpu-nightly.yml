@@ -1,3 +1,4 @@
+# 中文导读：每天 UTC 09:00 的 GPU 回归；nightly 指验证节奏，不表示在这里构建镜像。
 name: Nightly GPU Integration
 
 on:
@@ -14,6 +15,7 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # 定时入口只在列举路径近 24 小时有提交时执行；手动触发强制 should_run=true。
   changes:
     name: Check recent code changes
     runs-on: ubuntu-latest
@@ -57,6 +59,7 @@ jobs:
             printf -- '- %s\n' "${changed_files[@]}"
           } >> "$GITHUB_STEP_SUMMARY"
 
+  # 固定模型 revision 与当前源码 SHA；预先准备的 ARM64 sqsh 镜像及模型缓存由 secrets 指定。
   integration:
     name: Qwen3.8 Eagle3 + DSpark + DFlash2 GPU training
     needs: changes
@@ -72,6 +75,7 @@ jobs:
       TORCHSPEC_CI_IMAGE: ${{ secrets.TORCHSPEC_CI_IMAGE }}
       TORCHSPEC_CI_MODEL_CACHE_HOST: ${{ secrets.TORCHSPEC_CI_MODEL_CACHE_HOST }}
     steps:
+      # 可信工作流代码与待测源码使用独立目录，复用 PR GPU 测试的 Slurm 调度链路。
       - name: Checkout trusted dispatcher
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5
         with:
@@ -109,6 +113,7 @@ jobs:
           path: ${{ runner.temp }}/slurm-report
           if-no-files-found: warn
 
+  # 四卡 TP/PP 对比与两卡标准训练独立执行，二者共同受 changes 输出控制。
   pp_convergence:
     name: Nightly Eagle3 TP vs PP convergence (GB200, 4 GPUs)
     needs: changes
@@ -127,6 +132,7 @@ jobs:
       TORCHSPEC_CI_MODE: pp_convergence
       TORCHSPEC_CI_PP_MAX_REL_LOSS_DIFF: 0.01
     steps:
+      # 可信工作流代码与待测源码使用独立目录，复用 PR GPU 测试的 Slurm 调度链路。
       - name: Checkout trusted dispatcher
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5
         with:

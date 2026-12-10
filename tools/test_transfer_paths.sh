@@ -1,6 +1,6 @@
 #!/bin/bash
 # 用真实训练覆盖 TCP/RDMA 与主机暂存/GPU direct 的四种组合，不是单元测试。
-# 实际 STEPS 默认30，旧英文顶部写3不是当前命令值；每个 lane 前 ray stop --force 会影响本机现有集群。
+# 实际 STEPS 默认30，可由第一个位置参数覆盖；每个 lane 前 ray stop --force 会影响本机现有集群。
 # 结果判定依赖 worker 日志关键字，不对张量逐元素比 reference，也不直接以 Python 退出码判 PASS。
 # Test all Mooncake transfer path combinations for the force delete refactoring.
 #
@@ -10,7 +10,7 @@
 #   3. RDMA + GPU Direct sync
 #   4. TCP  + GPU Direct sync (GDR over TCP, uncommon but valid)
 #
-# Each path runs 3 training steps to verify put/get/delete work end-to-end.
+# Each path defaults to 30 training steps; the first positional argument overrides this.
 
 set -euo pipefail
 

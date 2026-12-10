@@ -528,7 +528,7 @@ class VllmEngine(InferenceEngine, RayActor):
         return adjusted
 
     # 构建 vLLM 请求并触发捕获，随后把 kv_transfer_params 中的键、逐层清单和原 loss mask 转回训练协议。
-    # 仅生成一个 token 以完成后端请求，但本连接器存储的是 prompt 序列；缺失连接器元数据时跳过结果。
+    # 生成上限设为 1，但夜版补丁的 prefill_only 路径可不采样便结束；存储的是 prompt 序列，缺元数据则跳过。
     def generate(
         self,
         data_id: str | list[str],
@@ -585,7 +585,7 @@ class VllmEngine(InferenceEngine, RayActor):
 
         from vllm import SamplingParams
 
-        # 一个输出 token 触发完整请求结束和 connector 发布；训练层清单仍根据 prompt 长度生成。
+        # max_tokens 是上限，不保证产生 token：补丁可直接完成 prefill-only 请求；训练层清单按 prompt 长度生成。
         sampling_params = SamplingParams(max_tokens=1, temperature=0)
 
         # Build packed_loss_mask_map for result assembly

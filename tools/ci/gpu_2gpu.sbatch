@@ -5,8 +5,13 @@
 #SBATCH --exclusive
 #SBATCH --time=06:00:00
 
+# 中文阅读：这是 dispatch_slurm.sh 提交给 Slurm 的作业正文；上方 #SBATCH 是调度指令，不是可随意删除的注释。
+# 单节点独占与六小时上限由这些指令申请，实际GPU数在下面的 srun 按2卡/4卡模式选择。
+# Slurm分配节点、容器提供后端环境、只读挂载提供待测源码，三者不是同一层的版本/资源保证。
 set -euo pipefail
 
+# 外层分发器必须传入镜像、源码、产物、临时目录和固定模型/后端身份；:? 在缺值时立即失败。
+# 这些路径指向集群主机，容器内会使用 /workspace、/artifacts、/model-cache 等另一套路径。
 : "${TORCHSPEC_CI_IMAGE:?TORCHSPEC_CI_IMAGE is required}"
 : "${TORCHSPEC_CI_REPO_DIR:?TORCHSPEC_CI_REPO_DIR is required}"
 : "${TORCHSPEC_CI_ARTIFACT_DIR:?TORCHSPEC_CI_ARTIFACT_DIR is required}"
@@ -16,10 +21,14 @@ set -euo pipefail
 : "${TORCHSPEC_CI_EXPECTED_VLLM_COMMIT:?TORCHSPEC_CI_EXPECTED_VLLM_COMMIT is required}"
 : "${TORCHSPEC_CI_EXPECTED_VLLM_IMAGE_TAG:?TORCHSPEC_CI_EXPECTED_VLLM_IMAGE_TAG is required}"
 
+# 源码和模型缓存只读，产物与临时目录可写；临时缓存不会污染待测checkout或共享模型快照。
 container_mounts="${TORCHSPEC_CI_REPO_DIR}:/workspace:ro,${TORCHSPEC_CI_ARTIFACT_DIR}:/artifacts,${TORCHSPEC_CI_TMP_DIR}:/ci-tmp,${TORCHSPEC_CI_MODEL_CACHE_HOST}:/model-cache:ro"
 
 gpu_count="${TORCHSPEC_CI_GPU_COUNT:-2}"
 
+# 容器内先做PP模式overlay，再检查GPU数、vLLM版本标识与源码标记，最后调用训练脚本。
+# 这些预检是环境门槛；marker存在不证明数值正确，真正短训/曲线检查仍由run_script负责。
+# bash -lc 的完整载荷保持原样：PYTHONPATH优先挂载源码，模型revision选择只读快照，日志写入产物目录。
 srun --gpus="${gpu_count}" \
   --container-image="${TORCHSPEC_CI_IMAGE}" \
   --container-mounts="${container_mounts}" \
