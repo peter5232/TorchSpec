@@ -193,6 +193,8 @@ class Parser(ABC):
             actual_end = min(end_token_idx, len(input_ids))
 
             if actual_start < actual_end:
+                # 贯穿样本：Qwen3-8B 的系统提示、用户问题和助手开头标记共占前 28 位，监督切片为 [28:124]。
+                # 模板插入的空思考段占 [28:32]，正则还把结尾的 <|im_end|> 和换行纳入 [122:124]。
                 loss_mask[actual_start:actual_end] = 1
 
         return input_ids, loss_mask

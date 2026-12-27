@@ -129,6 +129,9 @@ class BF16Optimizer:
 
         # 调用方已完成模型特定归一化；这里将复制到 FP32 buffer 的梯度统一裁剪。
         # 返回的是裁剪前范数；例如 norm=2、阈值=0.5，各梯度缩小约 4 倍，但返回值仍为 2。
+        # 贯穿样本｜接 Trainer 的 0.02 分量。若全部参数的梯度拼起来 L2 范数为 2，
+        # 上限 0.5 使所有分量约乘 0.25，送给 AdamW 的这一项变为 0.005，返回值仍是 2。
+        # 实际参数增量还取决于一、二阶矩、当前学习率和权重衰减，不能把 0.005 当成权重改变量。
         grad_norm = torch.nn.utils.clip_grad_norm_(self.fp32_params, self.max_grad_norm)
 
         # Fused AdamW consumes this device scalar through the same path used by

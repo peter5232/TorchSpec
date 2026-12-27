@@ -143,6 +143,9 @@ class HFEngine(InferenceEngine, RayActor):
         assert input_ids_ref is not None, "input_ids_ref must not be None"
         assert packed_loss_mask_list is not None, "packed_loss_mask_list must not be None"
 
+        # 贯穿样本 local_000000｜InferenceManager 用 ray.put 放入变长列表，顶层引用通常已由 Ray 解开。
+        # 找到 data_id 对应的下标 i，列表第 i 项是 int64[1,124]，同下标的监督段长是 "28,96"。
+        # 文件首行经打乱后未必排在 i=0。推理一次可收 4 条，训练每卡取 1 条不改变这个上限。
         if isinstance(input_ids_ref, ray.ObjectRef):
             input_ids_list = ray.get(input_ids_ref)
         else:

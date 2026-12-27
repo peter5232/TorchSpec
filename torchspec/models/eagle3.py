@@ -66,7 +66,7 @@ class PrecomputedTarget:
 class LazyTarget:
     """Deferred target computation to avoid materializing (B, T, V_full)."""
 
-    # LazyTarget 保留 post-norm 教师隐藏态；右侧 padding 只便于未来深度切片，尾行必须被监督 mask 排除。
+    # LazyTarget 保留 post-norm 教师隐藏态；右侧 padding 只便于未来深度切片，是否监督某行仍看 mask。
     hidden_states_padded: torch.Tensor  # (B, T + length, D)
     lm_head_weight: torch.Tensor  # (V_full, D)
 
@@ -179,6 +179,8 @@ class Eagle3Model(nn.Module):
         """
         needs_usp_lambda_reduce = self.loss_type == "lk_lambda" and self._usp_sp_group is not None
         # mask 先展开 batch/sequence 两维；这里只有非零位置入选，数值大小不作为连续权重。
+        # 贯穿样本｜d=idx 从 0 到 6，原 mask 的 28..123 移到 28-d..123-d。左端还没移出，始终有 96 行。
+        # 比如 d=1 取 27..122，槽 32 在筛选后排第 5 行（从 0 数）。
         valid_idx = mask.flatten().nonzero().squeeze(-1)
         if valid_idx.numel() == 0:
             if needs_usp_lambda_reduce:
@@ -242,6 +244,8 @@ class Eagle3Model(nn.Module):
                 result = fn(*args)
         else:
             # LazyTarget 先保留隐藏宽度 Htarget；实际 [N,V] 分布只在编译 loss 的有效 gather 后形成。
+            # 贯穿样本｜从 [1,135,4096] 切 128 行再展平。窗口内第 32 行读已左移的第 32+d 行，
+            # 对应原教师 h[33+d]。草稿取本轮槽 32，不能再给草稿的行号加 d。
             ths_flat = target.hidden_states_padded[:, idx : idx + seq_length, :].reshape(
                 -1, target.lm_head_weight.shape[-1]
             )
@@ -303,6 +307,8 @@ class Eagle3Model(nn.Module):
         List[torch.Tensor],
         List[torch.Tensor],
     ]:
+        # 贯穿样本｜hf_qwen3_8b，micro_batch_size=1。local_000000 从 124 补到 128，
+        # 三层辅助特征 [1,128,12288] 保留原坐标。下文 x[t]、h[t] 指原 token、教师末层向量，均从 0 数。
         batch_size, seq_length, _ = hidden_states.shape
         seq_length_with_past = seq_length
         past_key_values_length = 0
@@ -403,6 +409,9 @@ class Eagle3Model(nn.Module):
                     ]
 
             # 阶段三：输入 token 已随深度对齐，embedding dtype 转为当前隐藏态 dtype，避免混合拼接隐式提升精度。
+            # 贯穿样本｜槽 32 起点为 Great(21396)。d=0 输入 x[33]=question(3405)，
+            # 对齐教师读完 question 后对下一词的分布，文本中下一词是 about(911)。
+            # d=1 喂入真实 about，配上槽 32 上轮输出，拟合 h[34] 给出的分布，文本下一词是 algorithms(25185)。
             inputs_embeds = self.draft_model.embed_input_ids(step_input_ids)
             inputs_embeds = inputs_embeds.to(step_hidden_states.dtype)
 
@@ -457,6 +466,7 @@ class Eagle3Model(nn.Module):
                 # autograd still executes the same sequence-parallel collectives.
                 local_sum_loss = local_sum_loss + hidden_states.sum() * 0.0
 
+            # 贯穿样本｜本 rank 每轮求 96 行的均值。七个均值保留计算图，训练器再乘 0.8**idx 后求和反传。
             loss = local_sum_loss / local_count.clamp_min(1.0)
             metric_loss = loss.detach()
             metric_acc = (local_correct / local_count.clamp_min(1.0)).detach()
@@ -500,11 +510,13 @@ class Eagle3Model(nn.Module):
 
             if not is_last:
                 # 例如当前 token 行 [a,b,c,d]，左移成 [b,c,d,0]，同一隐藏态槽下一轮改为更远一步预测。
-                # target 切片也前移 idx，mask 同步移动，因此尾部补零不会被当成有效监督。
+                # target 切片也前移 idx，mask 同步移动。本轮新增的右端槽会关掉，原有的监督随之左移。
                 input_ids = padding(input_ids, left=False)
                 # 第 d 轮槽 t 读初始 mask[t+d]，越过初始 mask 右端才保证为零。
                 # 训练器在进模型前已左移 token 和教师末层状态，却未同步左移 loss_mask。
                 # 所以初始末槽是否有效取决于传入的 mask，这里的移位不会消除已有的尾部监督。
+                # 贯穿样本｜d=6 最后两个入选槽为 116、117。前者取 h[123]，虽无后续文本仍有教师预测；
+                # 后者取补齐的 h[124]=0。它沿用原 mask[123]=1，仍计入均值。
                 mask = padding(mask, left=False)
         return plosses, vlosses, acces, acc_counts, alphas
 
@@ -591,6 +603,8 @@ def compute_lazy_target_padded(
     target_lm_head_weight: torch.Tensor,
     length: int,
 ) -> LazyTarget:
+    # 贯穿样本｜已左移的 [1,128,4096] 再补 7 行成 [1,135,4096]，供七个窗口切片。
+    # 此前原 h[124] 就已是零，追加的 7 行与上述末槽监督是两件事。
     return LazyTarget(
         hidden_states_padded=F.pad(target_hidden_states, (0, 0, 0, length), value=0.0),
         lm_head_weight=target_lm_head_weight.detach(),

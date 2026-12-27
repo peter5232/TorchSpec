@@ -203,6 +203,9 @@ class MooncakeDataset(IterableDataset):
                 # Preserves pinned memory for async H2D via non_blocking=True.
                 # 这只保留 Dataset 返回时的 pinned 属性；DataCollatorWithPadding 后续
                 # 仍会 pad/cat 分配新张量，不能从本分支推断整个 batch 到 H2D 前必然 pinned。
+                # 贯穿样本｜B=1 的 dict 仅复制字段表。TCP 预取到 CPU 时，若大张量仍是接收区的
+                # 视图，.to('cpu') 不一定另分配内存。排查数据覆盖应检查下一次 GET 前何处完成复制。
+                # 本例 124→128 的 torch.cat 会为补齐结果分配新存储，已对齐的输入要另看 collator 的拼批。
                 result = dict(tensor_dict)
 
             # 这里只在拿到可供消费的本地结果后删除 store 数据。
@@ -413,6 +416,10 @@ class MooncakeDataset(IterableDataset):
                 break
 
             logger.debug(f"__iter__: got item, mooncake_key={item.mooncake_key}")
+            # 贯穿样本｜用同一个 key 重组 local_000000。HF 的 ids 已是 [1,124]，
+            # 两路特征是 [1,124,12288] 和 [1,124,4096]。另一路随队列到达的 "28,96"
+            # 要展开为 124 个标志，补成 [1,124]。检查 ids[0,32]=21396 且 mask[0,32]=1，
+            # 再往下到 DataCollatorWithPadding 看 4 个尾部零。此处还没发生预测目标的移位。
             data = self._load_from_mooncake(item)
 
             neutralized_count = self._resolve_and_neutralize_loss_mask(

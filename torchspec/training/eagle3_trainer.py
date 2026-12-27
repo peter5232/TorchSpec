@@ -317,6 +317,11 @@ class Eagle3Trainer(Trainer):
         # 所以同时取原第 1 行的 B 和 h_B，草稿的上下文起点仍是原第 0 行 A 的辅助特征。
         # 这两个 padding 都从同一份原始 batch 取值，移位一次。若把辅助特征也左移，
         # 草稿提前拿到的就会是读过 B 的教师特征，和从 A 开始自行推进的推理过程错位。
+        # 贯穿样本｜固定看 local_000000 的槽 32。进来时三个字段都指向 Great，
+        # 出去时辅助特征仍来自 Great，ids[0,32]=3405 是下一词 question，目标取 h[33]。
+        # 教师读完 question 才预测 about，因此用 head(h[32]) 会把已给出的 question 再教一遍。
+        # [1,128] 和 [1,128,4096] 都只换内容不换形状，单看 shape 无法发现这种错位。
+        # 另看槽 123，原 mask 仍开着，但已移入第 124 行的零。后续的 LazyTarget 会保留这行。
         input_ids = padding(batch["input_ids"], left=False).cuda()
         target_hidden_states = padding(batch["last_hidden_states"], left=False).cuda()
 
@@ -384,6 +389,10 @@ class Eagle3Trainer(Trainer):
             sum(self._ploss_weights[i] * plosses[i] for i in range(len(plosses)))
             / accumulation_steps
         )
+        # 贯穿样本｜K=1 时七轮权重和 3.951424。若每轮均值都是 ln 2，反传标量约 2.739，
+        # 展示的加权均值仍是 ln 2。以槽 32 第 1 轮的两词例为例，第一项 logit 从该行收到
+        # -0.25×0.8/96≈-0.002083。沿投影回传还要乘权重矩阵，再叠加后续轮经隐藏态传回的梯度。
+        # DDP 平均的是共享参数的梯度，不会拿另一个样本的槽 32 来平均这里的 logit。
         ploss.backward()
         return ploss
 

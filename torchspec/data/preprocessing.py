@@ -198,6 +198,8 @@ def preprocess_conversations(
 
         # 例 loss_mask=[0,0,1,1,0]，attention_mask 仍为 [1,1,1,1,1]：
         # 前两个提示 token 不直接算 loss，却是教师必须读取的上下文；这里没有左/右 padding。
+        # 贯穿样本：input_ids 由 [124] 变为 [1,124]，其中第 32～35 位是 [21396,3405,911,25185]，
+        # 逐个解码为 "Great"、" question"、" about"、" algorithms"。下方把 28 个 0、96 个 1 存成 "28,96"。
         results["input_ids"].append(input_ids[None, :])
         if use_packed_loss_mask:
             packed = pack_loss_mask(loss_mask)

@@ -118,6 +118,8 @@ class Eagle3TargetModel(ABC):
                 raise ValueError(
                     f"Failed to set aux hidden states layers as model config {self.model.config} does not have num_hidden_layers"
                 )
+            # 贯穿样本｜Qwen3-8B 有 36 个 block。代入得到 [1,17,32]，即第 2、18、33 个 block。
+            # 这里的 32 选网络深度。下文 t=32 选句中第 33 个 token，两者可以独立变化。
             aux_hidden_states_layers = [
                 1,
                 num_layers // 2 - 1,
@@ -237,6 +239,8 @@ class HFTargetModel(Eagle3TargetModel):
                     hidden = output[0]
                 else:
                     hidden = output
+                # 贯穿样本｜每次保存整个 [1,124,4096]。例如 hidden[0,32] 的 4096 个数描述
+                # 读到 Great 为止的上下文。同一个 token 经过不同深度会得到三份不同的表示。
                 captured_states[layer_idx] = hidden
 
             return hook
@@ -244,6 +248,8 @@ class HFTargetModel(Eagle3TargetModel):
         # 保存 final norm 的输出供教师 head 使用，避免重复 norm 或误用最后 block 的 pre-norm 状态。
         # final norm 完成时保存其输出，作为 last_hidden_states；aux hook 可能抓到同一末层 block，但那仍是 norm 之前的另一种特征。
         def norm_hook(module, input, output):
+            # 贯穿样本｜全部 36 个 block 之后再过最终 RMSNorm，另存 [1,124,4096]。
+            # 第 32 行接教师 lm_head 可为下一词打分。原文下一词是 question（3405），未必是教师首选。
             last_hidden["value"] = output
 
         layers = self._get_transformer_layers()
@@ -263,6 +269,8 @@ class HFTargetModel(Eagle3TargetModel):
         handles.append(final_norm.register_forward_hook(norm_hook))
 
         try:
+            # 贯穿样本｜一次前向处理全部 124 个位置。因果注意力让 t=32 只能读 0..32，
+            # 即使 question 已在输入里，也不能提前看到它。模型返回值丢弃，四个 hook 的记录留下。
             self.model(
                 input_ids=input_ids,
                 attention_mask=attention_mask,
@@ -283,6 +291,8 @@ class HFTargetModel(Eagle3TargetModel):
         assert "value" in last_hidden, "Failed to capture last hidden states from final norm layer"
 
         device = input_ids.device
+        # 贯穿样本｜沿通道拼成 [1,124,12288]。固定 [0,32] 后，切片 [:4096]、[4096:8192]、
+        # [8192:] 依次来自 block 1、17、32。序列仍有 124 行，final norm 单独返回，target 默认为 None。
         hidden_states = torch.cat(
             [captured_states[idx].to(device) for idx in target_indices], dim=-1
         )

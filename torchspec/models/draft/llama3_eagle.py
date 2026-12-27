@@ -1591,6 +1591,8 @@ class LlamaFlexAttention(LlamaAttention):
 
         # 同一序列跨轮必须保持 S 不变：旧缓存长 8、S=4 得 lck=2；若误换 S=2，
         # 会被解释成已完成四轮，连 RoPE 偏移和同槽 mask 模数都会错。缓存不能跨后端直接复用。
+        # 贯穿样本｜Q 为 [1,32,128,128]，本轮 K、V 各 [1,8,128,128]，依次为批、头、槽、每头维数。
+        # d=1 时旧缓存有 128 列，槽 32 的旋转位置为 32+1=33，当前 K 拼接后存放在列 128+32=160。
         lck = past_seen_tokens // q_len
         if isinstance(self.rotary_emb, LlamaMutiRotaryEmbedding):
             cos, sin = self.rotary_emb(query_states, position_ids + lck)
@@ -1628,6 +1630,9 @@ class LlamaFlexAttention(LlamaAttention):
         # 此 EAGLE mask 不编码 packed 样本边界，不能自行把多样本塞在一行后期望隔离。
         # 此函数没有读取 attention_mask/use_cache：始终按缓存构造 causal+suffix。
         # 与 SDPA 对照应比较约定下的有效查询；不能据同名参数推断两者都支持任意 padding/空洞 mask。
+        # 贯穿样本｜d=6 时 K、V 各 [1,8,896,128]。槽 32 能看首轮 0..32 和
+        # 后来每轮的同槽 160、288、416、544、672、800（含本轮）。首轮列 33 仍不可见，
+        # 否则这条链会直接读到从后一个词出发的特征。
         block_mask = eagle3_block_mask(
             Q_LEN=q_len,
             KV_LEN=key_cache.shape[-2],
@@ -2729,6 +2734,8 @@ def fuse_layer_input(layer, input_emb: torch.Tensor, hidden_states: torch.Tensor
     The input is norm(embedding) | norm(hidden). An ``attn_norm`` layer projects it back to
     hidden_size through ``eh_proj``, whose output is then also the residual.
     """
+    # 贯穿样本｜槽 32 首轮把 question 的词向量与 Great 的投影特征分别归一化再拼接。
+    # 整批 [1,128,8192] 送入注意力，未经归一化的 [1,128,4096] 隐藏态留作残差。
     fused = torch.cat((layer.input_layernorm(input_emb), layer.hidden_norm(hidden_states)), dim=-1)
     if not hasattr(layer, "eh_proj"):
         return fused, hidden_states
@@ -2806,6 +2813,8 @@ class LlamaDecoderLayer(nn.Module):
         hidden_states = self.mlp(hidden_states)
         hidden_states = residual + hidden_states
 
+        # 贯穿样本｜两次残差相加后仍是 [1,128,4096]。槽 32 同时送本轮 loss 和下一轮，
+        # 后续梯度可沿隐藏态和拼接的 K/V 回来，七次调用共享这一个 midlayer。
         return hidden_states, cache_keys, cache_values
 
 
@@ -2885,6 +2894,8 @@ class LlamaForCausalLMEagle3(Eagle3DraftModel):
             )
         if os.environ.get("TORCHSPEC_EAGLE3_PROJ_FP32", "1") in {"0", "false", "False"}:
             return self.fc(hidden_states.to(self.fc.weight.dtype))
+        # 贯穿样本｜fc 权重 [4096,12288] 在每个槽独立做同一投影。槽 32 的三层 Great 特征合成
+        # 一个 4096 维向量，尚未混入槽 33 的 question。
         proj = F.linear(
             hidden_states.to(torch.float32),
             self.fc.weight.to(torch.float32),

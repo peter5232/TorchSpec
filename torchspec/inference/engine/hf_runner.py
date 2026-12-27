@@ -216,6 +216,8 @@ class HFRunner:
         }
         torch_dtype = dtype_map.get(self.config.torch_dtype, torch.bfloat16)
 
+        # 贯穿样本｜HFEngine.init 没传 torch_dtype，所以上面的映射得到 torch.bfloat16。
+        # Qwen3-8B 按此精度加载。下面的 None 让教师根据自身层数选层，与草稿模型层数无关。
         self.target_model = HFTargetModel.from_pretrained(
             pretrained_model_name_or_path=self.config.model_path,
             torch_dtype=torch_dtype,
@@ -264,6 +266,8 @@ class HFRunner:
 
         # “批次”在此是请求列表：长5和长3的两条输入不会合成[2,5]再补padding。
         # 原来已在 CUDA 的张量不会迁移设备；调用方仍需让它与当前模型的设备安排一致。
+        # 贯穿样本｜local_000000 的 124 个 ID 一起复制到教师卡，包含已经写好的整段回答。
+        # 下面先跑完列表里所有前向，再逐条 put，所以第一条的输出会在后续前向期间留在显存。
         input_ids_list = [ids.cuda() if not ids.is_cuda else ids for ids in input_ids_list]
 
         # 先取得完整 teacher 输出；这里不做优化器更新，也不为 teacher 构建梯度图。
@@ -278,6 +282,8 @@ class HFRunner:
                 key = str(uuid.uuid4())
                 # 无存储分支保留 [1,S,...]；Mooncake 分支应以 put 返回的真实 shape 为准，
                 # 不把 runner 局部 batch 维硬编码进网络协议，也不把 None 的 target 当作已写字段。
+                # 贯穿样本｜用 K 代指本次 UUID。跟到 EagleMooncakeStore.put 看 K_hs、K_ids、K_lhs。
+                # 回包只携带 K、形状、类型和原串 "28,96"。下游用 i 配回 data_id，flush 成功后才返回整批。
                 store_meta = self.mooncake_store.put(
                     key=key,
                     hidden_states=sample["hidden_states"],
@@ -320,10 +326,15 @@ class HFRunner:
         """
         # 返回列表保持输入顺序且不截断；本入口不会根据 packed_loss_mask 跳过 teacher 计算，
         # mask 只限制后续训练 loss，而每个已知 token 的上下文仍需参与因果前向。
+        # 贯穿样本｜preprocess_conversations 早已用 [None, :] 补出 [1,124]，这里跳过 unsqueeze。
+        # ids[0,32:36] 是实测的 [21396,3405,911,25185]。下文教师特征形状由模型配置推算。
         input_ids = [ids.unsqueeze(0) if ids.dim() == 1 else ids for ids in input_ids]
 
         results = []
         for ids in input_ids:
+            # 贯穿样本｜两个 ones_like 都是 int64[1,124]，包括不计损失的前 28 位。
+            # 只有 attention_mask 随 ID 送进 HF 模型。临时 loss_mask 扩成 [1,124,1] 后未选入下方 results，
+            # 训练用的 28 个 0、96 个 1 仍由外层 packed_loss_mask_list 提供。
             attention_mask = torch.ones_like(ids)
             loss_mask = torch.ones_like(ids)
 

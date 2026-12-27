@@ -286,6 +286,8 @@ def _tokenize_single(args):
             **auto_metadata,
         }
 
+    # 贯穿样本：原回答以 Great question 开头，无思考内容，auto 得到 False。这里用 qwen
+    # 模板处理整段对话；[messages] 外层长度为 1，内层有 user、assistant 两条消息。
     processed = _worker_state["preprocess"](
         _worker_state["tokenizer"],
         [messages],
@@ -535,6 +537,8 @@ def load_conversation_dataset(args):
         for idx, sample in enumerate(
             tqdm(hf_dataset, desc="Loading samples", total=total_estimate)
         ):
+            # 贯穿样本：hf_qwen3_8b.yaml 仅覆盖 training.micro_batch_size=1。缓存未命中时，
+            # sample_conversations.jsonl 首行 id=local_000000，取 conversations 里的提问和已有回答。
             raw_prompt = sample.get(prompt_key, "")
 
             if not isinstance(raw_prompt, list):

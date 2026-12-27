@@ -517,6 +517,8 @@ class AsyncInferenceManager:
         else:
             # 这次 Ray 对象传输的是较小的输入 token 列表；teacher 的大 hidden states 仍走 Mooncake。
             # 两种传输通道用途不同，因此“控制面只传元数据”不应被误读成任何地方都不使用 Ray 传 tensor。
+            # 贯穿样本：一次最多发 4 条。若 local_000000 在列表第 i 项，entries[i].input_ids 是 [1,124]，
+            # packed_loss_mask_list[i] 是 "28,96"。列表允许各项长度不同，HFRunner 会逐条前向。
             input_ids_ref = ray.put([e.input_ids for e in entries])
             formatted_prompts = None
 
@@ -553,6 +555,8 @@ class AsyncInferenceManager:
                 generate_method = (
                     engine.generate_with_decode if self._train_with_decode else engine.generate
                 )
+                # 贯穿样本：train_with_decode=False，走 HFEngine.generate。回答 token 已在输入中，
+                # 教师一次读完整条对话，把隐状态存入 Mooncake 并返回取数用的 key，无需逐词续写答案。
                 outputs = await generate_method.remote(
                     data_id=kwargs["data_ids"],
                     input_ids_ref=kwargs["input_ids_ref"],
@@ -608,6 +612,8 @@ class AsyncInferenceManager:
         metadata = dict(entry.metadata or {})
         metadata.update(output.get("metadata", {}) or {})
 
+        # 贯穿样本：zip 已按列表位置配对。local_000000 标识原始对话，mooncake_key 定位本次前向
+        # 写入的张量；_forward_results 把这两个标识、形状、类型和 "28,96" 一起交回 controller。
         return InferenceOutput(
             data_id=entry.data_id,
             mooncake_key=output["mooncake_key"],

@@ -434,6 +434,8 @@ def compiled_forward_kl_loss_from_hs(
     # 展平行号 r=b*T+t。例 B=2,T=3，valid_idx=[1,5] 对应 (0,1) 与 (1,2)。
     # 两侧用同一索引取 [N,H] / [N,V] 或 [N,Htarget]，否则形状正确也会监督错 token。
     # gather 的 backward 会把所选行的梯度散回原行；未选行不通过此损失贡献梯度。
+    # 贯穿样本｜local_000000 两侧各从 [128,4096] 取 [96,4096]。首轮第 4 行配对
+    # 草稿槽 32 与教师 h[33]，次轮第 5 行配对同槽的新输出与 h[34]。
     hs = prenorm_hidden_states_flat.index_select(0, valid_idx)
     ths = target_hidden_states_flat.index_select(0, valid_idx)
 
@@ -441,6 +443,8 @@ def compiled_forward_kl_loss_from_hs(
     # 教师 head 接受的是已符合其 final-norm 契约的 ths；此处不会替教师再做 RMSNorm。
     # 只为 N 个有效位置生成 [N,Vfull]，省掉无效位置的词表投影；并非完全不物化 logits。
     # 教师权重与特征都应由调用链冻结：仅冻结 W 并不能阻止梯度流向 requires_grad 的 ths。
+    # 贯穿样本｜[96,4096] @ [4096,151936]。每轮末行 ths 为零，无偏置投影后
+    # 151936 项全为零，softmax 每项约 1/151936，argmax 并列取 0。
     target_logits = F.linear(ths, target_lm_head_weight)
     tp = _softmax_from_logits(target_logits)
 
@@ -452,6 +456,10 @@ def compiled_forward_kl_loss_from_hs(
 
     logits = _project(norm_hs, lm_head_weight, lm_head_up)
 
+    # 贯穿样本｜把槽 32 的全词表缩成两词演算，假设教师 p=[0.75,0.25]、草稿 q=[0.5,0.5]。
+    # 这一行贡献 -sum(p*log q)=ln 2，两个 argmax 都为 0，故 correct=1，与文本真值无关。
+    # 对草稿 logits 的梯度 q-p=[-0.25,0.25]，计入本轮均值和深度权重时乘 0.8**idx/96。
+    # 实际返回 96 行之和，归一化在 Eagle3Model.forward，教师分布不参与参数更新。
     token_loss = _forward_kl_from_logits(logits, tp)
     correct = (logits.argmax(-1) == target_logits.argmax(-1)).float()
     count = torch.ones_like(token_loss, dtype=torch.float32).sum()

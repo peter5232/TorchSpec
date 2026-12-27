@@ -550,6 +550,10 @@ def train_async_no_generation(args):
         logger.info("Loaded vocab mapping into training actors")
 
     # [9] Setup async training with pre-created controller
+    # 贯穿样本｜从这里往下读 docs/reading-guide/zh/real-sample-walkthrough.md。
+    # 用 hf_qwen3_8b，只把 training.micro_batch_size 改为 1。教师一次接收最多 4 条，
+    # 训练一次完整更新消费 2 条。local_000000 的归属要沿队列跟踪，不能拿教师的列表下标当训练 rank。
+    # 这条样本从 JSONL 到更新跨越多个 actor，调试时先追请求和存储 key，再到训练进程看张量行号。
     with timer.phase("Setup async training"):
         # 最后连接各 actor 的队列和独立存储客户端，至此数据协议与进程资源都已就绪。
         # run_training_loop 将启动长期生产循环；前面只是装配，不会自动持续产生训练样本。

@@ -133,6 +133,8 @@ class EagleMooncakeStore(MooncakeHiddenStateStore):
             # 跨流依赖分成两步：计算流先记事件，复制流等待它，保证读到最终隐状态；
             # 复制流再记录 copy_done，后台线程等待后才让网卡读取主机缓冲。
             # 仅使用 non_blocking=True 不能建立这两条先后关系。
+            # 贯穿样本｜HF 的三份张量都在 CUDA 上。配置用 TCP 且未开 GPU Direct，故走这里。
+            # 复制流将它们搬到同一块主机缓冲，后台线程等 copy_done 后按三个键分别写入。
             compute_event = torch.cuda.Event()
             compute_event.record()
 
@@ -318,6 +320,10 @@ class EagleMooncakeStore(MooncakeHiddenStateStore):
             keys.append(f"{key}_lhs")
             tensors.append(last_hidden_states)
 
+        # 贯穿样本｜以 K 代指 UUID，按下列顺序算有效载荷。没有 target，故跳过 K_tgt。
+        # K_hs  为 BF16 [1,124,12288]，124 × 12288 × 2 = 3,047,424 字节。
+        # K_ids 为 int64 [1,124]，124 × 8 = 992 字节。K_lhs 为 BF16 [1,124,4096]，占 1,015,808 字节。
+        # 合计 4,064,224 字节，不含 Ray 元数据及协议开销。此处保留长度为 1 的 batch 维。
         self._put_raw_tensors(keys, tensors)
 
         # 返回的是精度转换之后的 tensor 描述；不要把调用者转换前的 dtype 重新填回元数据。
@@ -409,6 +415,8 @@ class EagleMooncakeStore(MooncakeHiddenStateStore):
         sizes = []
         # 例如 [4, 24] BF16 隐状态占 192 字节，后续 [4] int64 token 从偏移 192 开始占 32 字节。
         # 发送的是地址和长度；若消费者把 BF16 误写成 FP32，形状一样也会要求两倍字节并读取失败。
+        # 贯穿样本｜三个起点依次为 buf.ptr 加 0、3,047,424、3,048,416 字节。
+        # 这些是发送时的临时地址。训练端按键读取三个对象，无须知道发送端的地址。
         offset = 0
         for tensor in tensors:
             nbytes = buf.copy_from_tensor(tensor, offset=offset)
@@ -473,6 +481,8 @@ class EagleMooncakeStore(MooncakeHiddenStateStore):
         # complete metadata census before attempting either byte-transfer
         # path; this also gives GPUDirect the retry/fail-closed behavior that
         # previously existed only in the host-buffer fallback.
+        # 贯穿样本｜MooncakeDataset._load_from_mooncake 交来 K 和形状表，重建相同的三个键。
+        # 监督串 "28,96" 留在 TrainSample 中，无须等第四个 mask 键。下面走主机读取分支。
         self.wait_for_keys(keys)
 
         # 两条字节传输路径共享同一 keys/specs；GPU Direct 失败可以回退，不改变逻辑张量语义。
@@ -671,10 +681,15 @@ class EagleMooncakeStore(MooncakeHiddenStateStore):
 
             # ctypes 和 frombuffer 都不拥有原始网络缓冲；它们只是让 PyTorch 按 dtype 看见同一段内存。
             c_array = (ctypes.c_byte * buf_size).from_address(buf.ptr())
+            # 贯穿样本｜K_ids 的 992 字节按 int64 还原为 [1,124]。下标 32 的字节偏移为 256，
+            # 应仍读到 21396。两份 BF16 特征按各自形状还原，同一行仍对应 Great。
             host_tensor = torch.frombuffer(c_array, dtype=dtype, count=numel).reshape(shape)
 
             # frombuffer 只借用原生缓冲；目标为 CUDA 时这里的传输产生设备端存储。
             # 不要把 to(cpu) 想成必然复制：同设备转换可保留共享关系，因此 CPU 调用也要关注原生缓冲生命周期。
+            # 贯穿样本｜默认 prefetch_depth=2，训练端传入 CPU。这里通常仍是视图，下面只有
+            # input_ids_cpu 明确复制。每卡 1 条时 Dataset 也只浅拷贝字典，若原生缓冲在 collate 前
+            # 被复用，视图可能失效。单看 reshape 成功无法确认缓冲能存活到消费时。
             tensor_map[name] = host_tensor.to(device)
 
             if name == "input_ids":
@@ -710,6 +725,8 @@ class EagleMooncakeStore(MooncakeHiddenStateStore):
         if has_last_hidden_states:
             keys.append(f"{key}_lhs")
 
+        # 贯穿样本｜Dataset 读取后按 shapes 传入 has_last_hidden_states=True、has_target=False，
+        # 因此尝试删除 K_hs、K_ids、K_lhs。此时训练还没做反向，后续计算依赖已取回的本地数据。
         for attempt in range(1, 4):
             try:
                 results = self._store.batch_remove(keys, force=True)

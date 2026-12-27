@@ -318,6 +318,8 @@ class AsyncTrainingController:
 
         # 先打乱再局部长度分组：保留随机组顺序，同时让相邻 batch 的序列长度更接近。
         # 如果全局排序，训练前后见到的内容长度分布会系统变化；这里避免这种额外课程效应。
+        # 贯穿样本：第 0 轮用 seed=42 打乱，再每 32 条按长度降序排。local_000000 只是文件首行，
+        # 100 步各消费 2 条，未必轮到它。以下追踪假设取到了这条，按 data_id 找它。
         data = length_grouped_order(data, self._length_group_size)
 
         if skip > 0:
@@ -583,6 +585,8 @@ class AsyncTrainingController:
 
         # 出池和入各队列不是事务：这里失败时可能只有部分 rank 收到样本，池字节已扣减。
         # 锁外发送缩短池临界区，但没有自动回滚；True 仅在所有 put 正常返回后才成立。
+        # 贯穿样本：每次从结果池取 2 条，两个数据并行 rank 按顺序各收 1 条。因此即使教师一次
+        # 交回 4 条，也可拆成两次训练派发。队列传 TrainSample，训练端再凭 key 读对应张量。
         self._dispatch_to_queues(batch_results, self.train_queues)
 
         self._training_monitor.record(self.dispatch_batch_size)

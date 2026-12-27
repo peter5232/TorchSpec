@@ -545,6 +545,9 @@ class Trainer(abc.ABC):
                 _evt_opt_s = torch.cuda.Event(enable_timing=True)
                 _evt_opt_e = torch.cuda.Event(enable_timing=True)
                 _evt_opt_s.record()
+                # 贯穿样本｜两卡 REPLICATE，各一条、K=1。假设同一参数分量在本样本和另一条
+                # 样本上分别得到 0.06、-0.02，backward 同步后两卡都拿到 0.02。每卡已各自按
+                # 有效行数求均值，即使另一条只有 48 行，也不会按 96:48 加权。此处只更新一次。
                 grad_norm = self.optimizer.step()
                 _evt_opt_e.record()
                 step_metrics["_opt_events"] = (_evt_opt_s, _evt_opt_e)

@@ -149,6 +149,8 @@ class DataCollatorWithPadding:
         batch_loss_mask = torch.cat(
             [self.paddingtensor2D(self._get_loss_mask(item), max_length) for item in features]
         )
+        # 贯穿样本：本 rank 只有一条，仍从 [1,124] 右补到 [1,128]。attention_mask 在 [0:124] 为 1，
+        # loss_mask 在 [28:124] 为 1，最后 4 位二者都为 0。此时尚未做训练时的 token 移位。
         batch = {
             "input_ids": batch_input_ids,
             "attention_mask": batch_attention_mask,
@@ -292,6 +294,7 @@ def resolve_loss_mask(
     # packed分支只补两个0，不把媒体新增token造成的中间位置移动修复，所以多模态必须先删除旧packed。
     packed = data.get("packed_loss_mask")
     if packed is not None:
+        # 贯穿样本：训练端读回 local_000000 时，"28,96" 展开为 [124]，和 input_ids 等长。
         mask = unpack_loss_mask(packed)
         input_ids = data.get("input_ids")
         if input_ids is not None:
