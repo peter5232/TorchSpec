@@ -33,6 +33,7 @@ from torchspec.models.dflash import DFlashModel
 class DFlash2Model(DFlashModel):
     # 验证 selector 系数和逐层 attention 类型，滑窗层必须有正窗口。
     # 若未显式指定 is_causal，sliding 层因果而 full 层双向；每层选项与 draft 层数一一对应。
+    # DFlash2Trainer 选择此训练包装器，参数骨干必须是带 candidate_selector 的 DFlash2DraftModel；这里整理的是 mask 策略与目标权重。
     def __init__(self, *args, selector_loss_alpha: float = 1.0, **kwargs):
         super().__init__(*args, **kwargs)
         selector_loss_alpha = float(selector_loss_alpha)
@@ -87,15 +88,18 @@ class DFlash2Model(DFlashModel):
         self.sliding_window = self.layer_block_mask_options[0]["sliding_window"]
 
     # 返回首层策略，兼容只查询统一策略的调用者；混合层实际使用逐层接口。
+    # 用于兼容统一策略查询；实际 _draft_backbone 按层调用下面的方法，不能以首层字典概括混合层模型。
     def _block_mask_options(self) -> dict:
         return self.layer_block_mask_options[0]
 
     # 按 layer_id 取对应策略，避免 full 和 SWA 层共用错误的可见性。
+    # 父类 _draft_backbone 每层调用并按字典内容去重；返回的是已保存的字典引用，调用者应当只读。
     def _block_mask_options_for_layer(self, layer_id: int) -> dict:
         return self.layer_block_mask_options[layer_id]
 
     # 基础投影后先乘 output_multiplier，再按 softcap*tanh(logits/softcap) 限幅。
     # 这改变分布温度和极值，训练输出须与导出的推理配置保持一致。
+    # 父类 forward 动态分派到这里；返回 [B,N*K,V] 已标定 logits，主 CE 和 selector 的 unary 分数因此使用相同标尺。
     def _compute_logits(
         self,
         draft_hidden: torch.Tensor,
@@ -110,6 +114,7 @@ class DFlash2Model(DFlashModel):
 
     # 从第 1 槽起，用真实前驱 token 为候选打分，并强制把正确后继纳入 top-k 候选。
     # 监督权重遇到第一个无效槽就通过 cumprod 截断；返回 selector CE 的加权分子，不在这里单独求平均。
+    # 父类 forward 把其返回值加进总分子；score_candidates 强制加入正确词后，matches.argmax 才能作为候选槽标签。
     def _extra_training_loss(
         self,
         draft_hidden: torch.Tensor,

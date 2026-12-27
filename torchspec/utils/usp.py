@@ -13,6 +13,7 @@ import torch.nn.functional as F
 # 例如 S=10、SP=2、ttt=2，rank0 取 [0:7]，rank1 取 [5:10] 后补 2 行零。
 # 返回 token、attention/loss mask、两种特征和位置；补齐位置的 mask 标零。
 # mask 是否被后端使用必须沿调用链核对，USP attention 当前不会读取传入的 attention_mask。
+# Mooncake训练取数路径在得到完整样本时调用，再由Eagle3Trainer消费返回batch；预分片生产路径需使用相同坐标约定。
 def split_usp_batch(
     *,
     input_ids: torch.Tensor,
@@ -50,6 +51,8 @@ def split_usp_batch(
 
     # 按 axis 处理 [S,H] 或 [B,S,...]，先裁全局上限，再取当前片段，补到统一 local_len。
     # 返回 contiguous 张量及真实 valid_len，后者用于 attention mask，不把补零算成有效 token。
+    # 本闭包共享外层global_len/start/end/local_len，依次作用于token、mask和两类teacher特征。
+    # 同一时间窗是对齐前提；axis选择由上游张量rank决定，不能以补零掩盖来源字段原本长度不一致。
     def _slice_and_pad(tensor: torch.Tensor, axis: int, pad_value: int = 0):
         if tensor.dim() == 1:
             tensor = tensor.unsqueeze(0)

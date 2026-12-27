@@ -22,6 +22,8 @@ class OfflineSavingActor:
 
     # 打开已有输出目录，建立不贡献存储段、不启用 GPU direct 的 CPU 读取客户端。
     def __init__(self, output_dir, mooncake_config) -> None:
+        # materialize先在driver创建输出目录再构造此actor，要求该路径对actor节点可见；
+        # config副本关闭发送pool和GPU Direct，只保留从Mooncake下载的消费能力，不加载teacher或draft。
         self.dataset = OfflineDataset(output_dir)
         config = dataclasses.replace(
             mooncake_config,
@@ -36,6 +38,8 @@ class OfflineSavingActor:
 
     # 保存训练/评估两个队列句柄，后续按 split 选择正确数据流。
     def set_queues(self, train_queue, eval_queue) -> None:
+        # materialize传controller的第0组train/eval队列；这里只保存句柄，
+        # 不会启动后台拉取线程，真正消费由后续save_from_queue RPC逐次触发。
         self.queues = {"train": train_queue, "eval": eval_queue}
 
     # 精确取 count 条并保存，返回新增文件数（重复 ID 不重复记数）。
@@ -43,6 +47,8 @@ class OfflineSavingActor:
     # 成功 get 后无论写盘是否成功都在 finally 释放 Mooncake 临时张量。
     def save_from_queue(self, split: str, count: int = 1) -> int:
         """Save exactly ``count`` items and return the number newly written."""
+        # 拒绝条件是manifest存在而非pp_size>1；当前connector连PP=1也返回逐层manifest，
+        # 所以错误文本里“设vllm_pp_size=1”的建议并不能绕过此条件，单纯切PP不会让基键实体出现。
         written = 0
         for _ in range(count):
             sample = self.queues[split].get()
@@ -95,8 +101,12 @@ class OfflineSavingActor:
 
     # 报告磁盘索引中各 split 的总数，而非本次调用刚写入的数量。
     def counts(self) -> dict[str, int]:
+        # 返回去重后的manifest计数；save_from_queue返回的是本次新增数，
+        # materialize的processed则是本次已消费数，三者在续写重复ID时可能不同。
         return {split: self.dataset.count(split) for split in ("train", "eval")}
 
     # 关闭存储客户端，归还注册缓冲和相关资源。
     def close(self) -> None:
+        # 仅关闭本actor的store，数据文件由append每次同步打开/关闭；
+        # 此处不会清空队列或删除未消费的远端对象，生产者停机仍由materialize finally统一协调。
         self.store.close()

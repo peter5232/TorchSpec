@@ -29,6 +29,8 @@ _compiled_create_block_mask = None
 
 
 # 懒创建并缓存 dynamic=True 的 block-mask 编译器；当前主测量路径直接使用导入的 compile_friendly 包装。
+# 本地提供懒编译构造器缓存；当前_step实际调用生产compile_friendly_create_block_mask，并未调用这个helper。
+# 缓存函数对象只避免重复创建wrapper，不保证新形状不会触发新编译。
 def _compiled_builder():
     global _compiled_create_block_mask
     if _compiled_create_block_mask is None:
@@ -42,6 +44,7 @@ B16 = torch.bfloat16
 
 
 # 把锚点与 keep 捕获进闭包，生成供 FlexAttention 使用的逐位置可见性谓词。
+# _step为本次anchors创建闭包交给Flex BlockMask；捕获原文本位置而非按查询槽号当位置。
 def _mask_mod(anchors, keep, ctx_len, num_anchors):
     """BlockMask form of the anchored predicate, for the flex comparison only.
 
@@ -50,6 +53,8 @@ def _mask_mod(anchors, keep, ctx_len, num_anchors):
     """
 
     # 上下文只看锚点及其之前，追加链只看属于同一锚点的列，再与有效锚点 mask 相交。
+    # create_block_mask以张量索引调用这个谓词；例如ctx_len=8,N=2,q=1,anchor=4，可见上下文0..4及后缀9、11等同槽键。
+    # keep=False屏蔽整个查询；h未参与条件，因此各attention头共享同一可见性。
     def mask_mod(b, h, q_idx, kv_idx):
         anchor = anchors[b, q_idx]
         context = (kv_idx < ctx_len) & (kv_idx <= anchor)
@@ -60,6 +65,8 @@ def _mask_mod(anchors, keep, ctx_len, num_anchors):
 
 
 # 每个展开深度调用一次 attention；SDPA 路径用布尔矩阵，Flex 路径把同一可见性转成 BlockMask。
+# measure的run闭包每层调用；遍历预先构造的不同展开深度KV，分别测稠密bool mask或BlockMask加attention。
+# 输出没有参与loss/backward，不能把这里的耗时当完整draft训练步；GQA让多Q头共享较少KV头。
 def _step(kind, anchors, keep, seq, num_anchors, query, cache, device):
     """One TTT unroll: an attention call per depth over a KV cache that grows by num_anchors."""
     mask_mod = _mask_mod(anchors, keep, seq, num_anchors)
@@ -76,6 +83,8 @@ def _step(kind, anchors, keep, seq, num_anchors, query, cache, device):
 
 
 # 所有 S 个位置都是 query，按深度扩大 KV，并用 EAGLE3 block mask 表达历史展开位置。
+# measure把它作为全序列TTT基线，也用于多层锚点模式的额外上下文工作；depth是展开轮数，不是Transformer层号。
+# 每轮用key真实长度建eagle3_block_mask，Q始终长seq；没有锚点抽样带来的查询缩减。
 def _dense_step(seq, query, cache, device):
     """Dense TTT attention: every position is a query, KV grows by seq each depth."""
     from torchspec.models.ops.flex_attention import eagle3_block_mask
@@ -90,6 +99,8 @@ def _dense_step(seq, query, cache, device):
 
 
 # 创建给定长度和头维度的随机 Q/K/V，预热后同步计时多次前向；返回平均毫秒及 allocated 峰值十进制 GB。
+# main子进程为一种策略调用；先分配随机Q/K/V，再warmup，计时区只包含run重复执行与其mask构造。
+# 峰值统计重置并不释放预分配cache，因此返回峰值包含仍存活输入；除1e9为十进制GB，与其他脚本GiB不同。
 def measure(kind, seq, num_anchors, device, reps, warmup, layers=1):
     # 全位置路径 Q=[1,heads,S,D]，每深度 KV 增长 S；锚点路径 Q 长度为 A，KV 每步只增长 A。
     if kind == "dense-ttt":
@@ -121,6 +132,8 @@ def measure(kind, seq, num_anchors, device, reps, warmup, layers=1):
         dense_kv = cache[0]
 
         # 重复指定层数的锚点展开；多层时先加入稠密上下文计算，以反映后层需要前层全位置输出的额外工作。
+        # 闭包复用已分配的随机张量；layers>1时每层先加一次dense上下文计算，再做所有锚点展开，仅模拟计算组合。
+        # 它不把上一层输出传入下一层，不是一个可训练的真实多层模型forward。
         def run():
             for _ in range(layers):
                 if layers > 1:
@@ -145,6 +158,8 @@ KINDS = ["dense-ttt", "sdpa", "flex+blockmask"]
 
 
 # 解析序列、锚点、深度与 MLA 维度；单策略直接跑，默认逐策略开子进程再收集 RESULT 行比较。
+# 父进程为各策略启动独立Python子进程，降低编译缓存互相预热的影响；子进程输出RESULT行再汇总。
+# 当前subprocess没有check=True，也不把stderr错误上抛；失败或非法anchors组合可能只表现为n/a，需查看子进程状态。
 def main():
     global DEPTHS, KV_HEADS, QK_DIM, V_DIM
     parser = argparse.ArgumentParser(description=__doc__)

@@ -42,6 +42,7 @@ _VALID_DFLASH_LOSS_OBJECTIVES = {"decay", "dpace"}
 
 # 先用 (1-alpha)*confidence+alpha 平滑置信度，再算前缀连乘的反向累加，整个权重不反传。
 # 例如平滑值 [0.8,0.5] 的前缀为 [0.8,0.4]，位置权重为 [1.2,0.4]，强调早期正确性。
+# DFlashModel.forward 以正确标签的 exp(-CE) 调用；结果只改变各槽梯度权重，不把当前置信度自身变成可反传的优化捷径。
 def _dpace_position_weights(confidences: torch.Tensor, alpha: float) -> torch.Tensor:
     """Compute detached D-PACE weights from per-position draft confidences."""
     if not 0.0 <= alpha <= 1.0:
@@ -63,6 +64,7 @@ def _dpace_position_weights(confidences: torch.Tensor, alpha: float) -> torch.Te
 
 # 返回 FlexAttention 谓词，KV 是 context 后接所有 draft 块，Q 只含 draft 块。
 # 上下文严格早于 anchor；块内可双向或因果并可叠加滑窗，块间始终不可见。
+# 由 _draft_backbone 为本批锚点创建，再交 compile_friendly_create_block_mask；闭包捕获本批坐标，不能按形状跨批复用。
 def _create_dflash_mask_mod(
     anchor_positions: torch.Tensor,
     block_keep_mask: torch.Tensor,
@@ -86,6 +88,7 @@ def _create_dflash_mask_mod(
 
     # 整数除法求块号、取余求块内偏移，再用原始 anchor 坐标做滑窗判断。
     # 例如 context 长 8、块长 3，Q=4 属第二块，只能看 draft KV=11..13。
+    # FlexAttention 的 mask builder 按 b/h/q/kv 求值；h 不参与谓词，因此所有头共享块隔离，返回允许访问的布尔值。
     def dflash_mask_mod(b, h, q_idx, kv_idx):
         q_block_id = q_idx // block_size
         anchor_pos = anchor_positions[b, q_block_id]
@@ -132,6 +135,7 @@ class DFlashModel(nn.Module):
     """
 
     # 校验 decay/dpace 目标和 alpha 范围，保存锚点形状及 CE/L1 系数；参数层由 draft_model 提供。
+    # DFlashTrainer 构造此训练层，DSpark/DFlash2 的构造器也经 super 进入；采样与块骨干共用，监督标签约定由各自 forward 决定。
     def __init__(
         self,
         draft_model,
@@ -163,11 +167,13 @@ class DFlashModel(nn.Module):
         self.l1_loss_alpha = float(l1_loss_alpha)
 
     # 仅 L1 蒸馏启用时才要求教师末层状态；纯硬标签 CE 可省掉这份传输与存储。
+    # DFlashTrainer 同时用该属性决定是否加载 verifier norm、是否传末层状态，forward 再按同一条件计算 L1，避免只改其中一处。
     @property
     def uses_target_hidden_states(self) -> bool:
         return self.l1_loss_alpha > 0
 
     # 使用共享采样器生成固定 num_anchors 个槽，块长决定候选尾界，空余槽由 keep_mask 屏蔽。
+    # _draft_backbone 在构造噪声前调用；返回位置和 keep 必须成对传播，占位位置 0 本身不表示该块有效。
     def _sample_anchor_positions(
         self,
         seq_len: int,
@@ -180,6 +186,7 @@ class DFlashModel(nn.Module):
 
     # 上下文位置为 0..S-1；每个 draft 块的位置为 anchor+[0..K-1]。
     # 展平后的内存顺序不是 RoPE 位置，例如 anchors=[2,7]、K=3 对应 [2,3,4,7,8,9]。
+    # _draft_backbone 将两份坐标分别交 draft/context 的 RoPE；本函数不生成注意力 mask，坐标重叠不代表两块互相可见。
     def _create_position_ids(
         self, anchor_positions: torch.Tensor, seq_len: int
     ) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -198,6 +205,7 @@ class DFlashModel(nn.Module):
 
     # 构建 [B,N*K] 的 MASK token，只把有效块起点替换成真实 anchor token，再查 embedding。
     # clamp 仅保证 gather 不越界；块是否合法仍由 keep_mask 决定，不能把钳制后的尾 token 当监督。
+    # _draft_backbone 把结果作为 noise_embedding 传入参数模型；后者优先使用它而不再查表，输出仍保留 embedding 的梯度关系。
     def _create_noise_embed(
         self,
         input_ids: torch.Tensor,
@@ -236,10 +244,12 @@ class DFlashModel(nn.Module):
         return self.draft_model.embed_tokens(noise_ids)
 
     # 基类使用空选项，即块内非因果、无滑窗；变体通过这个扩展点改变策略。
+    # _block_mask_options_for_layer 的默认实现读取此扩展点；空字典采用 _create_dflash_mask_mod 的双向块内规则。
     def _block_mask_options(self) -> dict:
         return {}
 
     # 基类每层复用同一策略；保留 layer_id 接口让 DFlash2 能按层配置 full/SWA。
+    # _draft_backbone 用返回字典生成本次策略缓存键；DFlash2 覆盖此方法后，同一 forward 可按层拿到不同 mask。
     def _block_mask_options_for_layer(self, layer_id: int) -> dict:
         """Return the attention-mask options for one draft layer.
 
@@ -252,6 +262,7 @@ class DFlashModel(nn.Module):
         return self._block_mask_options()
 
     # 优先使用 draft 自带输出头，否则用外部教师权重做 F.linear，输出 [B,N*K,V]。
+    # forward 在最终归一化 hidden 后调用；DFlash2 在此基础上标定 logits，DSpark.forward 则直接使用外部教师 head。
     def _compute_logits(
         self,
         draft_hidden: torch.Tensor,
@@ -262,6 +273,7 @@ class DFlashModel(nn.Module):
         return F.linear(draft_hidden, lm_head_weight)
 
     # 基类没有附加目标，返回同设备标量零和空指标；DFlash2 在此接 selector 的分子。
+    # forward 在主目标分子形成后调用；返回第二项供 trainer 汇总日志，零标量与 logits 同设备，保持基类返回契约。
     def _extra_training_loss(
         self,
         draft_hidden: torch.Tensor,
@@ -273,6 +285,7 @@ class DFlashModel(nn.Module):
 
     # 串联教师特征融合、锚点采样、噪声 embedding、位置和逐层 BlockMask，再执行 draft。
     # 相同 mask 策略在一次调用内共享；CUDA 才构建 mask，非 CUDA 的无 mask fallback 不是同等块隔离语义。
+    # DFlash/DSpark 两个 forward 共用此方法，DFlash2 通过继承使用；返回锚点原坐标，loss 尾部据此各自生成同位或下一位标签。
     def _draft_backbone(
         self,
         input_ids: torch.Tensor,
@@ -371,6 +384,7 @@ class DFlashModel(nn.Module):
     # 槽 k 的标签是 input_ids[anchor+k]，排除 k=0，边界/监督掩码与目标权重分别处理。
     # CE/L1 先逐 token 求值，再返回 numerator 和 detach 的 denominator，供 trainer 跨 rank/累积窗口归一化。
     # 准确率及逐位置 CE 使用未加 decay 的监督 mask，不能直接把它们当作加权优化目标。
+    # 由 DFlashTrainer._forward 经包装模型调用；返回 loss_terms 才是跨 micro-batch 合并的依据，逐位置均值仅供监控。
     def forward(
         self,
         input_ids: torch.Tensor,

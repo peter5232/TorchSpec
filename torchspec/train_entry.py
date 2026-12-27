@@ -73,12 +73,16 @@ class _InitTimer:
     """Lightweight segmented timer for initialization phases."""
 
     # 记录总起点；已完成阶段和仍在运行的异步阶段分开保存，避免把尚未完成的工作计入报告。
+    # train_async_no_generation 创建一个计时器贯穿装配过程；time.time 是主机墙钟，未在此同步 CUDA。
+    # 因此这里观察的是启动流程时间，不是精确 GPU kernel 执行时间。
     def __init__(self) -> None:
         self._t0 = time.time()
         self._phases: list[_Phase] = []
         self._pending: dict[str, float] = {}
 
     # 给同步代码块包一层计时上下文；yield 期间运行调用者的代码，之后记录阶段耗时。
+    # 用于控制器创建、配置解析、资源分配等同步入口段；contextmanager 驱动此生成器在 with 前后各运行一次。
+    # 若块内只提交异步 RPC，这一段只包含提交耗时，实际等待要看 begin_async/wait。
     @contextmanager
     def phase(self, name: str) -> Generator[None, None, None]:
         """Time a synchronous phase."""
@@ -89,12 +93,16 @@ class _InitTimer:
         self._phases.append(_Phase(name, time.time() - start, is_async=False, blocked=0.0))
 
     # 在提交远程任务附近记录时间，不等待结果；同名阶段的起点会被更新。
+    # 调用者必须在提交操作附近调用，并在稍后用同名 wait 配对；此方法本身不持有 refs 或启动任务。
+    # _pending 记录时间而非 Ray 状态，同名重复登记会覆盖上次起点。
     def begin_async(self, name: str) -> None:
         """Mark the start of an async operation (e.g., ray.remote dispatch)."""
         self._pending[name] = time.time()
 
     # 等待 refs 的实际结果，并返回 ray.get 原样返回的值。
     # 例如任务共运行 10 秒，主进程在第 8 秒才来等待：total≈10 秒，blocked≈2 秒。
+    # 数据集加载和 actor 初始化都经此方法汇合；ray.get 失败时不会 pop 起点或记录成功阶段。
+    # 传列表则返回列表，单个 ref 则返回单值，结果协议完全沿用 Ray。
     def wait(self, name: str, refs) -> Any:
         """Wrap ray.get for async phases. Returns the result."""
         if name not in self._pending:
@@ -109,6 +117,8 @@ class _InitTimer:
         return result
 
     # 打印各阶段的总耗时和等待耗时，帮助区分模型加载本身慢与主进程被依赖阻塞。
+    # 装配结束、run_training_loop 开始前调用；只打印已完成阶段，未 wait 的异步项不进入逐项列表。
+    # Total 从构造时算起，含各段间的 Python 工作，所以它既不是阶段求和，也不是纯阻塞时间。
     def log_summary(self) -> None:
         total = time.time() - self._t0
         lines = ["Initialization timing:"]
@@ -123,6 +133,8 @@ class _InitTimer:
 # 将 YAML 和 CLI 覆盖项合成结构化配置，再转为历史调用接口使用的扁平 args。
 # 这里还派生并行规模和 batch 大小；offline 模式会补有限样本池，避免从磁盘过量灌入内存。
 # --print-config-only 在创建训练进程前退出，可先用它核对参数最终值。
+# 模块 __main__ 的第一步；返回 args 交给 train_async_no_generation，Unknown CLI 项当 OmegaConf dotlist 处理。
+# offline 样本池上限是入口派生值，用于限制暂存压力，不会改变磁盘记录总条数。
 def parse_config():
     """Parse YAML config and convert to flat args.
 
@@ -189,6 +201,8 @@ def parse_config():
 
 # decode 训练若启用投机算法却没有草稿权重路径，先从训练组导出初始草稿供引擎加载。
 # 该操作可能涉及所有训练 rank 的参数聚合，不能理解为任意时刻单进程保存一个 state_dict。
+# 在训练 actor async_init 提交后、推理引擎创建前调用；导出得到的路径回写 args，再被推理侧配置读取。
+# 这只建立初始可加载草稿，后续在线同步仍依赖 decode weight_sync 的独立流程。
 def _maybe_create_scratch_draft(args, train_group):
     """Auto-create scratch draft checkpoint for inference engine if not provided."""
     if (
@@ -208,6 +222,8 @@ def _maybe_create_scratch_draft(args, train_group):
 # 普通路径：global_batch = micro_batch × DP × accumulation；例如 2×4×3=24。
 # USP 路径中一个序列由 SP 个进程共同处理，所以 DP=world_size/SP，
 # per_dp_rank_batch_size 固定为 1，不能把同一序列在 SP rank 上的副本重复计为新样本。
+# parse_config 调用并原地补 args；controller 用 per_dp_rank_batch_size 分发，步数计算用 global_batch_size。
+# 虽然旧 docstring 提到 dispatch_batch_size，本实现没有设置那个字段；不要依赖未出现的赋值。
 def _resolve_batch_size(args):
     """Derive dp_size, per_dp_rank_batch_size, dispatch_batch_size, and global_batch_size."""
     # 这一处是 batch 推导函数内部的总进程数；例如两节点各 4 卡得到 world_size=8。
@@ -248,6 +264,8 @@ def _resolve_batch_size(args):
 
 # 在分配 GPU 前拒绝尚未支持的组合：当前 USP 仅允许 sgl、REPLICATE、micro_batch=1。
 # 这些是当前实现边界，不是序列并行在理论上必须具备的限制。
+# 紧跟 _resolve_batch_size，使用刚推导的 sp_size 做兼容性校验；不创建通信组或划分张量。
+# 例如 ulysses=2、ring=2 表示 SP=4，仍须另满足 sgl、REPLICATE、micro=1 的当前实现要求。
 def _validate_usp_args(args) -> None:
     if getattr(args, "attention_backend", None) != "usp":
         return
@@ -278,6 +296,8 @@ def _validate_usp_args(args) -> None:
 
 
 # 优先读取明确提供的草稿配置，否则从目标模型结构派生配置；返回配置对象而非模型权重。
+# 由装配函数调用一次，并挂到 args.draft_model_config_obj 供训练初始化和 Mooncake 层数估算复用。
+# 显式文件由 AutoDraftModelConfig 分派架构；无文件时 generate_draft_model_config 从 teacher 生成结构，未加载 draft 参数。
 def _get_draft_model_config(args):
     """Resolve draft model config from args or auto-generate from target model."""
 
@@ -295,6 +315,8 @@ def _get_draft_model_config(args):
 # 检查 DFlash 系列所需的后端、block 大小、监督 token 数和目标层选择。
 # 至少 2×block_size 个监督 token 是该入口的校验条件；DFlash2 还要求两处配置严格一致，
 # 否则采集的特征层数或预测块几何与草稿网络期待的形状不同。
+# 调用发生在数据集加载 RPC 前；它会回写采集层列表，随后引擎用这些层生成训练所需特征。
+# DFlash2/DSpark 都继承 DFlashConfig，须先识别具体子类；只对 DFlash2 加强的等值校验不能推广到所有子类。
 def _validate_and_configure_dflash(args, draft_model_config) -> None:
     """Validate DFlash-specific config and auto-set aux layer IDs.
 
@@ -364,6 +386,9 @@ def _validate_and_configure_dflash(args, draft_model_config) -> None:
 # 数据集大小决定训练步数，词表映射需要 tokenized 数据，因此这些依赖必须在模型开训前完成。
 # 名字保留了历史用法，实际也支持 train_with_decode；offline 则回放已采集的 teacher 特征。
 # 控制器持有数据集，主进程只拿大小和句柄，避免把整个数据集反复经 Ray 对象存储传输。
+# 完整调用链为配置→控制器/数据→资源与存储→训练和推理 actor→队列连接→run_training_loop。
+# 主进程传的是参数、句柄和元信息；teacher 特征通过 Mooncake 搬运，避免把每批大张量都塞进控制 RPC。
+# 各阶段初始化失败会直接传播；此装配函数没有覆盖整个过程的 finally，不能据正常路径推断任意异常都自动清理全部资源。
 def train_async_no_generation(args):
     """Entry point for Eagle3 asynchronous training.
 

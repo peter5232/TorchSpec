@@ -44,10 +44,14 @@ class ChatTemplate(BaseModel):
 class TemplateRegistry:
     # 初始化空模板字典，随后本文件逐项注册内置模板。
     def __init__(self):
+        # 模块加载后通过下方register填充同一个TEMPLATE_REGISTRY；
+        # 构造器本身不导入tokenizer，也不选择当前训练将使用哪个模板。
         self.templates = {}
 
     # 默认禁止同名模板重复注册，override=True 才允许明确替换。
     def register(self, name: str, template: ChatTemplate, override: bool = False):
+        # 存入的是ChatTemplate实例而非类，与RendererRegistry存类的契约不同；
+        # 覆盖只改未来查询结果，已经构造的parser仍可能持有旧实例引用。
         assert override or name not in self.templates, (
             f"Chat template for the model type {name} has already been registered"
         )
@@ -56,10 +60,14 @@ class TemplateRegistry:
     # 获取模板对象供 parser 使用；不存在名称直接失败。
     def get(self, name: str) -> ChatTemplate:
         # 返回注册对象本身而非副本；就地改它会影响之后创建的 parser，但不会自动更新磁盘缓存 key。
+        # dataset worker与build_eagle3_dataset按配置名查询；
+        # 不检查这个模板是否匹配当前tokenizer，分隔符和实际编码的一致性仍由配置/测试保证。
         return self.templates[name]
 
     # 返回已注册名称，用于输入校验及错误提示。
     def get_all_template_names(self) -> List[str]:
+        # build_eagle3_dataset用它验证配置；返回独立名称列表，不暴露内部字典，
+        # 名称存在只证明注册过，不证明该parser所需的可选字段都非None。
         return list(self.templates.keys())
 
 

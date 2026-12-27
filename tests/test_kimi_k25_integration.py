@@ -19,6 +19,7 @@ from torchspec.data.utils import (
 
 @pytest.fixture
 def kimi_template():
+    # 预处理和直接 parser 共用注册模板，便于把差异限定在批处理/压缩 mask 管线。
     return TEMPLATE_REGISTRY.get("kimi-k25-vlm")
 
 
@@ -107,6 +108,7 @@ class MockKimiTokenizer:
     """Mock tokenizer for testing without real model."""
 
     def __init__(self):
+        # 普通片段编号从 1000 起，和 100 起的控制符分开；每个 fixture 新建词表避免用例间动态编号泄漏。
         self.pad_token_id = 0
         self.unk_token_id = 0
         self._vocab = {}
@@ -134,12 +136,14 @@ class MockKimiTokenizer:
             self._vocab[tok] = i + 100
 
     def _get_token_id(self, token: str) -> int:
+        # 首次遇到片段才递增编号；decode 反查同一实例词表，所以跨实例 ID 不保证同义。
         if token not in self._vocab:
             self._vocab[token] = self._next_id
             self._next_id += 1
         return self._vocab[token]
 
     def encode(self, text: str, add_special_tokens: bool = True) -> list:
+        # 优先匹配最长已知词表项，再扫描到空白或尖括号；这能保留控制符，但不是模型的 BPE 分词。
         tokens = []
         i = 0
         while i < len(text):
@@ -161,6 +165,7 @@ class MockKimiTokenizer:
     def __call__(
         self, text, max_length=None, truncation=False, return_tensors=None, add_special_tokens=True
     ):
+        # 模拟 tokenizer 的 batch 维 [1,T]；只有 truncation 且 max_length 为真才裁剪，未实现 padding。
         tokens = self.encode(text, add_special_tokens)
         if truncation and max_length and len(tokens) > max_length:
             tokens = tokens[:max_length]
@@ -176,12 +181,14 @@ class MockKimiTokenizer:
         return result
 
     def decode(self, token_ids: list) -> str:
+        # 按原片段无分隔拼回，未知 ID 显示方括号；往返依赖同一词表，不等于真实 tokenizer 的文本归一化。
         id_to_token = {v: k for k, v in self._vocab.items()}
         return "".join(id_to_token.get(tid, f"[{tid}]") for tid in token_ids)
 
 
 @pytest.fixture
 def mock_tokenizer():
+    # 词表会被 encode 修改，每例独立实例保证测试顺序不影响 token 编号。
     return MockKimiTokenizer()
 
 
@@ -190,6 +197,7 @@ class TestEndToEndParsing:
     """End-to-end parsing tests."""
 
     def test_converted_data_to_parser(self, mock_tokenizer, kimi_template, sample_converted_data):
+        # 转换器风格的图文列表直接交真实Kimi parse；检查ID/mask等长且非零监督，再反解确认媒体符、think和猫答案保留，未运行图像处理器。
         """Test parsing converted data with KimiK25Parser."""
         parser = KimiK25Parser(mock_tokenizer, kimi_template)
 
@@ -234,6 +242,7 @@ class TestPreprocessConversationsIntegration:
 
     def test_preprocess_single_sample(self, mock_tokenizer, kimi_template, sample_converted_data):
         """Test preprocess_conversations with single sample."""
+        # 序列化压缩 mask 先解字符串再解游程；例如 3,2,1 表示三个 0、两个 1、一个 0，总长度 6。
         result = preprocess_conversations(
             mock_tokenizer,
             [sample_converted_data["conversations"]],
@@ -254,6 +263,7 @@ class TestPreprocessConversationsIntegration:
     def test_preprocess_batch(
         self, mock_tokenizer, kimi_template, sample_converted_data, sample_multi_turn_data
     ):
+        # 把单轮和三轮两个不同结构样本一起交preprocess_conversations，要求两份ID和压缩mask；只保护样本数对应，未比较逐token内容。
         """Test preprocess_conversations with batch of samples."""
         conversations = [
             sample_converted_data["conversations"],
@@ -273,6 +283,7 @@ class TestPreprocessConversationsIntegration:
 
     def test_preprocess_to_collator(self, mock_tokenizer, kimi_template, sample_converted_data):
         """Test full flow: preprocess -> collator."""
+        # 该链路仅一条样本，字段存在不能证明不同 T 的批次正确右补零；也没有经过真实视觉 token 展开。
         result = preprocess_conversations(
             mock_tokenizer,
             [sample_converted_data["conversations"]],
@@ -305,6 +316,7 @@ class TestReturnFormattedText:
     """Tests for return_formatted_text and add_generation_prompt parameters."""
 
     def test_return_formatted_text(self, mock_tokenizer, kimi_template, sample_converted_data):
+        # 显式开启调试文本返回，检查一条字符串及助手头，保护预处理将渲染结果随token产物一起返回的接口。
         result = preprocess_conversations(
             mock_tokenizer,
             [sample_converted_data["conversations"]],
@@ -322,6 +334,7 @@ class TestReturnFormattedText:
     def test_no_formatted_text_by_default(
         self, mock_tokenizer, kimi_template, sample_converted_data
     ):
+        # 省略return_formatted_text时结果不得含该字段，避免普通训练缓存默认携带额外长文本。
         result = preprocess_conversations(
             mock_tokenizer,
             [sample_converted_data["conversations"]],
@@ -335,6 +348,7 @@ class TestReturnFormattedText:
     def test_formatted_text_batch_alignment(
         self, mock_tokenizer, kimi_template, sample_converted_data, sample_multi_turn_data
     ):
+        # 以不同轮数的两样本开启文本返回，检查文本列表与ID列表长度相等；这是数量对齐，不验证逐项次序或反解相等。
         conversations = [
             sample_converted_data["conversations"],
             sample_multi_turn_data["conversations"],
@@ -358,6 +372,7 @@ class TestJsonlFileIntegration:
 
     def test_read_and_parse_jsonl(self, mock_tokenizer, kimi_template, sample_converted_data):
         """Test reading converted JSONL and parsing."""
+        # delete=False 让重新打开文件可用；finally 在解析或断言失败时仍删掉临时文件。
         with tempfile.NamedTemporaryFile(mode="w", suffix=".jsonl", delete=False) as f:
             f.write(json.dumps(sample_converted_data) + "\n")
             temp_path = f.name
@@ -377,6 +392,7 @@ class TestJsonlFileIntegration:
     def test_batch_jsonl_processing(
         self, mock_tokenizer, kimi_template, sample_converted_data, sample_multi_turn_data
     ):
+        # 真实临时JSONL写两行后逐行读conversations并批量预处理，要求两份ID；finally清文件，分词仍用替身而非远端模型。
         """Test batch processing multiple JSONL lines."""
         with tempfile.NamedTemporaryFile(mode="w", suffix=".jsonl", delete=False) as f:
             f.write(json.dumps(sample_converted_data) + "\n")
@@ -420,6 +436,7 @@ class TestRealTokenizerIntegration:
     def test_full_pipeline_real_tokenizer(
         self, real_tokenizer, kimi_template, sample_converted_data
     ):
+        # 用可加载的真实Kimi tokenizer串起生产预处理，反解检查角色/媒体/think控制符；未加载模型权重，也不证明真实视觉展开后的mask正确。
         """Test full pipeline with real tokenizer."""
         result = preprocess_conversations(
             real_tokenizer,
@@ -441,6 +458,7 @@ class TestRealTokenizerIntegration:
 
     def test_media_tokens_present(self, real_tokenizer, kimi_template, sample_converted_data):
         """Verify media tokens are properly encoded."""
+        # 成员关系只证明控制符 ID 出现，不校验媒体块的完整次序、图像 patch 数量或视觉编码器输出。
         parser = KimiK25Parser(real_tokenizer, kimi_template)
         input_ids, loss_mask = parser.parse(sample_converted_data["conversations"], max_length=2048)
 

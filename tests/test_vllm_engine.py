@@ -37,6 +37,7 @@ import torch
 @pytest.fixture(autouse=True)
 def _stub_mooncake_extension(monkeypatch):
     """Keep these unit tests independent of the native Mooncake extension."""
+    # 只替换原生扩展导入，不提供真实对象存储；后续 connector 单测只验证 Python 层契约。
     mooncake_module = types.ModuleType("mooncake")
     store_module = types.ModuleType("mooncake.store")
     store_module.MooncakeDistributedStore = MagicMock
@@ -52,6 +53,7 @@ def _stub_mooncake_extension(monkeypatch):
 
 def _import_connector_utils():
     """Import MooncakeHiddenStatesConnector utilities."""
+    # 在调用时导入让缺少推理依赖可 skip；成功导入不代表原生 Mooncake 可用。
     try:
         from torchspec.inference.engine.mooncake_hidden_states_connector import (
             _sanitize_mooncake_key,
@@ -72,21 +74,25 @@ class TestSanitizeMooncakeKey:
     """Unit tests for _sanitize_mooncake_key pure function."""
 
     def test_alphanumeric_unchanged(self):
+        # 已经由字母、数字、下划线组成的请求键应原样保留，避免 producer 和 consumer 对合法键采用不同拼写。
         _sanitize = _import_connector_utils()
         assert _sanitize("req_abc_123") == "req_abc_123"
 
     def test_special_chars_replaced(self):
+        # 分别覆盖 @/#、点、冒号/竖线，期望逐字符替成下划线；不测试不同原键净化后发生碰撞的情况。
         _sanitize = _import_connector_utils()
         assert _sanitize("req@abc#123") == "req_abc_123"
         assert _sanitize("req.id.name") == "req_id_name"
         assert _sanitize("req:name|value") == "req_name_value"
 
     def test_leading_digit_prefixed(self):
+        # 前缀 k 加在原数字前且不丢原字符，使 123_req 变成 k123_req 而不是截去首位。
         _sanitize = _import_connector_utils()
         assert _sanitize("123_req") == "k123_req"
         assert _sanitize("1abc") == "k1abc"
 
     def test_empty_string(self):
+        # 空输入保持空串；净化函数不负责生成唯一请求 ID，上层仍须保证业务键可用。
         _sanitize = _import_connector_utils()
         assert _sanitize("") == ""
 
@@ -128,6 +134,7 @@ def test_connector_assigns_each_layer_to_one_pp_rank(monkeypatch, pp_rank, expec
 # 给 RequestOutput 替身设置请求 ID、token 列表及 kv_transfer_params，模拟引擎只返回描述信息而非张量本体。
 def _make_mock_output(request_id: str, prompt_token_ids: list[int], kv_transfer_params=None):
     """Create a mock vLLM RequestOutput with kv_transfer_params."""
+    # 构造 vLLM RequestOutput 的最小可观察字段，传输元数据由测试预先赋值，并非 connector 真正发布产生。
     out = MagicMock()
     out.request_id = request_id
     out.prompt_token_ids = prompt_token_ids
@@ -141,6 +148,7 @@ def _build_engine_with_mock_vllm():
 
     Returns (engine, mock_llm) so tests can inspect generate calls.
     """
+    # 绕过 __init__/init 直接注入 LLM；没有模型、worker 或分布式组，重点是 generate 的参数与响应变换。
     try:
         from torchspec.inference.engine.vllm_engine import VllmEngine
     except ImportError as e:
@@ -368,6 +376,7 @@ class TestGenerateWithExtractHiddenStates:
 # 检查主节点调用 engine core shutdown；follower 交给 executor 清理并 join 线程；GPU 和子进程均未启动。
 class TestVllmEngineShutdown:
     def test_shutdown_uses_engine_core_when_available(self, monkeypatch):
+        # 注入 LLM→llm_engine→engine_core 层次，要求调用真正拥有 worker 的 core.shutdown，再清空包装器引用。
         try:
             from torchspec.inference.engine.vllm_engine import VllmEngine
         except ImportError as e:
@@ -396,6 +405,7 @@ class TestVllmEngineShutdown:
 
     def test_shutdown_tears_down_headless_follower(self, monkeypatch):
         """A follower has no LLM, so only the executor teardown frees its workers."""
+        # follower 没有 LLM，但仍拥有 executor 和监控线程；关闭二者并清引用后 health_check 才转为 False。
         try:
             from torchspec.inference.engine.vllm_engine import VllmEngine
         except ImportError as e:
@@ -430,6 +440,7 @@ class TestConnectorFailClosed:
 
     @staticmethod
     def _connector():
+        # 只填校验路径需要的字段，不具备完整 connector 状态；不能用它运行 cache 发布。
         try:
             from torchspec.inference.engine.mooncake_hidden_states_connector import (
                 MooncakeHiddenStatesConnector,
@@ -448,6 +459,7 @@ class TestConnectorFailClosed:
     def test_missing_master_is_rejected_at_construction(self, monkeypatch):
         """Raising here is a clean startup failure; raising from save_kv_layer
         strands the other pipeline stages until an RPC timeout."""
+        # 先删去两个可提供 master 地址的环境项，直接调用前置检查，要求启动阶段就报明确缺配置错误。
         monkeypatch.delenv("MOONCAKE_MASTER_SERVER", raising=False)
         monkeypatch.delenv("MOONCAKE_MASTER_HOST", raising=False)
         connector = self._connector()
@@ -456,6 +468,7 @@ class TestConnectorFailClosed:
             connector._check_mooncake_env()
 
     def test_non_writer_tp_rank_skips_without_raising(self, monkeypatch):
+        # TP rank 1 不承担写入，缺 master 环境也应返回 False 跳过 store；不能让所有 TP rank 重复发布同层对象。
         monkeypatch.delenv("MOONCAKE_MASTER_SERVER", raising=False)
         monkeypatch.delenv("MOONCAKE_MASTER_HOST", raising=False)
         connector = self._connector()
@@ -464,6 +477,7 @@ class TestConnectorFailClosed:
         assert connector._ensure_mooncake_store() is False
 
     def test_final_aux_layer_must_be_the_post_last_layer_slot(self):
+        # 36 层模型的捕获末槽必须为 36；[2,18,33] 虽有中间层却不能生成最终 last_hidden_states。
         connector = self._connector()
         connector._layer_ids = [2, 18, 33]
         connector._num_target_layers = 36
@@ -484,6 +498,7 @@ class TestConnectorFailClosed:
     def test_non_ascending_aux_layer_ids_rejected(self, layer_ids):
         """PP=1 concatenates in capture order and PP in manifest order, so a
         non-ascending list would train on a pipeline-size-dependent layout."""
+        # 乱序 [18,2,33,36] 和重复 [2,2,33,36] 都拒绝，确保各拓扑按同一严格递增顺序解释拼接列。
         connector = self._connector()
         connector._layer_ids = layer_ids
         connector._num_target_layers = 36
@@ -492,6 +507,7 @@ class TestConnectorFailClosed:
             connector._check_layer_layout()
 
     def test_empty_aux_layer_ids_rejected(self):
+        # 空列表无法指定末层，也无法确定训练特征宽度；要求先以 non-empty 错误失败而非后续索引异常。
         connector = self._connector()
         connector._layer_ids = []
         connector._num_target_layers = 36
@@ -507,24 +523,29 @@ class TestPerStageCaptureGate:
 
     @staticmethod
     def _check(pp_size, architectures):
+        # 直接调用静态能力门禁，验证配置架构的白名单；没有执行各 stage 的隐藏状态 hook。
         from torchspec.inference.engine.vllm_engine import VllmEngine
 
         return VllmEngine._check_per_stage_capture_support(pp_size, architectures)
 
     def test_pp1_accepts_any_architecture(self):
+        # 单 stage 不需要跨 stage 捕获能力，Llama 或 architectures 缺失都不被这道 PP 专用门禁拒绝。
         self._check(1, ["LlamaForCausalLM"])
         self._check(1, None)
 
     def test_supported_architecture_passes(self):
+        # 分别以 PP=2 的 Qwen3/Qwen3.5 与 PP=4 的 KimiK3 验证已支持架构名称，未运行真实模型 hook。
         self._check(2, ["Qwen3ForCausalLM"])
         self._check(2, ["Qwen3_5ForConditionalGeneration"])
         self._check(4, ["KimiK3ForConditionalGeneration"])
 
     def test_unsupported_architecture_is_rejected(self):
+        # Llama 在 PP=2 时应携架构名报错，避免启动后才发现不能为每个 stage 抽取特征。
         with pytest.raises(ValueError, match="LlamaForCausalLM"):
             self._check(2, ["LlamaForCausalLM"])
 
     def test_missing_architectures_is_rejected(self):
+        # PP=2 不能在架构身份未知时假设具备分 stage 能力，None 必须给出明确的缺声明错误。
         with pytest.raises(ValueError, match="declares no architectures"):
             self._check(2, None)
 
@@ -532,11 +553,13 @@ class TestPerStageCaptureGate:
 # 节点数乘每节点卡数求 world size。4×4=16，按 4 段分出 TP=4；改成 PP=3 不整除，应提前拒绝。
 class TestVllmParallelSizes:
     def test_tp4_pp4_uses_all_16_gpus(self):
+        # 每节点 4 卡、4 节点合计 16 卡，PP=4 后每段 TP=4；检查乘积覆盖整个副本的设备数。
         from torchspec.inference.engine.vllm_engine import VllmEngine
 
         assert VllmEngine._resolve_parallel_sizes(4, 4, 4) == (4, 4)
 
     def test_parallel_product_must_match_world_size(self):
+        # 总 16 卡无法整除 PP=3，不能向下取整成 TP=5 而遗留一张卡；配置阶段必须拒绝。
         from torchspec.inference.engine.vllm_engine import VllmEngine
 
         with pytest.raises(ValueError, match="must be divisible"):
@@ -567,6 +590,7 @@ class TestAuxLayerIdResolution:
     ) -> list[int]:
         """Drive ``VllmEngine.init()`` with heavy deps stubbed and return
         the resolved ``aux_hidden_state_layer_ids``."""
+        # AutoConfig 与真实引擎启动被替换，只保留 init 内槽号换算；用于区分 post-layer 编号和 capture slot。
         try:
             from torchspec.inference.engine import vllm_engine as vllm_engine_module
             from torchspec.inference.engine.vllm_engine import VllmEngine
@@ -645,6 +669,7 @@ class TestAuxLayerIdResolution:
     def test_out_of_range_user_ids_dropped_but_final_still_appended(self, monkeypatch):
         """User-provided ids that shift past num_hidden_layers are filtered
         out, but the final-layer slot is still guaranteed."""
+        # 用户 post-layer=100 超出 36 层范围被过滤，仍补末槽 36，保证末层输出不因辅助层全部无效而丢失。
         result = self._run_init(monkeypatch, num_hidden_layers=36, aux_layers=[100])
         assert result == [36]
 
@@ -706,6 +731,7 @@ class TestMetadataContract:
 
     def test_result_has_all_required_keys(self):
         """InferenceManager._parse_engine_output requires these keys."""
+        # 检查 manager 解析与训练读取所需的定位键、形状、类型、样本身份和 token 列表；字段存在不验证其数值内容。
         result, *_ = self._generate_with_full_metadata()
         assert "mooncake_key" in result
         assert "tensor_shapes" in result
@@ -743,10 +769,12 @@ class TestMetadataContract:
         assert dtypes["last_hidden_states"] == "bfloat16"
 
     def test_packed_loss_mask_propagated(self):
+        # 压缩串 3,5,2 表示 3 个非监督 token、5 个监督 token、2 个非监督 token，应原样随样本传到训练端。
         result, *_ = self._generate_with_full_metadata()
         assert result["packed_loss_mask"] == "3,5,2"
 
     def test_input_ids_list_is_real_tokens(self):
+        # 使用 100..109 的非占位序列核对元数据透传，防止包装器按长度重建全零 token 列表。
         result, seq_len, *_ = self._generate_with_full_metadata()
         assert result["input_ids_list"] == list(range(100, 100 + seq_len))
 
@@ -778,6 +806,7 @@ class TestToVllmMultiModalData:
     """
 
     def _adapter(self):
+        # 返回实际静态适配函数，下载依赖在 fixture 内替换；字典到单对象/列表的转换由生产代码执行。
         try:
             from torchspec.inference.engine.vllm_engine import VllmEngine
         except ImportError as e:
@@ -787,6 +816,7 @@ class TestToVllmMultiModalData:
     @pytest.fixture(autouse=True)
     def _patch_fetch(self, monkeypatch):
         """Patch vllm.multimodal.utils.fetch_image to avoid real downloads."""
+        # 用 sys.modules 注入下载哨兵，使 URL 去向可观察；monkeypatch 结束后自动恢复模块表。
         import types
 
         fake_module = types.ModuleType("vllm.multimodal.utils")
@@ -795,40 +825,50 @@ class TestToVllmMultiModalData:
         monkeypatch.setitem(__import__("sys").modules, "vllm.multimodal.utils", fake_module)
 
     def test_none_returns_none(self):
+        # 无媒体输入保持 None，让 prompt 组装不创建 multi_modal_data 字段。
         assert self._adapter()(None) is None
 
     def test_empty_dict_returns_none(self):
+        # 空字典也规范成 None，避免把没有任何模态的容器交给 vLLM 媒体处理器。
         assert self._adapter()({}) is None
 
     def test_single_image_resolved(self):
+        # images 的单项列表先由下载替身解析，再以单个对象挂在 vLLM 的 image 单数键下。
         result = self._adapter()({"images": ["http://img.png"]})
         assert result == {"image": ("fetched", "http://img.png")}
 
     def test_multiple_images_resolved(self):
+        # 两张图片保持 a、b 顺序并保留列表维度，不能像单图路径那样只取首项。
         result = self._adapter()({"images": ["a.png", "b.png"]})
         assert result == {"image": [("fetched", "a.png"), ("fetched", "b.png")]}
 
     def test_single_video_resolved(self):
+        # videos 单项走 fetch_video 哨兵而非图片下载器，并规范为 video 键的单对象值。
         result = self._adapter()({"videos": ["http://vid.mp4"]})
         assert result == {"video": ("fetched_video", "http://vid.mp4")}
 
     def test_multiple_videos_resolved(self):
+        # 两个视频各自解析后按输入顺序保留列表，验证多视频不会被截成首个片段。
         result = self._adapter()({"videos": ["a.mp4", "b.mp4"]})
         assert result == {"video": [("fetched_video", "a.mp4"), ("fetched_video", "b.mp4")]}
 
     def test_images_and_videos(self):
+        # 同一行同时含图片和视频时两个模态都保留，单项分别折成对象，不能用后处理的一项覆盖另一项。
         result = self._adapter()({"images": ["a.png"], "videos": ["v.mp4"]})
         assert result == {"image": ("fetched", "a.png"), "video": ("fetched_video", "v.mp4")}
 
     def test_empty_images_ignored(self):
+        # 空图片列表不生成 image 键，非空视频仍被解析，避免无内容模态影响有效模态。
         result = self._adapter()({"images": [], "videos": ["v.mp4"]})
         assert result == {"video": ("fetched_video", "v.mp4")}
 
     def test_none_images_ignored(self):
+        # images=None 与空列表一样忽略；video 仍正常产生，覆盖字段显式为空的输入形式。
         result = self._adapter()({"images": None, "videos": ["v.mp4"]})
         assert result == {"video": ("fetched_video", "v.mp4")}
 
     def test_all_empty_returns_none(self):
+        # 两个模态都为空时返回 None，而非包含空列表的字典，供调用方选择纯文本路径。
         assert self._adapter()({"images": [], "videos": []}) is None
 
     # 已加载的媒体可直接传入；对象替身用来检验不会把它误作 URL 再下载。
@@ -841,6 +881,7 @@ class TestToVllmMultiModalData:
 
 def _patch_vllm_fetch(monkeypatch):
     """Install fake vllm.multimodal.utils so fetch_image/fetch_video don't download."""
+    # image 与 video 用不同哨兵前缀，能发现错误调用下载器；不验证媒体格式或解码。
     import sys
     import types
 
@@ -857,9 +898,11 @@ class TestBuildPrompts:
 
     @pytest.fixture(autouse=True)
     def _patch(self, monkeypatch):
+        # 每例重装下载替身，避免真实网络；_build_prompts 仍是生产实现。
         _patch_vllm_fetch(monkeypatch)
 
     def test_formatted_prompts_without_mm(self):
+        # 两条文本分别封为 prompt 字段并保持行序，不添加不存在的媒体字段。
         engine, _ = _build_engine_with_mock_vllm()
         prompts = engine._build_prompts(
             formatted_prompts=["Hello", "World"],
@@ -870,6 +913,7 @@ class TestBuildPrompts:
         assert prompts == [{"prompt": "Hello"}, {"prompt": "World"}]
 
     def test_input_ids_without_mm(self):
+        # 两个不同 T 的张量分别转 Python token 列表，不跨行 padding 或拼接，vLLM 接收每请求原长度。
         engine, _ = _build_engine_with_mock_vllm()
         ids_a = torch.tensor([1, 2, 3])
         ids_b = torch.tensor([4, 5])
@@ -885,6 +929,7 @@ class TestBuildPrompts:
         ]
 
     def test_formatted_prompts_with_mm(self):
+        # 第 0 行单图变对象，第 1 行双图保留列表；断言图片仍附属于各自文本而非跨行混用。
         engine, _ = _build_engine_with_mock_vllm()
         mm = [{"images": ["a.png"]}, {"images": ["b.png", "c.png"]}]
         prompts = engine._build_prompts(
@@ -903,6 +948,7 @@ class TestBuildPrompts:
         }
 
     def test_input_ids_with_mm(self):
+        # 预分词 [10,20] 与单图元数据可以共存，媒体存在不能迫使已分词输入退回文本重新分词。
         engine, _ = _build_engine_with_mock_vllm()
         ids = [torch.tensor([10, 20])]
         mm = [{"images": ["img.png"]}]
@@ -917,6 +963,7 @@ class TestBuildPrompts:
         ]
 
     def test_mixed_batch_some_rows_no_mm(self):
+        # A 带图、B 纯文本、C 带视频；中间 None 必须保留行占位，不能过滤后使 C 的视频错挂到 B。
         engine, _ = _build_engine_with_mock_vllm()
         mm = [{"images": ["a.png"]}, None, {"videos": ["v.mp4"]}]
         prompts = engine._build_prompts(
@@ -936,6 +983,7 @@ class TestBuildPrompts:
         }
 
     def test_mm_length_mismatch_raises(self):
+        # 两条 prompt 只有一行媒体元数据时直接拒绝，避免 zip 静默截短而丢失第二个请求。
         engine, _ = _build_engine_with_mock_vllm()
         with pytest.raises(ValueError, match="multimodal_inputs length"):
             engine._build_prompts(
@@ -953,9 +1001,11 @@ class TestGenerateWithMultimodal:
 
     @pytest.fixture(autouse=True)
     def _patch(self, monkeypatch):
+        # 在 generate 的外层到 prompt 组装链路统一替换下载器，确保参数检查不会意外访问媒体 URL。
         _patch_vllm_fetch(monkeypatch)
 
     def test_formatted_prompts_mm_forwarded(self):
+        # 穿过真实 generate 包装层检查 LLM 最终收到文本和解析后的单图，输出由替身提供，不涉及视觉前向。
         engine, mock_llm = _build_engine_with_mock_vllm()
         mock_llm.generate.return_value = [
             _make_mock_output(
@@ -985,6 +1035,7 @@ class TestGenerateWithMultimodal:
         }
 
     def test_input_ids_mm_forwarded(self):
+        # 同一请求的 [10,20,30] 与双图按原顺序到达 LLM；检验批次组装，不检验媒体展开后的特征。
         engine, mock_llm = _build_engine_with_mock_vllm()
         ids = torch.tensor([10, 20, 30])
         mock_llm.generate.return_value = [
@@ -1014,6 +1065,7 @@ class TestGenerateWithMultimodal:
 
     def test_mm_none_no_multi_modal_data_key(self):
         """When multimodal_inputs is None, prompt dicts must not contain multi_modal_data."""
+        # 未提供媒体时应彻底省略字段，而非传 multi_modal_data=None，以保留 vLLM 纯文本请求格式。
         engine, mock_llm = _build_engine_with_mock_vllm()
         mock_llm.generate.return_value = [
             _make_mock_output(
@@ -1062,6 +1114,7 @@ class TestGenerateWithMultimodal:
 
     def test_defer_tokenization_fallback_with_mm(self):
         """When kv_transfer_params lacks input_ids_list, fall back to prompt_token_ids."""
+        # connector 元数据缺 input_ids_list 时用 RequestOutput.prompt_token_ids 回填，即使请求带图也不能用原文本猜 token 数。
         engine, mock_llm = _build_engine_with_mock_vllm()
         mock_llm.generate.return_value = [
             _make_mock_output(
@@ -1099,6 +1152,7 @@ _KIMI_SAMPLE_PATH = os.path.join(
 # 不能替代上方调用生产适配器的测试，也没有读取实际图片或视频。
 def _inline_extract_media_urls(messages):
     """Standalone copy of extract_media_urls (avoids heavy torchspec imports)."""
+    # 这是测试内复制的提取逻辑，不调用生产 preprocessing；复制逻辑正确不能证明生产函数同步正确。
     images = []
     videos = []
     for msg in messages:
@@ -1133,6 +1187,7 @@ def _inline_extract_media_urls(messages):
 # 只将一条 URL 展开为单对象、多个保持列表；这里的对象仍是字符串，不调用生产媒体下载器。
 def _inline_to_vllm_mm(mm_input):
     """Standalone copy of _to_vllm_multi_modal_data."""
+    # 把 URL 包为哨兵的本地模拟，不调用实际 vLLM 适配器；此组测试偏向样例结构检查。
     if not mm_input:
         return None
     mm_data = {}
@@ -1152,6 +1207,7 @@ class TestKimiSampleMultimodalPipeline:
     # 从仓库样例逐行读 JSON，文件缺失会跳过。混合文本/媒体批的断言针对下面内联拼装，不能用来证明生产函数相同。
     @pytest.fixture()
     def kimi_samples(self):
+        # 从仓库示例文件读 JSON；它验证当前样例形态，不生成或下载图片。
         if not os.path.exists(_KIMI_SAMPLE_PATH):
             pytest.skip("sample_kimi_k25_conversations.jsonl not found")
         samples = []
@@ -1163,6 +1219,7 @@ class TestKimiSampleMultimodalPipeline:
         return samples
 
     def test_text_only_samples_no_mm(self, kimi_samples):
+        # 只选文本和工具样例检查本地提取器返回 None；没有断言这些 ID 全部存在，缺样例时可能少检查一行。
         text_ids = {
             "kimi_text_001",
             "kimi_text_002",
@@ -1178,6 +1235,7 @@ class TestKimiSampleMultimodalPipeline:
             assert _inline_to_vllm_mm(mm) is None
 
     def test_single_image_url(self, kimi_samples):
+        # 选 image_url 形式样例核对 JPEG URL 提取与单项折叠；本地适配不下载该 URL。
         sample = next(s for s in kimi_samples if s["id"] == "kimi_mm_001")
         mm = _inline_extract_media_urls(sample["conversations"])
         assert mm == {"images": ["https://httpbin.org/image/jpeg"], "videos": None}
@@ -1185,6 +1243,7 @@ class TestKimiSampleMultimodalPipeline:
         assert vllm_mm == {"image": "https://httpbin.org/image/jpeg"}
 
     def test_single_image_key(self, kimi_samples):
+        # 选直接 image 字段样例核对 PNG URL，覆盖与嵌套 image_url 不同的输入结构。
         sample = next(s for s in kimi_samples if s["id"] == "kimi_mm_002")
         mm = _inline_extract_media_urls(sample["conversations"])
         assert mm == {"images": ["https://httpbin.org/image/png"], "videos": None}
@@ -1192,6 +1251,7 @@ class TestKimiSampleMultimodalPipeline:
         assert vllm_mm == {"image": "https://httpbin.org/image/png"}
 
     def test_two_images(self, kimi_samples):
+        # JPEG 在前、PNG 在后的顺序贯穿提取和适配，保证多图与消息中占位符的对应关系。
         sample = next(s for s in kimi_samples if s["id"] == "kimi_mm_003")
         mm = _inline_extract_media_urls(sample["conversations"])
         assert mm["images"] == [
@@ -1205,6 +1265,7 @@ class TestKimiSampleMultimodalPipeline:
 
     def test_mixed_batch_build_prompts(self, kimi_samples):
         """Simulate a mixed batch (text + mm) going through _build_prompts."""
+        # prompt 列表在本测试里手工组装，不经过 VllmEngine._build_prompts；生产路径另由 TestBuildPrompts 覆盖。
         text_sample = next(s for s in kimi_samples if s["id"] == "kimi_text_001")
         mm_sample = next(s for s in kimi_samples if s["id"] == "kimi_mm_001")
 

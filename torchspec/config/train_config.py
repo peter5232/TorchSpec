@@ -238,6 +238,8 @@ _DATA_PATH_KEYS = ("dataset.train_data_path", "dataset.eval_data_path")
 
 # 就地解析相对路径，同时保留看起来是 Hub 数据集 ID 的名称。
 # 文件内数据路径以 YAML 目录为基准；总合并后的本地输出/cache 等路径再以工作目录为基准。
+# 由 load_config 分别在文件读取后和总合并后调用；就地修改 DictConfig，没有返回新配置。
+# 例如 org/dataset 可能是 Hub ID，不能和 ./dataset.jsonl 一样无条件拼接 base_dir；识别交给 data.utils。
 def _resolve_relative_paths(
     config: DictConfig,
     base_dir: str,
@@ -275,6 +277,8 @@ def _resolve_relative_paths(
 
 # 当 target_model_backend 为 vllm 时拒绝当前未接通的多模态和 decode 训练开关。
 # 注意此校验读取 target_model_backend，具体引擎选择还由 inference_engine_type 控制。
+# load_config 的兼容性检查之一，返回 None 表示未触发已列出的禁止组合，不是验证全部 vLLM 参数。
+# 推理工厂使用的引擎名称和此处 model.target_model_backend 是两个字段，阅读调用链时要分别追踪。
 def _validate_vllm_config(config: DictConfig) -> None:
     """Raise if the vllm backend is selected with unsupported feature flags."""
     if config.model.target_model_backend != "vllm":
@@ -289,6 +293,8 @@ def _validate_vllm_config(config: DictConfig) -> None:
 
 
 # 保留旧词表映射必须有可加载的权重来源；否则新 lm_head 的列与 token ID 对应关系没有依据。
+# 由 load_config 在创建 actor 前调用；这里只要求存在权重来源配置，不读取文件或校验其中确实有 t2d/d2t。
+# 实际映射加载由草稿模型/检查点恢复负责，避免把“路径已填写”误解为映射一致性已经验证。
 def _validate_vocab_mapping_config(config: DictConfig) -> None:
     """Reusing a loaded vocabulary mapping requires weights that carry one."""
     if not OmegaConf.select(config, "model.keep_initial_vocab_mapping"):
@@ -305,6 +311,8 @@ def _validate_vocab_mapping_config(config: DictConfig) -> None:
 
 
 # 回放必须有数据目录和正读取引擎数，且当前不支持 decode 生成或 USP。
+# 只对 inference_engine_type=offline 生效；接下来入口读取 OfflineDataset 的元信息，再由回放引擎搬运张量。
+# 此处不检查目录可读性、manifest 内容和目标层兼容性，那些属于后续文件加载边界。
 def _validate_offline_config(config: DictConfig) -> None:
     if config.inference.inference_engine_type == "offline":
         if not config.inference.offline.data_path:
@@ -321,6 +329,8 @@ def _validate_offline_config(config: DictConfig) -> None:
 
 
 # micro_batch_size 至少为一，避免空 dispatch 后所有 rank 阻塞取数据，最后才表现成通信超时。
+# load_config 调用后，入口 _resolve_batch_size 才将 micro batch 与 DP、累积步数组成 global batch。
+# 例如 micro=0 即使 DP=8 也没有可派发样本，所以应在队列/通信建立前失败。
 def _validate_training_batch_config(config: DictConfig) -> None:
     if config.training.micro_batch_size < 1:
         raise ValueError(
@@ -331,6 +341,8 @@ def _validate_training_batch_config(config: DictConfig) -> None:
 
 
 # 提前检查累积步数、学习率、梯度裁剪阈值为正，防止零梯度/零步数到昂贵初始化后才暴露。
+# 这些比较只约束三个字段大于零，不构成完整数值校验（例如没有显式 isfinite 检查）。
+# 后续 BF16Optimizer 与训练步数计算直接消费这些值；提前拒绝零值可避免无更新却持续占用资源。
 def _validate_training_numeric_config(config: DictConfig) -> None:
     """Reject non-positive values that would otherwise fail silently or crash late.
 
@@ -357,6 +369,8 @@ def _validate_training_numeric_config(config: DictConfig) -> None:
 
 
 # 若配置 output_dir，将最终合并后的配置落盘作为复现实验的依据；I/O 失败仅告警。
+# 由 load_config(save_snapshot=True) 调用，再委托 save_config 写文件；同目录重复启动会覆盖 config.yaml。
+# 只捕获 OSError 并继续运行；其他配置序列化异常不会被这里吞掉。
 def _save_config_snapshot(config: DictConfig) -> None:
     """Save the resolved config to output_dir/config.yaml if output_dir is set."""
     output_dir = OmegaConf.select(config, "output_dir", default=None)
@@ -376,6 +390,8 @@ def _save_config_snapshot(config: DictConfig) -> None:
 
 # 建立有类型 schema，逐层合并并执行路径解析和校验，按需保存快照。
 # 后合并的配置覆盖前者，例如 CLI training.learning_rate 会覆盖 YAML 中的值。
+# 主要上游是 train_entry.parse_config；返回结构化配置后仍须 config_to_flat_args 和入口的并行/算法校验。
+# 先解析文件自己的数据路径再做 CLI 覆盖，是为了保留路径来自哪个目录的语义。
 def load_config(
     config_path: Optional[str] = None,
     cli_args: Optional[list] = None,
@@ -435,10 +451,14 @@ _PREFIXED_SECTIONS = {
 
 # 展开配置段并为后端、decode、mooncake 等加前缀，防止同名参数互相覆盖。
 # 随后派生动态 mask、日志开关、checkpoint 目录和 norm 边界；offline 从数据清单决定 norm。
+# 上游 load_config 保证 schema 与基础数值，下游入口、controller、trainer、engine 共享旧式 Namespace 接口。
+# world_size 是训练进程数，不包括推理卡；不要用它估算整个作业的 GPU 总数。
 def config_to_flat_args(config: DictConfig) -> argparse.Namespace:
     flat: dict[str, Any] = {}
 
     # 扁平化若出现重名立即报错并指出来源；否则某段配置会静默覆盖另一段，导致运行难以解释。
+    # 闭包持有本次转换的 flat；同名键即使值相同也拒绝，避免配置来源歧义。
+    # origin 只用于错误说明，不会成为运行参数；后面的显式派生赋值则不经过此冲突检查。
     def _add(key: str, val: Any, origin: str) -> None:
         if key in flat:
             raise ValueError(f"Duplicate config key '{key}' (from '{origin}')")
@@ -503,10 +523,14 @@ def config_to_flat_args(config: DictConfig) -> argparse.Namespace:
 
 
 # 用 OmegaConf 保存结构化配置，不额外重新派生运行参数。
+# 既供 _save_config_snapshot 使用，也可由外部脚本直接调用；父目录创建由调用者负责。
+# 这里不执行 load_config 的验证流程，保存成功不意味着配置可启动训练。
 def save_config(config: DictConfig, path: str) -> None:
     OmegaConf.save(config, path)
 
 
 # 将结构化配置渲染成 YAML 打印，方便检查合并结果。
+# 这是显示结构化配置的小工具；不会改变 config，也不会输出后续 Namespace 中才出现的 DP/global batch。
+# 入口自身直接调用 OmegaConf.to_yaml 记录日志，因此阅读入口时不必寻找本函数的必经调用。
 def print_config(config: DictConfig) -> None:
     print(OmegaConf.to_yaml(config))

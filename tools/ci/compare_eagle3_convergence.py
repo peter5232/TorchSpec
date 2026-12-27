@@ -15,6 +15,8 @@ from typing import Any
 
 # 拒绝空列表、长度/步号不同及非有限 loss，再计算对称相对差 abs(a-b)/max(abs(a),abs(b),1e-8)。
 # 任一步超过阈值即报错，成功返回最差项和全部逐步记录供 CI 留档。
+# CI main 和 tests/test_ci_convergence.py 调用；输入应为同一训练配置下 TP/PP 逐步记录，按列表位置配对，不排序或插值。
+# 它检查每对 step 相等但不验证步号递增/唯一，也不验证两条轨迹使用同一数据；这些由产出日志的任务保证。
 def compare_trajectories(
     tp_losses: list[dict[str, Any]],
     pp_losses: list[dict[str, Any]],
@@ -60,6 +62,8 @@ def compare_trajectories(
 
 
 # 读取两个 JSON，运行比较后覆盖写报告，并输出机器可解析的最差差异和完整步列表。
+# 工作流将两份 loss JSON 路径传给此入口；比较异常直接令进程失败，成功才覆盖写结果报告。
+# 输出目录必须已存在；CI_PP_CONVERGENCE 日志供自动化识别，不触发训练或重新采样 loss。
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("tp_losses", type=Path)

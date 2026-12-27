@@ -42,6 +42,8 @@ class MTPObjective:
 # 只保留 loss_mask[:,2:] 有效的目标，以 hidden_states[:,:-2] 对齐，最后两行没有标签。
 # 如 token=[a,b,c,d]，前两行监督 c、d；无有效目标时返回与图相连的零 loss，仍可 backward。
 # normalizer 可用全局有效目标数，此时先求 CE 总和再除它；keep_logits 只保留 detached 调试输出。
+# 这是独立 MTP 目标入口，当前 TrainerActor 的模型分派没有调用它；外部训练循环须负责调用模型
+# 得到 hidden_states、执行 backward 及 step。本函数仅返回 MTPObjective，不直接更新任何参数。
 def compute_mtp_objective(
     model,
     hidden_states: torch.Tensor,

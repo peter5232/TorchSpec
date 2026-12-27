@@ -55,6 +55,7 @@ class LRSchedulerWithWarmup(LRScheduler):
     """
 
     # 规范化超参数并校验上下界/总步数；WSD 必须指定最后衰减阶段长度，再交父类建立计数。
+    # 主训练由 BF16Optimizer 构造此类，DFlash 的 WSD 分支还会替换为新实例；初始化会写 optimizer 的 lr。
     def __init__(
         self,
         optimizer: torch.optim.Optimizer,
@@ -98,6 +99,7 @@ class LRSchedulerWithWarmup(LRScheduler):
 
     # 优先读取参数组局部上下界；warmup 线性升温，后续按已扣 warmup 的比例计算衰减。
     # constant 分支先于超总步数检查，因此该模式始终保持 max_lr；其他模式超过总步数返回 min_lr。
+    # 由 get_lr 逐组调用；组内 max_lr/min_lr 可覆盖全局值，其他曲线参数仍共用同一 scheduler 状态。
     def _get_lr_for_group(self, param_group: dict) -> float:
         """Compute learning rate for a specific parameter group."""
         max_lr = param_group.get("max_lr", self.max_lr)
@@ -147,6 +149,7 @@ class LRSchedulerWithWarmup(LRScheduler):
 
     # 在 total_steps-wsd_decay_steps 之前保持系数 1，最后一段才按所选曲线从 1 降到 0。
     # 例如 total=100、decay=20，80 步前稳定，80 到 100 步衰减；decay_ratio 参数当前未参与计算。
+    # 仅 _get_lr_for_group 的 WSD 分支调用；未知 wsd_decay_style 在进入衰减段后才报错，稳定段可先返回 1。
     def _compute_wsd_coeff(self, step: int, decay_ratio: float) -> float:
         """Compute coefficient for WSD (Warmup-Stable-Decay) schedule."""
         wsd_anneal_start = self.total_steps - self.wsd_decay_steps
@@ -168,11 +171,14 @@ class LRSchedulerWithWarmup(LRScheduler):
             raise ValueError(f"Unknown WSD decay style: {self.wsd_decay_style}")
 
     # 逐参数组计算当前学习率列表，供 PyTorch LRScheduler 写回 optimizer。
+    # 这是 PyTorch LRScheduler.step 的回调，返回顺序必须对应 optimizer.param_groups；它不自行递增步号。
     def get_lr(self) -> list[float]:
         return [self._get_lr_for_group(group) for group in self.optimizer.param_groups]
 
 
 # 从现有参数组取最大初始 lr 作为峰值，构造线性 warmup 加 cosine 曲线的兼容入口。
+# 这是独立兼容工厂，当前主 Trainer 直接构造统一类；默认不保留不同参数组 lr 的原有比例。
+# 例如组 lr 为 1e-4 和 2e-4，会共同使用峰值 2e-4，除非各组另设 max_lr。
 def CosineAnnealingWarmupLR(
     optimizer: torch.optim.Optimizer,
     total_steps: int,
@@ -200,6 +206,7 @@ def CosineAnnealingWarmupLR(
 
 
 # 显式把曲线配置转交统一调度器，不另维护一套计算公式。
+# 当前主训练未调用此工厂；它返回调度器对象，调用者仍需在 optimizer 更新后推进 step。
 def get_lr_scheduler(
     optimizer: torch.optim.Optimizer,
     max_lr: float,
@@ -247,6 +254,8 @@ def get_lr_scheduler(
 
 # 由推理样本总量除以每次 DP batch 大小估算训练步数，并回写 args.train_iters/lr_decay_iters。
 # warmup 优先使用比例，其次使用绝对步数，再构造同一调度器。
+# 这是参数式兼容入口，当前 Eagle/DFlash 用 lr_total_steps 直接创建 BF16Optimizer，不经过此估算。
+# 它会原地补写 args；不能把这里的 train_iters 公式当成 controller.setup 的 global_batch 计步规则。
 def get_lr_scheduler_from_args(args, optimizer: torch.optim.Optimizer) -> LRSchedulerWithWarmup:
     """Create scheduler from training args namespace (for FSDP actor compatibility).
 

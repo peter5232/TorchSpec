@@ -42,6 +42,7 @@ class Eagle4Router(nn.Module):
     """Sigmoid router whose expert-selection bias balances load without a loss."""
 
     # 分配专家路由权重、持久 correction bias 和不持久 load 计数；update_rate 决定每步偏置调整幅度。
+    # Eagle4MoE 创建 gate；weight 接受 route 的梯度，load 只作步内统计，correction_bias 由 update_bias 直接调整。
     def __init__(self, config):
         super().__init__()
         n = config.n_routed_experts
@@ -57,6 +58,7 @@ class Eagle4Router(nn.Module):
         )
 
     # 执行常规模型设备/dtype 变换后强制 bias 回 float32，避免 bf16 无法表示小幅增量。
+    # PyTorch module.to/cuda 等递归调用此钩子；返回 self 保持模块转换协议，FP32 bias 会随模块移动到目标设备。
     def _apply(self, fn, recurse=True):
         # The bias stays fp32 through model.to(bf16): bf16 cannot take 1e-3 steps past |0.25|.
         super()._apply(fn, recurse)
@@ -65,6 +67,7 @@ class Eagle4Router(nn.Module):
 
     # 全 rank 求和专家负载、清空计数，低于均值的专家加 bias，高于均值减 bias。
     # 返回最大/平均负载供监控；应按 optimizer step 调一次而非每个 micro-batch 调用。
+    # Eagle3Trainer 的 optimizer 步后遍历 router 调用；读取 forward 累计的 load 并清零，因此同一窗口重复调用会丢失负载意义。
     @torch.no_grad()
     def update_bias(self) -> float:
         """Called once per optimizer step; returns max / mean expert load."""
@@ -84,6 +87,7 @@ class Eagle4Router(nn.Module):
 
 class SharedExpert(nn.Module):
     # 构建共享 up/down，可选 gate；gated=False 用单路激活以匹配 latent 架构。
+    # Eagle4MoE 把多个共享专家折成一个更宽 FFN 后构造；它保留原始 residual 宽度，不使用 routed latent 宽度。
     def __init__(self, hidden_size, intermediate_size, act_fn, gated):
         super().__init__()
         if gated:
@@ -93,6 +97,7 @@ class SharedExpert(nn.Module):
         self.act_fn = act_fn
 
     # 共享专家对每个 token 都执行：gated 时 act(gate(x))*up(x)，否则直接 act(up(x))。
+    # Eagle4MoE.forward 在路由输出重聚合后调用；返回与 x 相同的 [T,H]，直接相加而不按 token 的 top-k 再筛选。
     def forward(self, x):
         h = self.up_proj(x)
         gated = hasattr(self, "gate_proj")
@@ -104,6 +109,7 @@ class Eagle4MoE(nn.Module):
 
     # 创建路由器、打包专家权重和可选 latent/shared 投影；routed down 初始化为零。
     # 因此新增专家库初始贡献为零，适合从已有 dense/shared 输出开始训练。
+    # LlamaDecoderLayer 在 enable_moe 时用它替换 LlamaMLP；expert_names 同时决定 forward 取参和服务端 state_dict 键布局。
     def __init__(self, config):
         super().__init__()
         self.latent = getattr(config, "moe_architecture", "sparse_swiglu") == LATENT_MOE
@@ -143,6 +149,7 @@ class Eagle4MoE(nn.Module):
 
     # 先按每组最高两个 biased 分数筛组，再 top-k 选专家；最终权重从未加 bias 的 sigmoid 分数读取。
     # 可归一化所选权重后乘 routed_scaling_factor，平衡偏置只改变选择而不直接改变混合概率。
+    # 仅本层 forward 在展平 [B,S,H] 后调用；返回 [T,top_k] 的专家 ID 与混合权重，尚未移动或执行任何 token 特征。
     def route(self, x):
         """DeepSeek-V3 routing: top-k experts per token and their combine weights."""
         # x=[T,H]，scores=[T,E]：每个专家各自 sigmoid，并非在 E 维 softmax。
@@ -171,6 +178,7 @@ class Eagle4MoE(nn.Module):
 
     # 把 token-expert 对按专家排序，用 counts.cumsum 作 grouped GEMM 边界，算各专家 FFN。
     # 按路由权重缩放后 index_add 回 token；同 token 的多个专家相加，最后加 shared 分支并恢复原形状。
+    # LlamaDecoderLayer 的 MLP 残差子层调用；训练态累加 gate.load，若外层 activation checkpoint 重放此方法，统计写入也会重放。
     def forward(self, hidden_states):
         x = hidden_states.reshape(-1, hidden_states.shape[-1])
         idx, weights = self.route(x)
@@ -210,6 +218,7 @@ class Eagle4MoE(nn.Module):
 
 
 # 把打包 [E,...] latent 权重拆成逐专家键并 clone，每个导出张量独立持有存储。
+# tools/convert_to_hf.py 在导出命名重映射后调用；只拆 latent 的 up/down 键，其他张量仍引用原存储。
 def split_latent_experts(tensors: dict) -> dict:
     """Packed latent experts to the one-key-per-expert layout SGLang serves."""
     out = {}
@@ -224,6 +233,7 @@ def split_latent_experts(tensors: dict) -> dict:
 
 
 # 按专家数字 id 排序再 stack，恢复训练所需打包张量，未匹配的键保持不变。
+# training/checkpoint.py 在 to_internal_keys 之前调用；假定源专家编号完整且有序含义正确，排序不会验证缺失的 expert id。
 def stack_latent_experts(tensors: dict) -> dict:
     """Inverse of ``split_latent_experts``."""
     out, groups = {}, defaultdict(dict)

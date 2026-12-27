@@ -35,6 +35,8 @@ from torchspec.utils.logging import logger
 
 # 解析生成目录、覆盖开关和训练配置；借用 batch 推导但明确禁止当前未支持的 USP 物化。
 def _parse_args():
+    # parse_known_args把额外参数交给load_config作为配置覆盖，而不是静默丢弃；
+    # world_size来自训练拓扑仅供批大小等配置推导，物化阶段不会创建该数量的训练GPU actor。
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", "-c", required=True)
     parser.add_argument("--output", "-o", required=True)
@@ -51,6 +53,8 @@ def _parse_args():
 
 # 若草稿裁剪词表，连同数据保存 d2t/t2d 映射，回放时保持输出列与 token 的相同对应。
 def _save_vocab_mapping(controller, output_dir: str, draft_config) -> None:
+    # materialize在controller加载语料后调用；controller统计监督token频率，
+    # 保存的d2t是差值编码、t2d是布尔选择掩码，不是两个互逆的整数索引表。
     draft_vocab_size = getattr(draft_config, "draft_vocab_size", None)
     if draft_vocab_size is None or draft_vocab_size == draft_config.vocab_size:
         return
@@ -67,6 +71,8 @@ def _save_vocab_mapping(controller, output_dir: str, draft_config) -> None:
 # 每 dispatch 一条可保留数据尾部；有界输出池降低磁盘慢于 GPU 时的积压，不是严格的物理内存上限。
 # 循环同时跟踪预期数和已处理数：若所有输入/任务/输出都耗尽却未达到预期，显式失败而非静默少样本。
 def materialize(args, output_dir: str, *, overwrite: bool = False) -> dict[str, int]:
+    # 数据流为controller→AsyncInferenceManager→engine→controller输出队列→saver；
+    # 这里没有trainer.backward，per_dp_rank_batch_size=1仅使保存器逐样本消费完整尾批。
     if getattr(args, "inference_engine_type", None) == "offline":
         raise ValueError("Materialization requires a live inference engine")
 
@@ -211,6 +217,8 @@ def materialize(args, output_dir: str, *, overwrite: bool = False) -> dict[str, 
 
 # 命令行入口：解析后启动物化，overwrite 原样传递给数据目录创建逻辑。
 def main() -> None:
+    # python模块执行入口把overwrite显式传下去；
+    # 输出目录的删除由OfflineDataset构造执行，本函数不另做备份、改名或删除确认。
     cli, args = _parse_args()
     materialize(args, cli.output, overwrite=cli.overwrite)
 

@@ -105,6 +105,7 @@ def _make_batch(B, T, H, V, device="cpu"):
 class TestForwardShapeNoCache(unittest.TestCase):
     """backbone() without cache returns correct shapes."""
 
+    # 真实 MLA backbone 接收两个64宽输入并禁用cache；检查输出保留[2,16,64]且两个cache为None，保护非展开路径返回契约。
     def test_output_shape(self):
         torch.manual_seed(42)
         H, V, B, T = 64, 256, 2, 16
@@ -133,6 +134,7 @@ class TestForwardShapeNoCache(unittest.TestCase):
 class TestForwardShapeWithCache(unittest.TestCase):
     """backbone() with cache returns correct 5D cache shapes."""
 
+    # 同一长度8序列重复三轮，把上一轮K/V送回生产backbone；每轮只增深度轴，K末维24与V末维16不能混用。
     def test_cache_shapes_across_steps(self):
         torch.manual_seed(42)
         H, V, B, T = 64, 256, 2, 8
@@ -179,6 +181,7 @@ class TestForwardShapeWithCache(unittest.TestCase):
 class TestBackward(unittest.TestCase):
     """All trainable parameters receive gradients."""
 
+    # 对真实 cached backbone 的输出和反传；仅要求 midlayer 参数有梯度，因为本调用未使用 fc/final norm/head，不能误称覆盖整模型。
     def test_gradients(self):
         torch.manual_seed(42)
         H, V, B, T = 64, 256, 2, 8
@@ -223,6 +226,7 @@ class TestBackward(unittest.TestCase):
 class TestQLoraNone(unittest.TestCase):
     """q_lora_rank=None uses direct Q projection."""
 
+    # 配置 q_lora_rank=None 后跑实际非cache前向；结构断言加输出shape共同确认直接Q投影分支可执行。
     def test_forward_works(self):
         torch.manual_seed(42)
         H, V, B, T = 64, 256, 2, 8
@@ -250,6 +254,7 @@ class TestQLoraNone(unittest.TestCase):
 class TestConfigDispatch(unittest.TestCase):
     """AutoDraftModelConfig + AutoEagle3DraftModel correctly dispatch to DeepSeek."""
 
+    # 给完整微型 DeepSeek 架构字典经过两个 Auto 工厂；检查配置与模型类型，避免误路由到使用普通k_proj的Llama。
     def test_dispatch(self):
         config_dict = {
             "architectures": ["Eagle3DeepseekV2ForCausalLM"],
@@ -284,6 +289,7 @@ class TestConfigDispatch(unittest.TestCase):
 class TestSoftmaxScale(unittest.TestCase):
     """Softmax scale computation with YaRN mscale."""
 
+    # rope/nope宽64+128且factor40，参考取共享mscale再平方除sqrt192；保护缩放接线，不独立证明yarn_get_mscale公式。
     def test_yarn_mscale(self):
         config = _make_config(
             qk_nope=128,
@@ -304,6 +310,7 @@ class TestSoftmaxScale(unittest.TestCase):
         expected = (mscale * mscale) / math.sqrt(128 + 64)
         self.assertAlmostEqual(attn.softmax_scale, expected, places=6)
 
+    # 显式rope_scaling=None，对照基础1/sqrt24；无YaRN时不得残留额外幅度补偿。
     def test_no_rope_scaling(self):
         config = _make_config(qk_nope=16, qk_rope=8, rope_scaling=None)
         attn = DeepSeekMLAAttention(config)
@@ -358,6 +365,7 @@ class TestEagle3ModelTTT(unittest.TestCase):
 
         return plosses_pre, acces_pre, plosses_lazy, acces_lazy
 
+    # CPU BF16 小MLA完整展开三轮，检查预计算路径各轮soft CE有效；只是数值健康检查，不代表接受率提升。
     def test_losses_finite_and_non_negative_cpu(self):
         plosses_pre, _, _, _ = self._run_both_paths("cpu")
         for i, loss in enumerate(plosses_pre):
@@ -384,6 +392,7 @@ class TestEagle3ModelTTT(unittest.TestCase):
                 msg=f"Accuracy mismatch at position {i}",
             )
 
+    # CUDA复用同批同权重的Lazy/预计算目标，按1e-3容差逐轮比loss；虽然取得accuracy，本用例没有对它断言。
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA not available")
     def test_losses_match_cuda(self):
         plosses_pre, acces_pre, plosses_lazy, acces_lazy = self._run_both_paths("cuda")
@@ -401,6 +410,7 @@ class TestEagle3ModelTTT(unittest.TestCase):
 class TestFlexAttentionTTT(unittest.TestCase):
     """Eagle3Model TTT loop with MLA + flex_attention backend."""
 
+    # 真实MLA+Flex用32槽展开三轮，检查损失有限且非负；这一短形状覆盖小序列路径，不是长序列编译性能测试。
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA not available")
     def test_flex_losses_finite_cuda(self):
         torch.manual_seed(42)
@@ -433,6 +443,7 @@ class TestFlexAttentionTTT(unittest.TestCase):
             self.assertTrue(torch.isfinite(loss), f"Loss {i} is not finite: {loss}")
             self.assertGreaterEqual(loss.item(), 0.0, f"Loss {i} is negative: {loss}")
 
+    # 固定同一batch、每后端重设seed创建参数，分别展开再按1e-2比较loss；防止缓存布局不同导致链可见关系偏离。
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA not available")
     def test_flex_matches_sdpa_cuda(self):
         """Flex attention and SDPA should produce similar losses."""

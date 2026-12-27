@@ -54,6 +54,8 @@ class K3Renderer:
 
     # 读取四个结构 token ID，用最小 assistant 消息探测真实头部，再校验 tokenizer 的边界隔离行为。
     def __init__(self, tokenizer: Any):
+        # RendererRegistry.create由dataset worker调用一次；初始化包含多次小型tokenizer编码探测，
+        # 不是加载teacher权重。之后每行render复用已推导的assistant header。
         self.tokenizer = tokenizer
         self.open_id = self._get_special_id(self._OPEN_TOKEN)
         self.close_id = self._get_special_id(self._CLOSE_TOKEN)
@@ -68,6 +70,8 @@ class K3Renderer:
 
     # 要求 special_tokens 映射中存在且为整数；缺失时立即失败，不用普通 encode 结果冒充控制 token。
     def _get_special_id(self, token: str) -> int:
+        # 从远程tokenizer声明读取控制ID，不能改用encode控制符字面量替代；
+        # 后者可能按普通正文编码成多个ID，与_assistant_spans查找的协议边界不同。
         special_tokens = getattr(self.tokenizer, "special_tokens", None)
         if not isinstance(special_tokens, dict) or token not in special_tokens:
             raise ValueError(f"Kimi-K3 tokenizer is missing required special token {token!r}")
@@ -79,6 +83,8 @@ class K3Renderer:
     # 只接受扁平整数列表/元组，拒绝嵌套 batch 或意外张量返回，保持 renderer 输出契约简单明确。
     @staticmethod
     def _normalize_token_ids(token_ids: Any) -> list[int]:
+        # _apply_chat_template所有结果都经过这里；转换tuple为新list防止下游截断依赖外部可变容器，
+        # 不接受BatchEncoding或tensor，避免静默猜测batch维与token维。
         if not isinstance(token_ids, (list, tuple)):
             raise TypeError(
                 "Kimi-K3 tokenizer must return a flat list of token ids, "
@@ -107,6 +113,8 @@ class K3Renderer:
         training prompts diverge from what the checkpoint renders at serving
         time for a request that named no effort, so the default stays ``None``.
         """
+        # render将tools及逐样本thinking选项传入，但截断统一留到mask计算之后；
+        # 若让tokenizer先截断，last_turn_only可能把“最后可见轮”误当原对话真正末轮。
         token_ids = self.tokenizer.apply_chat_template(
             messages,
             tools=tools,
@@ -133,6 +141,8 @@ class K3Renderer:
         # so no effort is forwarded and the tokenizer's own default stands.
         # None 与 {} 不同：前者默认 (True,None)，后者会因缺少布尔 thinking 报错；
         # 显式 {thinking:True,thinking_effort:"high"} 才要求 tokenizer 注入对应 effort 语义。
+        # 仅解析模板语义选项，temperature等其他字段不会用于采样；
+        # 例thinking=False、thinking_effort=None、reasoning_effort="none"一致，而effort="high"必须拒绝。
         if generation_config is None:
             return True, None
         if not isinstance(generation_config, dict):
@@ -174,6 +184,8 @@ class K3Renderer:
         cls,
         messages: list[dict[str, Any]],
     ) -> None:
+        # render仅在thinking=False时调用；遇到数据矛盾在编码前报错，
+        # 避免tokenizer按关闭思考模式丢弃独立字段后仍把样本当成完整监督记录。
         for index, message in enumerate(messages):
             if message.get("role") != "assistant":
                 continue
@@ -188,6 +200,8 @@ class K3Renderer:
     # 在探测输出的最后一条消息内取 open 到 sep 前的 token 子串，跳过 tokenizer 可能插入的系统消息。
     def _derive_assistant_header(self, assistant_probe: list[int]) -> list[int]:
         """Extract the outer assistant header from remote-tokenizer output."""
+        # 返回切片不含sep，因此可在静态解析时容纳header后的name属性；
+        # 索引范围止于最后EOM，tokenizer若只返回生成头而无结束消息会在构造期明确失败。
         try:
             final_eom = len(assistant_probe) - 1 - assistant_probe[::-1].index(self.eom_id)
         except ValueError as exc:
@@ -217,6 +231,8 @@ class K3Renderer:
     # 确认 assistant probe 有一个正文区间，再对比普通 user 和含控制符字面量 user 的特殊 ID 计数。
     # 若用户内容增加结构 token 计数，就无法可靠识别角色边界，应拒绝该 tokenizer 契约。
     def _validate_tokenizer_contract(self, assistant_probe: list[int]) -> None:
+        # 构造期通过静态probe验证mask扫描所依赖的token隔离，
+        # 并非所有实际行都重新跑同一探测；更换tokenizer实现应重新实例化renderer并检查缓存版本。
         spans = self._assistant_spans(assistant_probe)
         if len(spans) != 1 or self.eom_id not in assistant_probe:
             raise ValueError(
@@ -252,6 +268,8 @@ class K3Renderer:
     # 顺序扫描真实 header，跨过 sep 后开始正文，到 end_of_msg 前结束，返回半开区间 [start,end)。
     def _assistant_spans(self, input_ids: list[int]) -> list[tuple[int, int]]:
         """Return assistant body spans as half-open ``(start, end)`` pairs."""
+        # 找到一条assistant后直接跳到其EOM之后，正文里的嵌套XTML不会另当外层assistant扫描；
+        # 这依赖用户字面控制符不被编码为控制ID，前面的probe正是验证这一前提。
         spans: list[tuple[int, int]] = []
         header_len = len(self.assistant_header_ids)
         i = 0
@@ -286,6 +304,8 @@ class K3Renderer:
         last_turn_only: bool = False,
     ) -> list[int]:
         """Mask assistant bodies, excluding their header and end-of-message token."""
+        # 例外层token=[H,SEP,A,B,CLOSE,EOM]且H占一个槽，正文区间[2,5)，
+        # mask为001110：CLOSE仍监督，EOM不监督；训练语义不能简化成只标自然语言词。
         spans = self._assistant_spans(input_ids)
         if last_turn_only and spans:
             spans = spans[-1:]
@@ -309,6 +329,8 @@ class K3Renderer:
         # 动态 matcher 也必须匹配到 sep 才开始监督，否则会把结构 token 错标为回答内容。
         # 动态 matcher 匹配固定连续 header+sep；若远端流在两者间插入 name 属性，
         # 不具备上方 _assistant_spans 的“向后找 sep”能力，不能据普通无属性样本测试推断两者总等价。
+        # utils.processing.get_assistant_token_ids将此契约交给训练侧动态matcher；
+        # 返回的新header列表包含sep且skip=0，不需要再按换行字符数额外跳过token。
         return [*self.assistant_header_ids, self.sep_id], [self.eom_id], 0
 
     # 先校验样本生成选项并完整编码、计算 mask，再对两者执行相同右截断。
@@ -322,6 +344,8 @@ class K3Renderer:
         last_turn_only: bool = False,
         generation_config: dict[str, Any] | None = None,
     ) -> tuple[list[int], list[int]]:
+        # dataset._tokenize_single随后按sum(loss_mask)过滤并pack；
+        # 本方法只截断、不padding，空监督仍以等长列表返回，让worker统一执行最少监督token策略。
         if not isinstance(max_seq_length, int) or max_seq_length <= 0:
             raise ValueError(f"max_seq_length must be a positive integer, got {max_seq_length!r}")
 

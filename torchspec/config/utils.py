@@ -34,6 +34,8 @@ logger = logging.getLogger(__name__)
 
 
 # 把配置对象转成字典或深拷贝，避免补草稿默认值时反过来修改目标配置。
+# generate_draft_model_config和_normalize_rope_scaling用它隔离嵌套配置；普通dict走deepcopy，不只是拷贝最外层引用。
+# 有to_dict的对象采用其序列化接口；返回的值仍需下游检查类型，不能保证任意输入都变成dict。
 def _copy_config_value(value):
     if hasattr(value, "to_dict"):
         return value.to_dict()
@@ -41,6 +43,8 @@ def _copy_config_value(value):
 
 
 # 复制 RoPE scaling 配置，仅为 YaRN 的缺失/None 字段补兼容默认值，保留明确指定的值。
+# 草稿配置生成器在复制rope_scaling时调用；只补YaRN所需字段，linear等其他缩放不套用YaRN默认。
+# 例如mscale_all_dim=0.0是有效显式值，不能按真假值判成缺失；用is None保留零值。
 def _normalize_rope_scaling(rope_scaling):
     if rope_scaling is None:
         return None
@@ -66,6 +70,8 @@ def _normalize_rope_scaling(rope_scaling):
 
 # 同时检查老式顶层 rope_theta 与新版 rope_parameters；两者矛盾时报错，不猜谁正确。
 # 传 default=None 可区分“目标没有声明”和“目标明确要求 10000”，便于多层配置回退。
+# 配置生成与草稿构造用这个兼容入口；数值统一float使10000和10000.0视为同一频率基底。
+# 它只解析声明，不校验模型权重实际使用哪组频率，也不会重算已有缓存中的RoPE位置表。
 def resolve_rope_theta(config, default: Optional[float] = 10000.0) -> Optional[float]:
     """Return the RoPE base a config asks for, wherever it happens to be stored.
 
@@ -104,6 +110,8 @@ def resolve_rope_theta(config, default: Optional[float] = 10000.0) -> Optional[f
 # 读取目标 text_config 和 tokenizer，复制几何/位置参数并构建单层 Llama 风格 EAGLE3 配置。
 # 多模态 tokenizer 可能新增特殊 token，因此词表以足够容纳 tokenizer 的大小为准。
 # 这里只生成结构字典，不意味着目标模型所有架构都已转换成草稿，也不加载模型训练权重。
+# train_entry、HF导出与最大长度搜索用返回字典构造AutoDraftModelConfig，随后才构建参数或读checkpoint。
+# 因此模板主要控制草稿专属结构；目标共有几何被覆盖、层数被强制为1，不能把此函数当通用多层模型转换器。
 def generate_draft_model_config(
     target_model_path: str, template_config_path: str = None, cache_dir: str = None
 ):

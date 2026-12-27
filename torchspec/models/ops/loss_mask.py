@@ -27,6 +27,7 @@ import torch
 
 # 顺序查找完整 header，跳过 header 后指定 token，再标记直到 end 前的内容。
 # 若未找到 end，则标记剩余尾部；输出原地写入 out，header/end 本身不监督。
+# compute_assistant_loss_mask 预分配全零 out 后调用；扫描器只把内容位置设为 1，若调用者复用非零 out，不会自动清理旧标记。
 @numba.njit(cache=True)
 def _numba_loss_mask(ids, header, header_len, end, end_len, out, skip_after):
     # 这是按整数 token 子串匹配的扫描器，不会解析角色语义或重新 tokenize。
@@ -69,6 +70,7 @@ def _numba_loss_mask(ids, header, header_len, end, end_len, out, skip_after):
 
 
 # 必要时将 CUDA token 搬到 CPU、转 int64 并连续化，确保 Numba 获取稳定的一维数组布局。
+# compute_assistant_loss_mask 的 tensor 输入分支调用；返回 CPU NumPy 视图/数组，输入必须是一维 token 序列，函数不做 flatten。
 def _to_contiguous_int64_numpy(t: torch.Tensor) -> np.ndarray:
     if t.is_cuda:
         t = t.cpu()
@@ -80,6 +82,7 @@ def _to_contiguous_int64_numpy(t: torch.Tensor) -> np.ndarray:
 
 # 把标记 id 转 NumPy，调用扫描器后可只保留最后一段连续 1，再搬回原输入设备。
 # last_turn_only 实际按最后连续内容段截取；skip_after_header 用于处理模板换行与 BPE 合并。
+# data/utils.py 的动态监督 mask 构造调用；模板 header/end token ID 来自 tokenizer，返回 long mask 之后再由批处理 padding。
 def compute_assistant_loss_mask(
     input_ids: torch.Tensor,
     assistant_header_ids: list[int],

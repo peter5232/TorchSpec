@@ -63,6 +63,7 @@ class EnginePool:
     """Round-robin engine selection with semaphore-based concurrency control."""
 
     # 拒绝空引擎列表并建立总信号量；注意并没有为每个引擎分别建立 semaphore。
+    # AsyncInferenceManager 构造时创建；空列表立即失败，零并发额度则会使后续调度没有可用槽，构造没有单独拒绝它。
     def __init__(self, engines: list, max_concurrent_per_engine: int = 1):
         if not engines:
             raise ValueError("engines must be non-empty")
@@ -75,6 +76,7 @@ class EnginePool:
 
     # 返回下一个引擎并环绕索引，不检查这个引擎是否空闲。
     # 因此 round-robin 保证提交顺序轮换，不保证各引擎完成速度相同。
+    # _dispatch_batch 获得全局 semaphore 后调用；返回 actor 句柄，索引推进不代表远端工作已经开始。
     def pick(self):
         """Return the next engine in round-robin order."""
         engine = self._engines[self._next_idx]
@@ -82,16 +84,19 @@ class EnginePool:
         return engine
 
     # 提供共享并发闸门，调用方用 async with 在成功或异常时都归还额度。
+    # _dispatch_batch 用 async with 取得同一个对象，不为每次请求创建新额度池。
     @property
     def semaphore(self) -> asyncio.Semaphore:
         return self._semaphore
 
     # 暴露允许同时挂起的总批次数，上层据此限制 asyncio task 数。
+    # run 日志、_dispatch_ready_batches 限流和吞吐容量估计共用该值；读属性不代表当前空闲数。
     @property
     def max_concurrent(self) -> int:
         return self._max_concurrent
 
     # 返回引擎实例数，用于日志与容量估算，而不是 GPU 总数（一个引擎可能占多张卡）。
+    # manager 的启动/状态日志调用 len；不发任何 Ray RPC，也不检查列表中的 actor 是否仍存活。
     def __len__(self) -> int:
         return len(self._engines)
 
@@ -119,10 +124,12 @@ class MetricsCollector:
     }
 
     # 为各类指标建立独立列表，记录的是每个回包的观测值。
+    # AsyncInferenceManager 持有一份 collector；字典各列表独立，缺少某字段不会影响其他字段计数。
     def __init__(self):
         self._buffer: dict[str, list] = {k: [] for k in self._AGGREGATIONS}
 
     # 仅收集本回包确实包含的字段；不同后端可以只提供部分指标。
+    # _parse_engine_output 验证有 mooncake_key 后调用；不检查数值类型或有限性，生产端须满足指标协议。
     def record(self, output: dict) -> None:
         """Record metrics from a single engine output dict."""
         for key, buffer_key in self._KEYS.items():
@@ -131,6 +138,7 @@ class MetricsCollector:
 
     # 逐字段求观测值的算术平均，延迟额外给 min/max，然后清空本轮列表。
     # 这是回包级平均，不是把不同 token 数的请求按 token 加权后的平均。
+    # manager.flush_metrics 调用；每个字段分母是自己的观测数，flush 后新建空列表，连续两次空读得到 {}。
     def flush(self) -> dict:
         """Return aggregated metrics and reset."""
         metrics = {}
@@ -173,6 +181,7 @@ class AsyncInferenceManager:
 
     # 初始化输入缓冲、并发池、背压阈值和运行开关；记录是否延迟分词及是否执行 decode。
     # return_hidden_states 来自 compute_logits_in_trainer：在训练端重建 logits 可降低传输大词表张量的开销。
+    # controller.setup 创建这个 Ray actor；本构造不启动后台任务，run.remote 才真正推动输入和结果流。
     def __init__(
         self,
         args,
@@ -216,6 +225,7 @@ class AsyncInferenceManager:
 
     # 后台 task 补输入，前台持续提交和收集；停机时取消补货并等待已经发出的任务。
     # 没有 pending task 时 sleep 让出事件循环，避免空转阻止 stop 等 RPC 被处理。
+    # run_training_loop 提交后保存 ObjectRef 用于清理等待；离开循环先取消补货，再 _drain 已提交任务。
     async def run(self) -> None:
         """Main loop: refill runs in background, dispatch → collect in foreground."""
         logger.info(
@@ -247,6 +257,7 @@ class AsyncInferenceManager:
         logger.info("AsyncInferenceManager stopped")
 
     # 不断尝试补充输入并短暂让出控制；实际是否需要补货由 _refill_buffer 的水位判断。
+    # run 用 create_task 启动此协程；补货 RPC 异常会结束这条后台任务，不会自动重启或重试。
     async def _continuous_refill(self) -> None:
         """Background task: continuously refill prompt buffer."""
         while self._running:
@@ -254,11 +265,13 @@ class AsyncInferenceManager:
             await asyncio.sleep(0.001)  # yield to event loop
 
     # 设置协作式退出标志，不取消已提交的引擎工作；run 最后会 drain 在途结果。
+    # _safe_training_cleanup 通过 RPC 调用；返回 None 只说明标志已修改，必须再等待 run 的 ObjectRef 才知道 drain 完成。
     def stop(self) -> None:
         """Signal the main loop to stop after current iteration."""
         self._running = False
 
     # 取走并重置回包统计，另外附加滑动窗口的容量估计。
+    # training_loop 在有训练指标可记录时拉取；回包指标 flush 清零，但 _batch_times 滑动窗口历史不被清空。
     def flush_metrics(self) -> dict:
         """Return aggregated metrics and reset the buffer."""
         metrics = self._metrics.flush()
@@ -268,6 +281,7 @@ class AsyncInferenceManager:
 
     # 用近期各批耗时总和估计单并发槽吞吐，再乘总并发额度估计容量。
     # 多个批次时间可以重叠，因此这个值是容量估计，不应解读为全流水线真实墙钟吞吐。
+    # flush_metrics 开启性能指标时调用；队列最多 50 批与 10 秒窗口共同裁定样本，长历史不会无限增长。
     def _compute_perf_metrics(self) -> dict:
         """Compute throughput metrics over a sliding time window."""
         if not self._batch_times:
@@ -294,6 +308,7 @@ class AsyncInferenceManager:
         }
 
     # 汇总本地缓冲、运行状态和远端样本池，便于区分输入缺货、引擎繁忙和输出积压。
+    # 诊断 RPC 将本地 task/缓冲状态与 get_pool_status 合并；跨 await 前后的两个快照不保证同一时刻一致。
     async def get_status(self) -> dict:
         """Get current status of inference manager."""
         status = {
@@ -307,6 +322,7 @@ class AsyncInferenceManager:
         return status
 
     # 查询控制器样本池；查询异常用 -1 表示未知，避免报告为正常空池。
+    # get_status 调用，也可独立查询；查询失败时 current_pool_size=-1，usage=0 是展示兜底而非证明池为空。
     async def get_pool_status(self) -> dict:
         """Get current sample pool status."""
         try:
@@ -329,6 +345,7 @@ class AsyncInferenceManager:
 
     # 在输入够一批且任务额度未满时创建任务；数据源暂空时也允许不足一批的尾部发出。
     # 每次提交前检查输出池容量，使训练端慢下来时生产端也减速。source_dry 表示本轮取不到，非永久 EOF。
+    # run 的前台循环调用；每轮从本地 deque 取条目再建 task，controller 不再持有这些待推理输入。
     async def _dispatch_ready_batches(self) -> None:
         """Dispatch batches from buffer, up to the engine concurrency limit."""
         while (
@@ -353,6 +370,7 @@ class AsyncInferenceManager:
             self._pending_tasks.add(asyncio.create_task(self._dispatch_batch(entries)))
 
     # 等待任意一个任务完成后立即转发其结果，不等待本轮所有引擎，从而减少快任务被慢任务拖住。
+    # run 确认集合非空后调用；成功结果交 _forward_results，异常 task.result 直接中断本轮收集。
     async def _collect_completed(self) -> None:
         """Wait for at least one dispatch to finish and forward results."""
         # FIRST_COMPLETED 只要求至少一个完成，返回 done 可能包含多个已完成任务。
@@ -368,6 +386,7 @@ class AsyncInferenceManager:
             await self._forward_results(task.result())
 
     # 关闭阶段丢弃尚未提交的输入，等待已提交任务完成并转发结果；不再等待样本池空位。
+    # 仅 run 正常收到停止标志后的收尾调用；清空的是尚未提交的本地 prompt，不会把它们重新放回 controller。
     async def _drain(self) -> None:
         # Currently drain is only called on shutdown, so we don't need to await pool.
         if self._prompt_buffer:
@@ -385,6 +404,7 @@ class AsyncInferenceManager:
 
     # 本地输入低于水位才远程补货；输出池已满时连输入预取也暂停。
     # 一次请求 max(缺口, refill_size) 条，减少逐条 RPC；未取到时设置 source_dry 以触发尾批提交。
+    # 后台 _continuous_refill 调用；get_prompts 是破坏性出队，返回空列表只反映当时暂无输入，后续 epoch 可再补入。
     async def _refill_buffer(self) -> None:
         """Fetch prompts from controller if buffer is below watermark.
 
@@ -418,6 +438,7 @@ class AsyncInferenceManager:
             self._source_dry = True
 
     # 从本地队头最多移走 n 条，不会在这里等待更多输入。
+    # _dispatch_ready_batches 调用的本地出队 helper；不会访问引擎或读取 store，大张量此时尚未生成。
     def _take_batch(self, n: int) -> list[InferenceInput]:
         """Pop up to n entries from internal buffer."""
         n = min(n, len(self._prompt_buffer))
@@ -427,6 +448,7 @@ class AsyncInferenceManager:
 
     # 协作式轮询输出池，满时暂停新提交，停机标志可终止等待。
     # 阈值按样本条数而非精确字节检查；在途请求仍可能完成，所以它不是严格的存储字节上限。
+    # 完整批和尾批提交前都调用；只有运行标志能提前终止等待，没有固定超时或按未完成请求预留容量。
     async def _await_pool_capacity(self) -> None:
         """Block until sample pool has capacity."""
         if self._max_pool_size <= 0:
@@ -471,6 +493,7 @@ class AsyncInferenceManager:
 
     # 将条目整理为引擎统一参数。提前分词时把 ID 列表放入 Ray；延迟分词时传格式化文本。
     # 延迟模式不能沿用旧 token 的 mask，因为后端 tokenizer/多模态展开可能改变位置；mask 应以真实 ID 为准。
+    # _dispatch_batch 在 try 之外调用；格式化文本缺失的 assert 会直接失败 task，不走普通引擎异常的逐样本包装。
     def _prepare_engine_inputs(self, entries: list[InferenceInput]) -> dict:
         """Pack entries into engine.generate() kwargs."""
         packed_loss_mask_list = [e.packed_loss_mask for e in entries]
@@ -503,6 +526,7 @@ class AsyncInferenceManager:
 
     # 在并发额度内选择引擎并等待 generate 或 generate_with_decode，按输入顺序配对返回结果。
     # 结果条数不一致时整批标为异常；actor 死亡通知控制器并停止管理器，普通异常则变为样本级失败。
+    # _dispatch_ready_batches 创建 task 后执行；返回配对列表由 collect/drain 消费，推理结果尚未在此入控制器样本池。
     async def _dispatch_batch(
         self, entries: list[InferenceInput]
     ) -> list[tuple[InferenceInput, dict | Exception]]:
@@ -561,6 +585,7 @@ class AsyncInferenceManager:
 
     # 过滤缺少 Mooncake key 的无效输出，合并输入和引擎元数据，并保留真实 shape/dtype/mask。
     # 同名 metadata 由引擎值覆盖；packed_loss_mask 若引擎提供则优先于预处理值。
+    # _forward_results 对每个非异常回包调用；新 metadata 字典避免直接改写原 entry，返回 None 表示过滤而非重试。
     def _parse_engine_output(self, entry: InferenceInput, output: dict) -> InferenceOutput | None:
         """Convert engine output dict to InferenceOutput."""
         if not isinstance(output, dict) or "mooncake_key" not in output:
@@ -584,6 +609,7 @@ class AsyncInferenceManager:
         )
 
     # 跳过异常和无效回包，将有效结果一次性送入控制器并返回成功条数；此处没有自动重试。
+    # collect/drain 共用交接入口；返回成功条数，但当前调用者不按失败数量补发请求，所以缺样本由更上层耗尽策略处理。
     async def _forward_results(self, results: list[tuple[InferenceInput, Any | Exception]]) -> int:
         """Parse results and forward to controller. Returns success count."""
         inference_results = []

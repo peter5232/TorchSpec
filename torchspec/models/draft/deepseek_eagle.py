@@ -67,6 +67,7 @@ from torchspec.utils.logging import logger, print_with_rank
 
 
 # 相邻维成对做 (-x1,x0)，例如 [a,b,c,d]→[-b,a,-d,c]，区别于 Llama 两半互换。
+# 成对 RoPE helper 和 DSpark 的单张量 helper 共用；偶/奇通道配对后 stack 回原末维，不可替换成 Llama 的前后半拼接旋转。
 def _rotate_half_interleaved(x: torch.Tensor) -> torch.Tensor:
     """Interleaved-pair rotation: pairs dims (0,1), (2,3), ..."""
     x1 = x[..., ::2]
@@ -75,6 +76,7 @@ def _rotate_half_interleaved(x: torch.Tensor) -> torch.Tensor:
 
 
 # 从 NeoX 布局 cos/sin 取前半并 repeat_interleave 成相邻频率对，再按位置旋转 Q/K。
+# DeepSeek attention 和 anchored _qkv 调用；共享一组 position_ids 只适用于两侧序列位置一一对应的 Q/K。
 @torch.compile(dynamic=True)
 def _apply_rotary_pos_emb_interleaved(q, k, cos, sin, position_ids, unsqueeze_dim=1):
     """Apply RoPE with interleaved rotation, accepting neox-layout cos/sin."""
@@ -103,6 +105,7 @@ class DeepSeekMLAAttention(nn.Module):
 
     # 构造 2H 输入的低秩 Q/KV 投影，KV 压缩结果拆为 latent 和共享 rope 键。
     # 输出投影输入为 heads*v_head_dim，不是 heads*qk_head_dim；两种宽度不可混用。
+    # DeepSeekDecoderLayer 的 sdpa/flex 分支均继承这套参数；输入宽度 2H 对应 embedding 与历史 hidden 的拼接，不是压缩 KV 秩。
     def __init__(self, config: DeepseekV3Config):
         super().__init__()
         self.config = config
@@ -153,6 +156,7 @@ class DeepSeekMLAAttention(nn.Module):
         self.softmax_scale = self._compute_softmax_scale()
 
     # 调用共享 RoPE 构造器，只给 qk_rope_head_dim 分配频率表，nope 维保持未旋转。
+    # 自身构造器调用，K3DSparkMLAAttention 也借用该方法；只给 rope 子维建表，nope 和 value 维不旋转。
     def _init_rope(self):
         """Rotate only the rope side dims, so the cache is built at qk_rope_head_dim."""
         self.rotary_emb = build_rotary_embedding(
@@ -160,6 +164,7 @@ class DeepSeekMLAAttention(nn.Module):
         )
 
     # 一般为 1/sqrt(qk_head_dim)，YaRN 时还乘 mscale²，使分数缩放与 RoPE 扩展一致。
+    # 初始化缓存标量供 SDPA/Flex/anchored 使用；YaRN 的全维 mscale 已体现在 scale 中，不能在调用处额外再乘一次。
     def _compute_softmax_scale(self) -> float:
         """Compute softmax scale, incorporating YaRN mscale if applicable."""
         rope_scaling = self.config.rope_scaling
@@ -175,6 +180,7 @@ class DeepSeekMLAAttention(nn.Module):
 
     # 返回 Q[B,H,S,Dqk]、K_nope[B,H,S,Dnope]、共享 K_rope[B,1,S,Drope]、V[B,H,S,Dv]。
     # KV 先低秩归一化再展开到每头，Q 可选择直接投影或低秩两段投影。
+    # dense/flex forward 及 anchored 的 query 分支调用；尚未旋转的单头 k_rope 单独返回，避免先跨头复制再做相同旋转。
     def _project_qkv(
         self, hidden_states: torch.Tensor
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -220,6 +226,7 @@ class DeepSeekMLAAttention(nn.Module):
 
     # 仅对 Q/K 的 rope 子维用 position_ids+lck 旋转，再广播共享 rope 键并拼回 nope 部分。
     # lck 表示训练展开深度，不能当作缓存总 token 数。
+    # 两个 attention forward 根据各自 cache 布局计算 lck 后调用；返回完整 Q/K，value 沿原投影结果直接传入 attention。
     def _apply_rope_and_assemble(
         self,
         query_states: torch.Tensor,
@@ -255,6 +262,7 @@ class DeepSeekMLAAttention(nn.Module):
 
     # 无缓存时走普通 SDPA；有缓存时使用 [B,H,depth,S,D] 布局，首块做因果注意力。
     # 后续深度只取与 query 同一序列槽的对角键，共用一个 softmax 后再加权所有 V。
+    # DeepSeekDecoderLayer 的 sdpa 路径调用；cached 分支依赖外层传加性 attention_mask，首轮键做因果区域，后续轮只加同槽键。
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -354,6 +362,7 @@ class DeepSeekMLAFlexAttention(DeepSeekMLAAttention):
 
     # 把每深度 S 个键沿序列维追加，以 past_seen_tokens//S 恢复深度。
     # 用 causal+suffix BlockMask 表达同一训练链，短序列使用 eager flex，长序列使用编译包装。
+    # DeepSeekDecoderLayer 的 flex 路径调用；返回拼平轮次的 K/V，下一次以缓存 token 数除 q_len 恢复深度，不能混用 SDPA 五维缓存。
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -414,6 +423,7 @@ class DeepSeekMLAFlexAttention(DeepSeekMLAAttention):
 
 class DeepSeekDecoderLayer(nn.Module):
     # 选择 SDPA 或 Flex MLA，建立 embedding/hidden 两路 norm 和残差 MLP；其他后端明确拒绝。
+    # Eagle3DeepseekV2ForCausalLM 创建唯一 midlayer；后端只支持 sdpa/flex，配置其他名字在参数执行前即拒绝。
     def __init__(self, config: DeepseekV3Config, attention_backend: str = "sdpa"):
         super().__init__()
         self.hidden_size = config.hidden_size
@@ -436,6 +446,7 @@ class DeepSeekDecoderLayer(nn.Module):
         self.post_attention_layernorm = LlamaRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
     # 分别 norm embedding 与 hidden 后拼成 2H 给 MLA，注意力输出加原 hidden，再经 pre-norm MLP 残差。
+    # backbone 将 embedding/hidden 传到这里；残差来自未归一化 hidden，两个输入各自 norm 后拼接，最终输出尚未 final norm。
     def forward(
         self,
         input_emb: torch.Tensor,
@@ -481,6 +492,7 @@ class Eagle3DeepseekV2ForCausalLM(Eagle3DraftModel):
 
     # 建立教师多层特征融合、MLA 单层骨干和 final norm/head；裁剪词表时注册映射缓冲。
     # 输入 embedding 仍使用 target 全词表，即使输出 draft 词表较小。
+    # AutoEagle3DraftModel 按 DeepseekV3Config 分派；本类仅创建草稿层，教师特征由独立 target 数据链提供。
     def __init__(self, config: DeepseekV3Config, attention_backend: str = "sdpa") -> None:
         super().__init__(config)
 
@@ -528,10 +540,12 @@ class Eagle3DeepseekV2ForCausalLM(Eagle3DraftModel):
         )
 
     # 查 target 词表 embedding，返回 [B,T,H] 供每个展开深度融合。
+    # dense/anchored wrapper 用 target 词表索引调用；裁剪仅限制输出 head，输入 embedding 仍覆盖完整词表。
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
 
     # 验证最后维等于融合投影输入宽度，可逐路 RMSNorm，再用 fc 压缩到 draft hidden_size。
+    # 训练 wrapper 在初始深度调用；先检查 K*Htarget 宽度，逐层 norm 可选，输出 [B,S,Hdraft] 供反馈链起点。
     def project_hidden_states(self, hidden_states: torch.Tensor) -> torch.Tensor:
         expected_size = self.fc.in_features
         if hidden_states.size(-1) != expected_size:
@@ -547,11 +561,13 @@ class Eagle3DeepseekV2ForCausalLM(Eagle3DraftModel):
         return self.fc(hidden_states)
 
     # 对层残差输出做 final norm，再执行 dense/low-rank 输出头，返回 draft 词表分数。
+    # 公开的非 fused logits 路径；训练 _calculate_loss 用 get_lm_head_params 重现相同 final norm 与输出头。
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
         norm_hidden_states = self.norm(hidden_states)
         return self.lm_head(norm_hidden_states)
 
     # 将统一训练接口参数原样传给 midlayer，返回隐藏态与后端布局的缓存，避免包装层重复归一化。
+    # Eagle3Model 每深度调用或 checkpoint 重算；只委托 midlayer，缓存布局由选择的 attention 后端决定，不在这里转换。
     def backbone(
         self,
         input_embeds: torch.Tensor,

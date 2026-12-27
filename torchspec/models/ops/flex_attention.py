@@ -58,6 +58,7 @@ class WrappedFlexAttention:
     _compiled_flex_attention = None
 
     # 进程内只创建一个包装实例，反复请求不会产生新的编译函数对象。
+    # compile_friendly_flex_attention 的 eager 分支请求实例；这里保证实例唯一，不保证所有 Q/K/V 形状共用同一个已生成内核。
     def __new__(cls, *args, **kwargs):
         if cls._instance is None:
             # Create a new instance if one doesn't already exist
@@ -65,6 +66,7 @@ class WrappedFlexAttention:
         return cls._instance
 
     # 首次创建 torch.compile(flex_attention)，初始化禁用外层递归捕获，随后复用同一 callable。
+    # 单例每次构造语法仍会进入 __init__，标志避免重复 torch.compile 包装；真正编译通常在首次具体张量调用时发生。
     @torch.compiler.disable(recursive=False)
     def __init__(self):
         """
@@ -77,11 +79,13 @@ class WrappedFlexAttention:
             self._is_flex_compiled = True
 
     # 返回已缓存的编译函数本身；真正的 Q/K/V 调用由 compile_friendly 包装器执行。
+    # 外层的 WrappedFlexAttention()() 第二对括号调用它；返回 callable 后，Q/K/V 和 kwargs 才传给该 callable。
     def __call__(self):
         return self._compiled_flex_attention
 
 
 # 外部 eager 调用使用缓存编译函数，已在 torch.compile 捕获中则直接调用原始 flex，避免嵌套编译问题。
+# Llama/DeepSeek Flex 和 DFlash/K3 attention 使用；参数原样传递，mask/GQA/scale 的数值策略由各调用点指定。
 def compile_friendly_flex_attention(
     query: torch.Tensor,
     key: torch.Tensor,
@@ -106,6 +110,7 @@ _compiled_create_block_mask = None
 
 # 单个 128×128 以内的小形状保持 eager，较大形状懒初始化 dynamic=True 的 mask builder。
 # DFlash 的锚点每步变化，mask 构建本身的开销也需控制，不能只优化 attention kernel。
+# DFlash 的动态锚点 mask 与 Eagle3 fallback 调用；全局只缓存 builder，返回的 BlockMask 内容仍按本次谓词重新构造。
 def compile_friendly_create_block_mask(
     mask_mod,
     B,
@@ -145,6 +150,7 @@ def compile_friendly_create_block_mask(
 
 
 # 把首轮因果区域与后续同槽对角区域作 OR；每行代表一条训练链而不是 packed 样本集合。
+# _make_eagle3_block_mask fallback 及 FA4 _build_eagle3_mask_pair 使用；lck 仅用于命名，不改变可见关系。
 def generate_eagle3_mask(Q_LEN: int, KV_LEN: int, lck: int = 0):
     """Eagle3 causal+suffix mask_mod.
 
@@ -156,10 +162,12 @@ def generate_eagle3_mask(Q_LEN: int, KV_LEN: int, lck: int = 0):
     """
 
     # q>=kv 自然只覆盖首轮前缀：后续 kv 已大于所有当前 q，不会误入因果区域。
+    # or_masks 将其与 suffix 谓词组合；忽略 b/h 说明每个样本、每个头采用相同链结构，padding 需另有契约保证。
     def causal_mask(b, h, q_idx, kv_idx):
         return q_idx >= kv_idx
 
     # 要求 kv 在首轮之后，且 (kv-q) 是 Q_LEN 的整数倍，保证每轮只连接同一序列槽。
+    # or_masks 对首轮之外的列使用该同槽规则；Q_LEN 必须是每轮物理跨度，不能换成只计有效监督 token 的数量。
     def suffix_mask(b, h, q_idx, kv_idx):
         return (kv_idx >= Q_LEN) & ((kv_idx - q_idx) % Q_LEN == 0)
 
@@ -174,6 +182,7 @@ def generate_eagle3_mask(Q_LEN: int, KV_LEN: int, lck: int = 0):
 # 不物化 Q×KV 布尔网格，直接用块号公式构造八组 count/index 张量。
 # Q_BS/KV_BS=r：每个 Q 块有 r 个首轮三角 PARTIAL 块，每个后续轮也有 r 个对角 PARTIAL 块。
 # 索引表仍按 n_q×n_kv 的宽度补齐，节省的是 token 级网格，不是严格 O(非零块数) 的紧凑存储。
+# build_eagle3_block_mask 通过 eager 或编译 builder 调用；返回八张纯 tensor，BlockMask 的 Python 闭包留在外层包装。
 def _build_eagle3_block_mask_tensors(
     Q_LEN: int,
     KV_LEN: int,
@@ -283,10 +292,12 @@ def _build_eagle3_block_mask_tensors(
 
     # flex_attention iterates these directly; force contiguous storage.
     # 将块计数复制成 [B,H,n_blocks] 连续张量，满足 kernel 读取的批/头布局。
+    # 外层用于四类块计数；contiguous 物化广播副本，满足内核按 B/H 独立连续读取的布局。
     def _expand_1d(t):
         return t.unsqueeze(0).unsqueeze(0).expand(B, H, -1).contiguous()
 
     # 将块索引表扩成 [B,H,n_rows,n_cols] 并连续化，未用槽由 count 限制读取。
+    # 外层用于四类块索引表；与对应 count 配套，padding 的零索引不表示必须额外访问 KV 块 0。
     def _expand_2d(t):
         return t.unsqueeze(0).unsqueeze(0).expand(B, H, -1, -1).contiguous()
 
@@ -308,6 +319,7 @@ _compiled_build_tensors = None
 
 
 # 懒编译纯张量构造器并缓存；不把携带 Python mask 闭包的 BlockMask 对象作为编译返回值。
+# build_eagle3_block_mask 的非嵌套编译分支调用；只初始化编译 callable，不在此函数内分配具体长度的索引表。
 @torch.compiler.disable(recursive=False)
 def _get_compiled_build_tensors():
     global _compiled_build_tensors
@@ -321,6 +333,7 @@ def _get_compiled_build_tensors():
 
 
 # 整数解释为方块，二元组解释为 (Q_BS,KV_BS)，支持 Blackwell 的 256×128 矩形 tile。
+# 解析构造器、dispatcher 和公共缓存入口共用；统一二元组顺序是 Q/KV，后续整除判断依赖这个方向。
 def _normalize_block_size(BLOCK_SIZE) -> tuple[int, int]:
     """Accept BLOCK_SIZE as int or (Q_BS, KV_BS) tuple; return (Q_BS, KV_BS)."""
     if isinstance(BLOCK_SIZE, int):
@@ -331,6 +344,7 @@ def _normalize_block_size(BLOCK_SIZE) -> tuple[int, int]:
 
 # 校验序列/块对齐与完整轮数，生成稀疏元数据，再包装带精确元素谓词的 BlockMask。
 # FULL 是首轮严格下三角块，PARTIAL 含对角与 suffix；两者分开让 kernel 减少 mask 求值。
+# _make_eagle3_block_mask 在对齐条件成立时调用；返回的元素谓词仍要配合 PARTIAL 块使用，FULL 块可免求谓词。
 def build_eagle3_block_mask(
     Q_LEN: int,
     KV_LEN: int,
@@ -377,6 +391,7 @@ def build_eagle3_block_mask(
     )
 
     # 对边界 PARTIAL 块执行精确 token 级判断：首轮因果，后续按 Q_LEN 余数匹配同槽。
+    # BlockMask 持有此闭包供 attention 处理 PARTIAL 块；与解析生成的块列表必须描述同一 causal+suffix 关系。
     def mask_mod(b, h, q, kv):
         causal = (kv < Q_LEN) & (q >= kv)
         suffix = (kv >= Q_LEN) & ((kv - q) % Q_LEN == 0)
@@ -399,6 +414,7 @@ def build_eagle3_block_mask(
 
 
 # 满足块对齐和整轮条件时走解析构造，否则走通用 create_block_mask，保持小尺寸测试也可用。
+# 公共 eagle3_block_mask 或 LRU 缓存 miss 进入；仅在公式前提不成立时调用通用 builder，返回接口不区分两种生成方式。
 def _make_eagle3_block_mask(
     Q_LEN: int,
     KV_LEN: int,
@@ -467,6 +483,7 @@ def _make_eagle3_block_mask(
 
 
 # 用形状、设备、块尺寸和深度为 LRU 键复用只读 mask；缓存对象不可由调用方原地修改。
+# eagle3_block_mask 的 eager 入口调用；LRU 持有 tensor 对象，返回同一对象节省构造，但会让原地修改影响后续请求。
 @lru_cache(maxsize=128)
 def _cached_eagle3_block_mask(
     Q_LEN: int,
@@ -490,6 +507,7 @@ def _cached_eagle3_block_mask(
 
 
 # 外层编译中直接构造；eager 时解析 CUDA 当前设备编号后查 LRU，避免 cuda 字符串跨设备误复用。
+# LlamaFlexAttention/DeepSeekMLAFlexAttention 每深度调用；缓存键包含 KV 长度，展开到新深度会取另一张 mask，旧深度可跨批复用。
 def eagle3_block_mask(
     Q_LEN: int,
     KV_LEN: int,

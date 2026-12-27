@@ -31,6 +31,8 @@ import torch
 
 
 # 遍历范围尝试 UDP bind 并返回候选；后续服务端口可能使用 TCP，此检查不保证 TCP 端口已被保留。
+# main 分别为 RPC 和 HTTP 选候选；socket 立即关闭，不在 master 启动前持有端口。
+# 这是本机探测，没有确认 Mooncake 后续使用的 TCP 地址能绑定，因此启动失败仍由 launch_mooncake_master 检查。
 def find_free_port(start=10000, end=60000):
     for port in range(start, end):
         try:
@@ -44,6 +46,8 @@ def find_free_port(start=10000, end=60000):
 
 
 # 用 UDP connect 选择到外部地址的本地路由地址，失败回退回环；这里没有发送应用层探测报文。
+# main 用结果拼客户端访问地址；UDP connect 只让内核选择路由，不证明远端可达。
+# 回退 127.0.0.1 适合同机测试，不代表多节点环境中其他机器能访问此地址。
 def get_local_ip():
     try:
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -56,6 +60,8 @@ def get_local_ip():
 
 
 # 依次检查构建目录、PATH、mooncake 包内二进制，找不到返回 None 供启动函数明确退出。
+# 供 launch_mooncake_master 调用；返回路径或 None，搜索顺序让显式构建目录优先于安装包。
+# exists 只证明文件存在，执行权限和二进制依赖仍由 subprocess 启动时检验。
 def find_mooncake_master_bin():
     if "MOONCAKE_BUILD_DIR" in os.environ:
         path = os.path.join(os.environ["MOONCAKE_BUILD_DIR"], "mooncake-store/src/mooncake_master")
@@ -80,6 +86,8 @@ def find_mooncake_master_bin():
 
 
 # 启动带 HTTP 元数据服务的 master，注册退出清理并短暂等待，进程立即退出时打印 stderr 后失败。
+# main 先启动服务再设置环境和构造引擎；两秒后仅检查进程尚存，不做 HTTP/RPC 就绪握手。
+# stdout/stderr 使用 PIPE，脚本只在启动失败时读 stderr；它不是持续消费服务日志的监督进程。
 def launch_mooncake_master(host, grpc_port, http_port):
     binary = find_mooncake_master_bin()
     if binary is None:
@@ -97,6 +105,8 @@ def launch_mooncake_master(host, grpc_port, http_port):
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
     # 正常退出时终止临时 master，五秒不结束则 kill，防止测试留下服务进程。
+    # 闭包持有 proc，在 Python 正常退出时由 atexit 调用；先 poll 避免重复终止已退出的进程。
+    # 这是 main 的 finally 之外的兜底，强制 kill 解释器等情形不会保证执行 atexit。
     def _cleanup():
         if proc.poll() is None:
             proc.terminate()
@@ -118,6 +128,8 @@ def launch_mooncake_master(host, grpc_port, http_port):
 
 
 # 为测试设置 TCP 协议、地址及固定缓冲容量，这些环境必须在 SGLang 子进程启动前准备。
+# 由 main 在引擎构建前调用；固定使用 TCP，使集成检查不依赖 RDMA 配置。
+# 三个容量分别供对象存储池、读入和写入暂存使用，数值相近不表示它们共享同一块内存。
 def set_mooncake_env(host, grpc_port, http_port):
     os.environ["MOONCAKE_LOCAL_HOSTNAME"] = host
     os.environ["MOONCAKE_MASTER_SERVER"] = f"{host}:{grpc_port}"
@@ -129,6 +141,9 @@ def set_mooncake_env(host, grpc_port, http_port):
 
 
 # 启动补丁引擎做零新 token 请求，按实际 prompt 长度读回辅助/最后隐状态，检查形状、非零及数值有限性，再删除对象。
+# 串起 SGLang 补丁→Mooncake 发布→EagleMooncakeStore.get→形状与基本数值检查；没有与独立 HF teacher 做逐元素对照。
+# 默认辅助层是本测试自己的 [2,L//2,L-3]，不是主训练入口的通用层选择策略；小模型还需检查索引有效性。
+# 只读取返回的第一个 key 并在成功时删除；此程序覆盖单请求基本连通性，不检验高并发、分层 PP manifest 或重试恢复。
 def test_spec_training(model_path, aux_layer_ids=None):
     import sglang as sgl
 
@@ -279,6 +294,8 @@ def test_spec_training(model_path, aux_layer_ids=None):
 
 
 # 解析小模型与捕获层，启动服务并设置环境，失败打印 traceback；finally 负责收尾 master。
+# 脚本入口负责临时 master 生命周期，test_spec_training 负责引擎/存储正常路径清理。
+# finally 中 wait 超时仍会抛出，随后 atexit 还有 kill 兜底；异常报告不等于已证明全部资源优雅关闭。
 def main():
     parser = argparse.ArgumentParser(description="Test sglang spec training patch")
     parser.add_argument(

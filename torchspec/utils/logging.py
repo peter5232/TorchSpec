@@ -33,6 +33,8 @@ _tb_writer = None
 
 
 # 读取 TORCHSPEC_LOG_LEVEL 并查 logging 常量；这是环境配置解析，不会改变模型计算。
+# setup_logger在模块导入和actor初始化时读取；有效值应对应logging等级常量，例如INFO/DEBUG。
+# 注意当前except只捕获ValueError，缺失属性通常抛AttributeError，不能据warning文本推断任意非法字符串都安全回退。
 def _get_logger_level():
     level_str = os.getenv("TORCHSPEC_LOG_LEVEL", "INFO").upper()
     try:
@@ -43,6 +45,8 @@ def _get_logger_level():
 
 
 # 按 actor 选 logger，移除旧 handler 并禁用父 logger 传播，安装统一格式的 StreamHandler 后返回。
+# 模块级logger由此创建；调用者可为actor再建独立名字，避免同一行同时经本地handler和父logger输出两次。
+# handlers.clear只移除引用，与setup_file_logging的逐个close不同；重复初始化需注意旧外部handler的生命周期。
 def setup_logger(log_level=None, actor_name=None, ip_addr=None):
     logger_name = "TorchSpec" if actor_name is None else f"TorchSpec-{actor_name}"
     _logger = logging.getLogger(logger_name)
@@ -71,6 +75,7 @@ logger = setup_logger()
 
 # 未配置目录时不操作；否则替换旧 FileHandler，按 role/IP/rank/时间戳组织文件路径。
 # 目录或 NFS 不可写仅记录 warning，不让日志失败终止训练。
+# 各actor初始化传角色/rank调用，输出供多机排障按节点关联；group/rank是业务标签，不保证全局唯一进程身份。
 def setup_file_logging(
     role: str,
     rank: int | str,
@@ -116,6 +121,7 @@ def setup_file_logging(
 
 
 # 分布式已初始化时加 rank 前缀，否则标记 non-distributed，便于统一查看单进程调试日志。
+# 提供训练调试统一入口，先检查分布式可用/已初始化，故可用于建组之前；与直接get_rank的print_on_rank0契约不同。
 def print_with_rank(message):
     if dist.is_available() and dist.is_initialized():
         logger.info(f"rank {dist.get_rank()}: {message}")
@@ -124,12 +130,15 @@ def print_with_rank(message):
 
 
 # 只在全局 rank 0 输出消息；调用前必须已初始化 distributed。
+# 供已建组的训练代码减少重复日志；所有rank仍可调用，只是非0不输出，不包含barrier或其他同步。
 def print_on_rank0(message):
     if dist.get_rank() == 0:
         logger.info(message)
 
 
 # primary 创建主 W&B run 和可选 TensorBoard writer；secondary 加入已有 W&B run。
+# train_entry建立primary后把run id带入actor参数，训练worker再以secondary关联；TensorBoard只在primary创建。
+# kwargs仅转发给W&B初始化，配置与该函数签名需要一致；此入口不负责提交训练指标，实际log在控制循环中。
 def init_tracking(args, primary: bool = True, **kwargs):
     global _tb_writer
     if primary:
@@ -146,12 +155,15 @@ def init_tracking(args, primary: bool = True, **kwargs):
 
 
 # 读取模块级 SummaryWriter；未启用或关闭后返回 None。
+# 控制循环在写标量前取当前writer；返回None时应跳过写入，避免为每个rank另开一套重复事件文件。
 def get_tb_writer():
     """Return the module-level TensorBoard SummaryWriter, or None if not initialized."""
     return _tb_writer
 
 
 # 先 flush 再关闭 TensorBoard writer，并清空全局引用，避免残留待写事件。
+# 训练主循环退出时调用；flush确保排队事件交给writer，随后清空引用使再次关闭成为空操作。
+# 如果flush/close本身抛错，代码不会继续执行清空语句；这里没有吞掉磁盘错误。
 def close_tb_writer():
     """Flush and close the TensorBoard writer."""
     global _tb_writer

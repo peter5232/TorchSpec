@@ -52,6 +52,7 @@ class DSparkModel(DFlashModel):
     """DSpark training wrapper (DFlash backbone + Markov/L1/confidence heads)."""
 
     # 选用共享 DFlash 的 decay 路径，同时保存 CE/L1/confidence 三项权重；骨干构造保持一致。
+    # DSparkTrainer 使用该包装器；super 只建立共享骨干所需状态，随后覆盖本变体 CE/L1 系数，置信度系数独立保存。
     def __init__(
         self,
         draft_model,
@@ -77,6 +78,7 @@ class DSparkModel(DFlashModel):
         self.confidence_head_alpha = float(confidence_head_alpha)
 
     # L1 或启用的置信度目标都需要教师分布；即便 L1 系数为零，也可能仍需 last_hidden_states。
+    # 继承的 DFlashTrainer._forward 和 LM head 初始化都读取它；confidence 软标签也需教师分布，所以仅检查 L1 系数不充分。
     @property
     def uses_target_hidden_states(self) -> bool:
         # The confidence head regresses onto an accept rate derived from the
@@ -87,6 +89,7 @@ class DSparkModel(DFlashModel):
 
     # 所有 K 个槽都预测新 token，因此用 exp(-k/gamma)，k=0 权重为 1。
     # 这与 DFlash 跳过锚点槽后使用 exp(-(k-1)/gamma) 的索引不同。
+    # 本类 forward 将 [1,1,K] 权重广播到 [B,N,K]；无衰减时返回全一，仍需乘监督前缀 mask。
     def _decay_weights(self, device: torch.device) -> torch.Tensor:
         """exp(-k/gamma) over within-block position k (DeepSpec convention).
 
@@ -101,6 +104,7 @@ class DSparkModel(DFlashModel):
     # 标签为 anchor+j+1，前驱为 anchor token 或前一个真实标签；这是 teacher forcing。
     # 有效 mask 经 cumprod 只保留连续监督前缀，L1 对齐教师 hidden[标签位置-1]。
     # alpha=1-0.5*L1 作为 detach 的 BCE 软标签，三个分子共享 decay 权重分母交给 trainer 累加。
+    # DSparkTrainer 复用 DFlash 的批准备/累加接口；本方法同时返回组合 loss 的分子和分项日志，不能把父类的槽 0 排除规则搬进来。
     def forward(
         self,
         input_ids: torch.Tensor,

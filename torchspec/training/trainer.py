@@ -81,6 +81,7 @@ class DeferredTrainMetrics:
 
     # 等待计时结束事件（或 D2H 完成事件），才能把 pinned CPU 数值转换为 Python 指标。
     # 保留 metric_step 防止延迟一轮的指标被记到当前步；读取结束后释放 CUDA 源张量引用。
+    # train_from_queue 在提交下一窗口后调用，flush_pending_metrics 处理尾项；finalize_values 来自 Eagle 闭包。
     def finalize(self) -> dict:
         if self.step_events is not None:
             self.step_events[1].synchronize()
@@ -119,6 +120,7 @@ class Trainer(abc.ABC):
 
     # 建立设备/并行上下文，并初始化模型、优化器、Mooncake、评估缓存及性能记录状态。
     # assistant 标记供动态 loss mask 使用；单线程 I/O executor 负责异步写评估缓存。
+    # 具体 Eagle/DFlash 子类先调用本构造，再通过 TrainerActor.init 进入 init_model；进程组必须此前已经建立。
     def __init__(self, args: Namespace):
         self.args = args
 
@@ -160,6 +162,7 @@ class Trainer(abc.ABC):
 
     # 普通路径把全部 rank 作为 DP；USP 的 draft_dp 只连接不同样本副本。
     # USP 参数梯度则用覆盖所有 rank 的 grad_sync_mesh 同步，因为不同 SP rank 持有同一样本的不同位置。
+    # 仅构造阶段调用，固定后续 cache_rank/dp_group/grad_sync_mesh；dp_rank 是子组坐标而非全局 rank。
     def _setup_device_mesh(self) -> None:
         world_size = dist.get_world_size()
         rank = dist.get_rank()
@@ -200,10 +203,12 @@ class Trainer(abc.ABC):
 
     # 返回构造权重的上下文工厂：rank 0 在 CPU 真正分配，其他 rank 在 meta 上只建立形状。
     # 后续 fsdp2_load_full_state_dict 广播实际值，避免每个进程重复读完整权重。
+    # Eagle/DFlash init_model 获取工厂后 with init_context()；返回工厂而非已经进入的上下文，保持构造范围明确。
     def _get_init_weight_context_manager(self):
         """Meta-device context for non-rank-0 processes to save memory."""
 
         # 为 rank 0 返回 CPU 设备上下文，使模型构造阶段不提前占满 GPU。
+        # 仅 rank 0 分支返回此闭包；调用它创建 torch.device 上下文，不读取任何 checkpoint。
         def cpu_init_weights():
             return torch.device("cpu")
 
@@ -217,6 +222,7 @@ class Trainer(abc.ABC):
 
     # 从参数或给定配置创建训练侧读取客户端；replace 保留原配置不被原地改写。
     # 把写入池和全局段设为零，随后在当前 GPU 上 setup 并持有 store 供 fetcher 复用。
+    # 训练/评估队列绑定时按需共用一个 store；直接重复调用本入口会替换引用，没有自动关闭旧客户端。
     def init_mooncake_store(
         self,
         mooncake_config: Optional[MooncakeConfig] = None,
@@ -242,6 +248,7 @@ class Trainer(abc.ABC):
 
     # 把控制器队列接到 DataLoader/collator；USP 明确要求每个 DP rank 的 batch 为 1。
     # 开启预取时后台读取到 CPU，主线程再搬 GPU，避免 TCP 读取与 GPU 计算直接争用。
+    # TrainerActor.set_train_queue 是远程入口，controller.setup 决定 per_dp_rank_batch_size；模型前向不直接接触 Ray 队列。
     def set_train_queue(
         self,
         queue,
@@ -314,6 +321,7 @@ class Trainer(abc.ABC):
 
     # 独立建立评估读取器和 collator，并清空内存评估缓存。
     # 评估数据仍来自 Mooncake，但缓存完成后可重复评估，不必反复运行 teacher。
+    # TrainerActor.set_eval_queue 绑定后 cache_eval_samples 才消费；再次绑定会重置 _eval_cache，不能作为无损换队列操作。
     def set_eval_queue(
         self,
         queue,
@@ -350,6 +358,7 @@ class Trainer(abc.ABC):
         )
 
     # 从评估 fetcher 最多消费 count 个元素，把张量移到 CPU 后追加缓存，返回累计缓存数。
+    # generate_eval_cache 经训练组和 Actor 层进入；islice 遇到源耗尽可少于 count，返回值仍为实际缓存总量。
     def cache_eval_samples(self, count: int) -> int:
         # 这里的 sample 已经过 DataLoader/collator，不是 store 中的原始变长张量。
         # controller/setup.py 固定评估 fetcher 的 batch_size=1，所以一项对应一条序列，
@@ -365,6 +374,7 @@ class Trainer(abc.ABC):
 
     # 等待上次写入完成，再对缓存列表取快照提交后台线程；各全局 rank 写自己的文件。
     # 列表快照并非 tensor 深拷贝，调用者不应在写盘期间原地修改缓存内容。
+    # 训练组 RPC 等到的是 submit 完成；磁盘错误记录在 Future，load/close 或下次保存等待时才暴露。
     def save_eval_cache(self, cache_dir: str) -> None:
         if not getattr(self, "_eval_cache", None):
             return
@@ -376,6 +386,7 @@ class Trainer(abc.ABC):
         rank = self.cache_rank
 
         # 先 torch.save 到 .tmp，再 os.replace 发布文件，避免读者观察半写入的评估缓存。
+        # 单线程 _io_executor 执行此闭包，使用提交时的 rank 和列表快照；不在后台调用任何 GPU collective。
         def _save() -> None:
             os.makedirs(cache_dir, exist_ok=True)
             path = os.path.join(cache_dir, f"eval_rank_{rank}.pt")
@@ -387,6 +398,7 @@ class Trainer(abc.ABC):
         self._eval_cache_save_future = self._io_executor.submit(_save)
 
     # 等待 Future 并传播写盘异常；完成后清空引用，供下一次保存或关闭使用。
+    # save_eval_cache/load_eval_cache/close 共用等待入口；result 抛错时不会走到清引用，后续再次等待仍会看到失败。
     def _wait_for_eval_cache_save(self) -> None:
         fut = self._eval_cache_save_future
         if fut is not None:
@@ -395,6 +407,7 @@ class Trainer(abc.ABC):
 
     # 先等异步保存，按 cache_rank 读取对应缓存并使用 mmap 延迟映射。
     # 文件缺失或读取损坏返回 0；成功返回可用于后续评估的缓存元素数。
+    # setup_eval 经 RayTrainGroup 查询每 rank 命中；失败返回 0 不清空此前已有缓存，返回码与内存内容应分开理解。
     def load_eval_cache(self, cache_dir: str) -> int:
         # Safe guard to wait for eval cache save to complete.
         self._wait_for_eval_cache_save()
@@ -417,6 +430,7 @@ class Trainer(abc.ABC):
 
     # 执行一个累积窗口并推进 profiler；Eagle 返回延迟对象时先提交当前步，再兑现上一步指标。
     # 首步可能返回空字典，最后一份指标必须通过 flush_pending_metrics 收尾。
+    # TrainerActor 转发 step/num_batches，内部 _train_core_from_queue 选择子类 hooks；此层统一管理延迟指标生命周期。
     def train_from_queue(self, step: int, num_batches: int) -> dict:
         if self.data_fetcher is None:
             raise RuntimeError("Data fetcher not initialized. Call set_train_queue first.")
@@ -446,6 +460,7 @@ class Trainer(abc.ABC):
         return metrics
 
     # 取出并清空最后一个待兑现指标对象；无待处理值时返回空字典，避免重复记录。
+    # Actor 的 flush_pending_train_metrics 调用；先取出并清引用再 finalize，因此失败不会自动保留一份可重试任务。
     def flush_pending_metrics(self) -> dict:
         """Materialize the final deferred training metrics, if any."""
         pending = self._pending_train_metrics
@@ -455,6 +470,8 @@ class Trainer(abc.ABC):
     # 消费 num_batches 个 microbatch；只有最后一个触发梯度同步、dump 和优化器更新。
     # FSDP2 用 set_requires_gradient_sync，replicate 用 no_sync；子类负责 loss 缩放和 backward。
     # 计时用 CUDA Event 测设备执行，data_time 用 CPU 时钟测取数等待，二者不能简单当作互斥时间相加。
+    # 本函数把供料、同步控制、子类训练目标和 optimizer 接在一起；DFlash 的分母归一化在 _train_step 内完成，
+    # Eagle 的统计延迟在 _aggregate_metrics 中建立，二者都仍由同一窗口调度。
     def _train_core_from_queue(self, step: int, num_batches: int) -> dict:
         """Training loop skeleton.
 
@@ -577,6 +594,7 @@ class Trainer(abc.ABC):
         return metrics
 
     # 用 islice 限制本轮消费数量，队列中的剩余样本留给后续优化器步。
+    # 只被公共训练循环使用；islice 限制已取 batch 数，不主动等待整窗口就绪或保证能取满 num_batches。
     def _iter_batches_from_queue(self, num_batches: int):
         yield from itertools.islice(self.data_fetcher, num_batches)
 
@@ -586,6 +604,7 @@ class Trainer(abc.ABC):
 
     # checkpoint_dir 未配置时直接返回；否则交给分布式 checkpoint.save 保存训练状态。
     # force_sync 目前只是接口兼容参数，此实现未据此选择异步保存。
+    # Actor/save_model 和 RayTrainGroup 保存链最终进入；checkpoint.load/finalize_load 是与其对应的恢复两阶段。
     def save_model(self, step: int, force_sync: bool = False) -> None:
         if not self.args.checkpoint_dir:
             return
@@ -593,6 +612,7 @@ class Trainer(abc.ABC):
 
     # 把模型 config 和权重转换为 serving schema 后写入 config.json/pytorch_model.bin。
     # 有自定义转换方法时必须调用它，训练内部参数名不一定是推理引擎期望的名字。
+    # save_draft_model_for_serving 的正常/回退路径共用此写盘 helper；output_dir 必须已建立，写文件不是原子发布。
     def _write_serving_artifacts(self, model, state_dict: dict, output_dir: str) -> None:
         if hasattr(model, "config"):
             config = (
@@ -609,6 +629,7 @@ class Trainer(abc.ABC):
 
     # 把本 rank 异常转成字符串，通过 Gloo all_gather_object 收集后返回首个错误。
     # 这样写盘 rank 失败时其他 rank 也能走一致的失败/回退分支，避免卡在集合通信。
+    # 自定义 serving schema 导出成功/失败都共同调用；返回的是首个非空字符串，不保留远端异常 traceback 对象。
     def _synchronize_serving_error(self, error: Exception | None) -> str | None:
         if not dist.is_initialized():
             return None if error is None else f"{type(error).__name__}: {error}"
@@ -621,6 +642,7 @@ class Trainer(abc.ABC):
 
     # 先集体收集完整 CPU state_dict，再由 dp_rank 0 写推理可加载的权重。
     # 自定义 schema 下 FULL_SHARD 收集失败不可退回局部分片 state_dict；replicate 才尝试完整本地权重回退。
+    # train_entry 的 scratch draft 初始化及 loop 的周期同步共用；导出后引擎仍需 update_weights_from_disk 才更新副本。
     def save_draft_model_for_serving(self, output_dir: str) -> None:
         """Save draft model in HuggingFace format for serving update."""
         os.makedirs(output_dir, exist_ok=True)
@@ -723,10 +745,13 @@ class Trainer(abc.ABC):
             dist.barrier()
 
     # 委托 checkpoint.load 返回恢复载荷；RNG、步数和 continual-training 收尾由 finalize_load 负责。
+    # 这是公共兼容包装；当前两类 init_model 直接调用 checkpoint.load 再 finalize_load，不通过本方法自动完成恢复。
     def load_checkpoint(self) -> dict | None:
         return checkpoint.load(self)
 
     # 等待评估缓存写完并关闭线程池，再释放 Mooncake 客户端持有的传输资源。
+    # 显式生命周期接口；当前 TrainerActor 没有同名转发，controller.loop 的推理清理也没有调用它。
+    # 因此不能仅因训练循环结束就推断该训练侧 I/O executor 已 shutdown。
     def close(self) -> None:
         self._wait_for_eval_cache_save()
         self._io_executor.shutdown(wait=True)
@@ -739,6 +764,7 @@ class Trainer(abc.ABC):
     # ------------------------------------------------------------------
 
     # 读取 input_ids 的 [B,S] 与可选 hidden_states 形状，仅输出 batch 定位信息，不打印张量值。
+    # 公共循环仅在 DEBUG 开启时调用；默认要求 batch 有二维 input_ids，可选 hidden_states 不存在也能记录。
     def _log_batch_debug(self, batch: dict, step: int, batch_idx: int, num_batches: int) -> None:
         batch_size = batch["input_ids"].shape[0]
         seq_len = batch["input_ids"].shape[1]
@@ -752,10 +778,12 @@ class Trainer(abc.ABC):
         )
 
     # 仅在配置 dump 路径且下一次优化器步未超过 max_dump_steps 时启用调试快照。
+    # _maybe_dump 在 global_step 递增前查询，所以 +1 表示即将完成的窗口；不按 microbatch 索引计算上限。
     def _should_dump_step(self) -> bool:
         return bool(self.save_debug_train_data and (self.global_step + 1) <= self.max_dump_steps)
 
     # 在更新权重之前提取当前模型梯度和权重 CPU 副本，并委托模型专用 dump hook 写盘。
+    # 公共循环在最后一个 microbatch 后且 optimizer.step 前调用；只有 _should_dump_step 为真才搬梯度/权重到 CPU。
     def _maybe_dump(self, batch: dict, step_metrics: dict, step: int, batch_idx: int) -> None:
         if not self._should_dump_step():
             return
@@ -770,6 +798,7 @@ class Trainer(abc.ABC):
         )
 
     # 基类不写文件；子类可把统一的 batch、梯度、权重和自身损失指标组织成可比较快照。
+    # _maybe_dump 的扩展点；Eagle3Trainer 覆盖实现，DFlash 沿用空实现，即使配置 dump 也没有模型专用文件写入。
     def _save_dump_data(
         self,
         *,
@@ -787,6 +816,7 @@ class Trainer(abc.ABC):
     # ------------------------------------------------------------------
 
     # 子类契约：建立模型及优化器并处理恢复；返回启动步信息，基类不规定具体模型结构。
+    # TrainerActor.init 调用具体子类实现；抽象声明本身不创建模型，成功返回值不等于 global_step。
     @abc.abstractmethod
     def init_model(self, *args, **kwargs) -> int:
         """Initialize model, optimizer, and load checkpoint.
@@ -798,6 +828,7 @@ class Trainer(abc.ABC):
 
     # 子类契约：对一个 microbatch 前向及反向，返回用于窗口汇总的指标张量。
     # 不能在这里调用 optimizer.step，更新归公共循环统一管理。
+    # 由 _train_core_from_queue 在同步上下文中调用；Eagle 与 DFlash 实现各自损失缩放，但不得在 hook 内多更新一步。
     @abc.abstractmethod
     def _train_step(
         self,
@@ -818,6 +849,7 @@ class Trainer(abc.ABC):
         ...
 
     # 子类契约：全部 microbatch 完成并更新优化器后汇总指标；grad_norm 是裁剪前的范数。
+    # 由 _train_core_from_queue 在 global_step 加一后调用；Eagle 可返回 DeferredTrainMetrics，运行时契约比此处 dict 标注更宽。
     @abc.abstractmethod
     def _aggregate_metrics(
         self, all_step_metrics: list[dict], step: int, *, grad_norm: torch.Tensor = None

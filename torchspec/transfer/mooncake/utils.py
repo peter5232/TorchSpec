@@ -43,6 +43,8 @@ from torchspec.utils.logging import logger
 # 依次采用构建目录环境变量、PATH 搜索、用户目录默认构建路径；只返回路径，调用者负责存在性检查。
 def resolve_mooncake_master_bin() -> str:
     """Resolve the path to the mooncake_master binary."""
+    # launch_mooncake_master 在驱动进程预检，MooncakeMaster.start 在 actor 节点再解析；
+    # 两处使用各自环境和文件系统，因此本地存在二进制不能证明远端存在。
     if "MOONCAKE_BUILD_DIR" in os.environ:
         return os.path.join(os.environ["MOONCAKE_BUILD_DIR"], "mooncake-store/src/mooncake_master")
 
@@ -63,6 +65,8 @@ def _subprocess_preexec():
     - PR_SET_PDEATHSIG: Kernel sends SIGTERM when the parent (Ray worker) dies,
       preventing orphans on crashes.
     """
+    # 仅作为 Popen 的 preexec_fn 在子进程执行；父 actor 的进程组保持不变，
+    # 后续 killpg(child_pid, ...) 因而不会把整个 Ray worker 组一起终止。
     os.setpgrp()
     PR_SET_PDEATHSIG = 1
     ctypes.CDLL("libc.so.6").prctl(PR_SET_PDEATHSIG, signal.SIGTERM)
@@ -79,6 +83,8 @@ class MooncakeMaster(RayActor):
 
     # 初始化空子进程和地址信息；实际启动等待显式 start 调用。
     def __init__(self):
+        # launch_mooncake_master 创建远程 actor 后再发 start；构造器不启动服务，
+        # 使 Ray 能先确定节点位置，再由 start 用该节点地址发布端点。
         self._process = None
         self._info = {}
 
@@ -105,6 +111,8 @@ class MooncakeMaster(RayActor):
             FileNotFoundError: If binary is not found.
             RuntimeError: If process fails to start.
         """
+        # _info 只在启动检查成功后写入；本函数没有“已有进程则返回”的幂等保护，
+        # 同一 actor 重复 start 可能覆盖旧句柄，正常编排只启动一次。
         mooncake_bin = resolve_mooncake_master_bin()
         if not os.path.exists(mooncake_bin):
             raise FileNotFoundError(f"mooncake_master binary not found at {mooncake_bin}")
@@ -156,6 +164,8 @@ class MooncakeMaster(RayActor):
     # 检查子进程 poll 状态，说明进程还活着；并不探测服务实际处理能力。
     def health_check(self) -> bool:
         """Check if the subprocess is still running."""
+        # launch 返回后的监督方可用此检查本地子进程存活；True 不保证 HTTP 元数据或 gRPC
+        # 已经能处理业务，也不保证任何推理 worker 的客户端健康。
         if self._process is None:
             return False
         return self._process.poll() is None
@@ -163,6 +173,8 @@ class MooncakeMaster(RayActor):
     # 返回启动时保存的 master 地址与元数据端口，供其他 actor 构造连接配置。
     def get_info(self) -> dict:
         """Return the master address and metadata port."""
+        # Ray 调用会序列化该小字典；直接本地调用得到的是内部 _info 引用，
+        # 此函数不复制字典、不探测新地址，shutdown 后也可能仍看到原启动信息。
         return self._info
 
     # 给 stdout 或 stderr 启一个守护读取线程，持续消费管道以避免子进程因日志塞满而阻塞。
@@ -170,7 +182,11 @@ class MooncakeMaster(RayActor):
         """Start a daemon thread that reads lines from stream and logs them."""
 
         # 逐行解码子进程输出，替换无效 UTF-8 并去尾换行，带通道名写入调试日志。
+        # stdout/stderr 各用一线程，避免只读一个管道时另一个塞满；线程不保存到实例，
+        # shutdown 等的是子进程，未显式 join 这些读日志线程。
         def _reader():
+            # 闭包持有传入 stream，读到 EOF 才自然结束；不按 master 的 health 状态主动退出，
+            # 因此子进程关闭管道才是正常结束条件。
             for line in stream:
                 if isinstance(line, bytes):
                     line = line.decode("utf-8", errors="replace")
@@ -184,6 +200,8 @@ class MooncakeMaster(RayActor):
     # 向整个进程组发送 SIGTERM 并限时等待，失败再 SIGKILL，防止只杀包装脚本留下真实服务。
     def shutdown(self):
         """Gracefully terminate the subprocess and its entire process group."""
+        # 主进程已退出时此分支不进入；killpg 的兜底路径也没有第二次 wait。
+        # 本方法是尽力终止，不是逐个确认所有后代进程已经被操作系统回收。
         if self._process is not None and self._process.poll() is None:
             try:
                 os.killpg(self._process.pid, signal.SIGTERM)
@@ -197,6 +215,8 @@ class MooncakeMaster(RayActor):
 
     # 析构兜底终止仍存活的进程组，避免 actor 回收后 master 成为孤儿进程。
     def __del__(self):
+        # 不能在析构中依赖驱动进程发 Ray RPC，因此直接使用本 actor 保存的 Popen 句柄；
+        # 控制器主动 shutdown 仍是主要关闭入口。
         process = getattr(self, "_process", None)
         if process is not None and process.poll() is None:
             try:
@@ -229,6 +249,8 @@ def check_mooncake_master_available(
         RuntimeError: If either service is unreachable.
     """
     # gRPC port check (TCP connect)
+    # 各在线引擎 init 在加载权重前调用；两个探测顺序执行，每次都有 timeout，
+    # 所以总耗时可能接近两倍 timeout，且 HTTP 探测没有发送 /metadata 路径请求。
     try:
         grpc_host, grpc_port_str = master_server_address.rsplit(":", 1)
         grpc_port = int(grpc_port_str)
@@ -280,6 +302,8 @@ def launch_mooncake_master(args):
     Returns:
         The MooncakeMasterActor handle, or None if binary not found.
     """
+    # train/offline 编排用返回 actor 管理服务；找不到二进制或 start 异常会返回 None，
+    # 调用方不能把 None 当成已启动，只能依赖已有外部服务或后续连接探测失败。
     from torchspec.ray.ray_actor import node_affinity_for_ip
 
     master_addr = getattr(args, "mooncake_master_server_address", None)
@@ -344,6 +368,8 @@ def launch_mooncake_master(args):
 
     # 进程退出时最多等待十秒远程 shutdown；清理异常被忽略，避免退出钩子遮盖原始失败。
     def _cleanup():
+        # 闭包保留 actor 句柄，atexit 只是驱动正常退出时的兜底；
+        # 强制终止进程不会保证 Python 退出钩子运行，子进程另有父进程死亡信号保护。
         try:
             ray.get(actor.shutdown.remote(), timeout=10)
         except Exception:

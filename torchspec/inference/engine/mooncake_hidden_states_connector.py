@@ -64,6 +64,8 @@ HIDDEN_STATES_DTYPE_STR = "bfloat16"
 
 # 规范请求 ID 以构造可兼容的存储键；调度端生成清单和 worker 写入必须使用同一转换。
 def _sanitize_mooncake_key(key: str) -> str:
+    # build_connector_meta 与两个 worker 发布路径都调用它，保证清单键与实际键同源；
+    # 有损替换不具备去重作用，原始请求 ID 仍应在活跃请求之间唯一且不发生规范化碰撞。
     sanitized = re.sub(r"[^a-zA-Z0-9_-]", "_", key)
     if sanitized and sanitized[0].isdigit():
         sanitized = "k" + sanitized
@@ -84,6 +86,8 @@ def _extract_from_kv_cache(
     """
     # 两个长度为 S 的高级索引逐元素配对，不形成 S×S 的笛卡尔积；中间的 : 保留全部捕获层。
     # 输入 [B,L,P,H] 经索引得到 [S,L,H]，这里 B 是物理页数，绝非训练 batch size。
+    # 只在 staging 回退的 _pending_save_tensors 使用；传入 slot_mapping 已按请求逻辑位置
+    # 展开，因此这里不再做排序，物理页号大小与训练序列先后无关。
     block_size = kv_cache.shape[2]
     return kv_cache[
         slot_mapping // block_size,
@@ -101,6 +105,8 @@ def _slot_mapping_from_block_ids(
     device: torch.device,
 ) -> torch.Tensor:
     """Compute a complete slot mapping from finished-request block IDs."""
+    # _pending_save_tensors 用实际 hidden cache 的 page_size 调用；
+    # 普通 attention cache 可能使用不同块长，拿那组页号或页长代入会读到错误 token。
     block_ids_gpu = torch.tensor(block_ids, dtype=torch.int64, device=device)
     offsets = torch.arange(page_size, dtype=torch.int64, device=device)
     # 广播先得到 [页数, P]，按行展平保留请求的页表顺序；不能给 block_ids 排序。
@@ -123,6 +129,8 @@ def _cache_layer_fragments(
     multi-buffer put can concatenate those block slices into the exact
     ``(num_tokens, hidden)`` object consumed by training.
     """
+    # _publish_pending_saves_from_registered_cache 用返回片段构造一个层对象；
+    # layer_position 是捕获轴下标，如 layer_ids=[2,4,8] 中模型槽8对应 position=2，而不是索引8。
     if kv_cache.dim() != 4:
         raise ValueError(f"Expected a 4D LBNHC cache, got shape={tuple(kv_cache.shape)}")
     num_blocks, num_layers, block_size, hidden_size = kv_cache.shape
@@ -194,6 +202,8 @@ class MooncakeHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
     # 返回 False，声明不优先使用跨层块布局；实际布局仍通过缓存组和注册时校验确定。
     @property
     def prefer_cross_layer_blocks(self) -> bool:
+        # vLLM 在规划 KV 布局时读取此属性；False 仅是布局偏好，
+        # 实际张量 shape/stride 仍需 register_kv_caches 和 _cache_layer_fragments 校验。
         return False
 
     # 解析隐藏缓存组、页长、捕获层及并行拓扑，分别初始化调度端字典与 worker 缓存引用。
@@ -204,6 +214,8 @@ class MooncakeHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
         role: KVConnectorRole,
         kv_cache_config: Optional["KVCacheConfig"] = None,
     ):
+        # 调度端通常没有真实 GPU cache，worker 后续才通过 register_kv_caches 交给本对象；
+        # 此处字典与缓存引用不能跨实例互读，跨进程传递只依赖 MooncakeConnectorMetadata。
         super().__init__(
             vllm_config=vllm_config,
             role=role,
@@ -251,6 +263,8 @@ class MooncakeHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
 
     # 要求捕获层严格递增且末项等于模型层总数，保证最后槽确实是末层之后的 pre-norm 状态。
     def _check_layer_layout(self) -> None:
+        # 例如模型8层、列表[2,4,8]合法，[4,2,8]或[2,2,8]会拒绝；
+        # 只含[8]虽能通过该检查，_num_training_layers 的 max(...,1) 不等于真有一个辅助槽，配置应包含所需辅助层。
         if not self._layer_ids:
             raise ValueError(
                 "MooncakeHiddenStatesConnector requires a non-empty "
@@ -277,6 +291,8 @@ class MooncakeHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
         Latest vLLM places the hidden-state cache in group zero on the
         scheduler side and exposes the concrete group specs on workers.
         """
+        # 组号是 request_finished_all_groups 中 tuple 的下标，不是层号或 PP rank；
+        # 没有具体配置时返回0依赖 vLLM 调度端把 hidden cache 放零组的约定。
         if kv_cache_config is None:
             return 0
 
@@ -300,12 +316,16 @@ class MooncakeHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
     # worker 从具体缓存组规格读页长，调度端尚无缓存配置时用引擎缓存页长。
     @staticmethod
     def _get_cache_block_size(vllm_config, kv_cache_config, group_id: int) -> int:
+        # 构造期取得的页长稍后与真实 cache.shape[2] 比较；
+        # 这一步使调度端页表展开与 worker 的页内 token 坐标采用同一粒度。
         if kv_cache_config is None:
             return vllm_config.cache_config.block_size
         return kv_cache_config.kv_cache_groups[group_id].kv_cache_spec.block_size
 
     # 懒读取并缓存 vLLM TP rank，读取失败按零处理；后续据此限制重复写入者。
     def _get_tp_rank(self) -> int:
+        # _ensure_mooncake_store 用该值决定是否发布；异常回退成0会被缓存，
+        # 因此应在 vLLM 分布式上下文已就绪后第一次调用，不能把回退当作成功发现真实 rank。
         if self._tp_rank is None:
             try:
                 from vllm.distributed import get_tensor_model_parallel_rank
@@ -317,6 +337,8 @@ class MooncakeHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
 
     # 懒读取当前 PP 阶段号，非分布式可退到零，供捕获层归属计算使用。
     def _get_pp_rank(self) -> int:
+        # _local_layer_positions 以该阶段号计算层归属；它不是 Ray actor.node_rank，
+        # 同一节点上可以承载多个 PP rank，不能用节点数直接推导捕获层归属。
         if self._pp_rank is None:
             try:
                 from vllm.distributed import get_pp_group
@@ -329,6 +351,8 @@ class MooncakeHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
     # 按本 PP 阶段的层区间筛选捕获列表的位置；捕获槽表示层执行之后，因此使用 start < id <= end。
     # 返回的是捕获列表下标，而不是模型层号；用它索引缓存的层轴。
     def _local_layer_positions(self) -> list[int]:
+        # 每个 worker cache 的捕获轴仍用全局列表下标，返回值不压缩编号；
+        # 例如本阶段只负责 position=[2,3]，下游必须取 cache[:,2,:] 与 cache[:,3,:]，不能改用0/1。
         if self._pp_size == 1:
             return list(range(self.num_hidden_states))
 
@@ -350,6 +374,8 @@ class MooncakeHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
     # 缺少 master 地址时提前失败，避免推理成功却从未发布训练数据。
     @staticmethod
     def _check_mooncake_env() -> None:
+        # 构造期仅验证环境存在地址字符串，不执行 TCP 探测；
+        # 实际连接创建延迟到 _ensure_mooncake_store，环境值错误仍会在那里失败。
         if not os.environ.get("MOONCAKE_MASTER_SERVER") and not os.environ.get(
             "MOONCAKE_MASTER_HOST"
         ):
@@ -361,6 +387,8 @@ class MooncakeHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
 
     # 只让每个 TP 组的 rank 0 创建存储；配置从引擎事先导出的环境读取，并绑定当前 CUDA 设备。
     def _ensure_mooncake_store(self) -> bool:
+        # 每个 PP 阶段的 TP rank0 都可建立一个 store，所以“仅rank0”不等于全模型只有一个发布进程；
+        # 各阶段只发 _local_layer_positions 负责的层，联合组成完整训练清单。
         if self._mooncake_setup_done:
             return self._mooncake_store is not None
 
@@ -392,14 +420,19 @@ class MooncakeHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
     # ==============================
     # 此连接器只生产训练隐状态，没有从远端恢复 KV 的任务，因此该生命周期回调为空。
     def start_load_kv(self, *args, **kwargs: Any) -> None:
+        # vLLM worker 按 connector 生命周期调用，但本连接器只生产 hidden；
+        # 这里不会把 Mooncake 的 _hs 对象解释成 attention K/V 并装回模型。
         pass
 
     # 没有远端层加载需要等待；保留空实现满足 vLLM connector 接口。
     def wait_for_layer_load(self, layer_name: str) -> None:
+        # 对应 start_load_kv 的空加载契约；不执行 barrier，也不意味着等待任何后台 put。
         pass
 
     # 只暴露已经完成的后台写入错误，不等待仍在途的写入；消费者会逐键等待可见性。
     def wait_for_save(self):
+        # 方法名由 vLLM 接口规定，实际只做非阻塞错误检查；
+        # 训练侧逐键等待负责读就绪，原始 cache 页是否能释放则由 get_finished 的发送集合负责。
         if self._mooncake_store is not None:
             # Do not serialize the engine step behind the RDMA write.  Readers
             # wait for the published keys before moving bytes; here we only
@@ -408,6 +441,8 @@ class MooncakeHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
 
     # 定位唯一 CacheOnlyAttentionLayer，保存缓存张量并校验页长，随后尝试将其直接注册为 RDMA 源。
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
+        # vLLM worker 交入缓存引用，本对象不分配或复制缓存；
+        # self.cache_layers 中唯一项是专用 CacheOnlyAttentionLayer，不是逐个 transformer decoder block 的名字。
         from vllm.model_executor.models.extract_hidden_states import (
             CacheOnlyAttentionLayer,
         )
@@ -435,6 +470,8 @@ class MooncakeHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
         Mooncake clients, CUDA-VMM registration failures, and non-RDMA configs
         retain the existing registered staging-buffer path.
         """
+        # 注册长度用 numel*element_size，默认完整 cache 分配符合该跨度；
+        # _cache_layer_fragments 虽允许块/层 stride，任意有空洞的四维 view 不一定能用这个长度覆盖所有源地址。
         assert self._kv_cache is not None
         self._cache_gpu_direct_registered = False
         if not self._kv_cache.is_cuda or self._kv_cache.dtype != torch.bfloat16:
@@ -496,6 +533,8 @@ class MooncakeHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
     ) -> None:
         # Latest vLLM extracts completed hidden-state caches from get_finished.
         # Per-layer metadata is not guaranteed to contain a complete request.
+        # 本接口故意无副作用：chunked prefill 的单层回调可能只包含一个后缀，
+        # 若在这里上传会与调度端声明的完整 prompt shape 不一致。
         pass
 
     # 按结束请求页号 gather 全序列，再为本阶段每个捕获层输出独立 _hs 和 _ids 对。
@@ -505,6 +544,8 @@ class MooncakeHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
         pending: _PendingSave,
         local_positions: list[int],
     ) -> list[tuple[str, torch.Tensor]]:
+        # 返回的每层 slice 共享本次 gather 分配，不再借用原页；
+        # 只是物理存储独立，不意味着 GPU gather 已在 CPU 返回时执行完，仍依赖同一计算流的排队顺序。
         assert self._kv_cache is not None
 
         num_tokens = pending.token_ids.shape[0]
@@ -548,6 +589,8 @@ class MooncakeHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
     # 优先用已注册缓存直接发送；否则 gather 后把多个请求/层的张量装进固定容量 staging 批次。
     # 单张量超过容量立即失败，不能靠分批绕过它；只有多张量累计超限才提前提交当前批次。
     def _publish_pending_saves(self, pending_saves: list[_PendingSave]) -> None:
+        # get_finished 在 worker 调用；即使没有本地捕获层也可正常返回，
+        # 该阶段无需写数据，但上层仍参与 PP barrier 以推进统一的请求完成协议。
         local_positions = self._local_layer_positions()
         if not local_positions:
             return
@@ -565,6 +608,8 @@ class MooncakeHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
 
         # 将已收集的键和张量交给存储，再清空闭包中的列表及字节计数，开始下一缓冲批次。
         def submit() -> None:
+            # 闭包提交后重新绑定列表，使下一批不会原地修改已交给 store 的 keys；
+            # put_raw_tensors 可能仍在异步传输，缓冲复用等待由 store 而非本闭包完成。
             nonlocal keys, tensors, used_bytes
             if keys:
                 self._mooncake_store.put_raw_tensors(keys, tensors)
@@ -599,6 +644,8 @@ class MooncakeHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
         local_positions: list[int],
     ) -> None:
         """Publish layer objects straight from registered LBNHC cache pages."""
+        # hidden 的同步多片段 put 与 ids 的 staging put 是两个发布阶段；
+        # 后者失败不会自动回滚前者，消费端须等完整 hs/ids 清单，不能把某层 hidden 可见当成事务提交。
         assert self._kv_cache is not None
         hidden_keys: list[str] = []
         hidden_ptrs: list[list[int]] = []
@@ -677,6 +724,8 @@ class MooncakeHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
     ) -> tuple[set[str] | None, set[str] | None]:
         # 本次回调参数不是发布任务来源；使用调度端明确携带页号的 pending_saves，
         # 避免只有“完成 ID”却无法定位完整序列，或把上轮已移交的任务重复发布。
+        # 捕获 BaseException 是为本地失败后仍进入 PP barrier；barrier 本身若失败仍会直接抛出，
+        # 它不广播 local_error 内容，其他阶段成功到达也不代表本阶段所有异步 staging 已成功。
         del finished_req_ids
         pending_saves: list[_PendingSave] = []
         if self.has_connector_metadata():
@@ -725,12 +774,15 @@ class MooncakeHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
         request: "Request",
         num_computed_tokens: int,
     ) -> tuple[int | None, bool]:
+        # 调度器在分配前询问外部命中；返回(0,False)使本请求仍从正常计算路径产生完整隐状态，
+        # 不会因为 Mooncake 有旧样本而跳过前缀 token 的捕获。
         return 0, False
 
     # 断言外部 token 数为零，守住只写连接器不参与外部 KV 加载的边界。
     def update_state_after_alloc(
         self, request: "Request", blocks: "KVCacheBlocks", num_external_tokens: int
     ):
+        # num_external_tokens=0 与上述匹配回调配套；本方法没有登记加载任务或改变 blocks 所有权。
         assert num_external_tokens == 0, "This connector is store-only"
 
     # 先把待发布任务移交本轮 metadata，再为新请求缓存 token 和可提前返回的形状/逐层清单。
@@ -739,6 +791,8 @@ class MooncakeHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
         self,
         scheduler_output: SchedulerOutput,
     ) -> KVConnectorMetadata:
+        # 一次 metadata 同时携带之前已结束请求的保存任务，并登记本轮新请求；
+        # 刚登记的请求不会立即进入 pending_saves，要等 request_finished 带着最终页表来排队。
         meta = MooncakeConnectorMetadata()
         # 调度端先把上一轮结束的请求打包给 worker，再清空本地待发队列。
         # 不能从 worker 对象读取 _pending_saves：两端 Python 实例根本不共享这些字典。
@@ -795,6 +849,8 @@ class MooncakeHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
         request: "Request",
         block_ids: list[int],
     ) -> tuple[bool, dict[str, Any] | None]:
+        # 返回 metadata 可先到用户层，页仍被暂扣用于下轮 worker 发布；
+        # 所以 VllmEngine 拿到格式完整的清单，不意味着远端所有层对象已经完成传输。
         req_id = request.request_id
         token_ids = self._request_token_ids.pop(
             req_id,
@@ -818,10 +874,14 @@ class MooncakeHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
         request: "Request",
         block_ids: tuple[list[int], ...],
     ) -> tuple[bool, dict[str, Any] | None]:
+        # 例如普通KV组0、hidden组1，则只转交 block_ids[1]；
+        # 即使两组页号恰好相同也不能混用，因为分配器和页长可完全不同。
         cache_group_ids = block_ids[self._cache_layer_group_id] if block_ids else []
         return self.request_finished(request, cache_group_ids)
 
     # 向 vLLM 声明所需 LBNHC 布局；本实现使用的具体缓存视图为 [块, 捕获层, 页内 token, H]。
     @classmethod
     def get_required_kvcache_layout(cls, vllm_config: VllmConfig) -> str | None:
+        # vLLM 在创建缓存前查询这个类方法，返回布局字符串约束后端视图；
+        # 本函数不重排现有 tensor，后续页内连续性校验仍必须执行。
         return "LBNHC"

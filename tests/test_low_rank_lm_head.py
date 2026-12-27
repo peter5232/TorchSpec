@@ -60,6 +60,7 @@ def _build(**overrides):
     return AutoEagle3DraftModel.from_config(config, torch_dtype=torch.float32)
 
 
+# 为教师头拒绝加载测试创建隔离目录，并注册 unittest 清理；只存本地合成权重，不访问 Hub。
 def _tmpdir(test: unittest.TestCase) -> Path:
     directory = tempfile.TemporaryDirectory()
     test.addCleanup(directory.cleanup)
@@ -68,6 +69,7 @@ def _tmpdir(test: unittest.TestCase) -> Path:
 
 # divisor=8 得 rank=8；down [8,64]、up [128,8] 共 1536 个参数，比稠密头少 6656 个。
 class TestLowRankHead(unittest.TestCase):
+    # H=64、V=128、divisor=8 应产生秩8的两段参数；检查尺寸和总数，只验证构造几何，数值等价由下一测试覆盖。
     def test_shapes_and_parameter_count(self):
         head = LowRankHead(H, V, DIVISOR)
 
@@ -89,10 +91,12 @@ class TestLowRankHead(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "at least 2"):
                 LowRankHead(H, V, bad)
 
+    # 传 divisor=65 使整数秩变零；要求 LowRankHead 立即拒绝，不能创建零宽投影后延迟报错。
     def test_divisor_larger_than_hidden_size_is_rejected(self):
         with self.assertRaisesRegex(ValueError, "leaves no rank"):
             LowRankHead(H, V, H + 1)
 
+    # 使用不同于共享常量的 divisor=4，确认 rank 真正由 H//divisor 推导，而不是固定为测试默认8。
     def test_rank_is_hidden_size_over_divisor(self):
         self.assertEqual(LowRankHead(H, V, 4).rank, H // 4)
 
@@ -105,6 +109,7 @@ class TestLowRankHead(unittest.TestCase):
 
 # 未配置除数时走 dense，配置除数时走因子头；低秩组合要求完整输出词表，32 对 128 显式拒绝。
 class TestBuildLmHead(unittest.TestCase):
+    # 未设置 rank 字段且词表尺寸相同，调用生产 build_lm_head；断言默认结构仍是稠密 Linear。
     def test_no_rank_gives_a_dense_linear(self):
         config = AutoDraftModelConfig.from_dict(dict(_EAGLE3))
 
@@ -112,6 +117,7 @@ class TestBuildLmHead(unittest.TestCase):
 
         self.assertIsInstance(head, nn.Linear)
 
+    # 在同一配置仅增加 divisor=8；检查工厂把显式选项路由到 LowRankHead，不在这里比较前向数值。
     def test_rank_gives_a_factorized_head(self):
         config = AutoDraftModelConfig.from_dict({**_EAGLE3, "lm_head_rank_divisor": DIVISOR})
 
@@ -119,6 +125,7 @@ class TestBuildLmHead(unittest.TestCase):
 
         self.assertIsInstance(head, LowRankHead)
 
+    # 输出32行、教师128词且配置低秩，要求工厂拒绝未经定义的低秩+裁剪组合。
     def test_pruned_vocabulary_is_rejected(self):
         config = AutoDraftModelConfig.from_dict({**_EAGLE3, "lm_head_rank_divisor": DIVISOR})
 
@@ -130,11 +137,13 @@ class TestBuildLmHead(unittest.TestCase):
 class TestProject(unittest.TestCase):
     """The loss path takes the two factors rather than a materialized head."""
 
+    # [5,64] hidden 与 [128,64] 权重、up=None 进入生产损失 helper；与一次 F.linear 比较守住稠密分支。
     def test_dense_path_is_a_single_projection(self):
         hidden, weight = torch.randn(5, H), torch.randn(V, H)
 
         torch.testing.assert_close(_project(hidden, weight, None), F.linear(hidden, weight))
 
+    # 给独立随机 down/up，参考显式 up@down；比较 [5,128] logits，防止把两段顺序或转置方向写反。
     def test_factorized_path_matches_the_dense_equivalent(self):
         hidden = torch.randn(5, H)
         down, up = torch.randn(RANK, H), torch.randn(V, RANK)
@@ -146,6 +155,7 @@ class TestProject(unittest.TestCase):
 
 # 检查 loss 能拿到可选 up 因子、冻结覆盖两段、全模型可训练参数之差等于两种 head 的参数差。
 class TestModelIntegration(unittest.TestCase):
+    # 真实 Auto 草稿启用低秩后读取两个 getter；断言交给 fused loss 的第一段为 [8,64]、第二段为 [128,8]。
     def test_draft_exposes_both_factors_to_the_loss(self):
         model = _build(lm_head_rank_divisor=DIVISOR)
 
@@ -156,12 +166,14 @@ class TestModelIntegration(unittest.TestCase):
         self.assertEqual(tuple(projection.shape), (RANK, H))
         self.assertEqual(tuple(up.shape), (V, RANK))
 
+    # 同一草稿不配 divisor，检查第二段 getter 返回 None，防止 loss 将普通 head 再投影一次。
     def test_dense_draft_reports_no_second_factor(self):
         model = _build()
 
         self.assertFalse(model.is_lm_head_factorized)
         self.assertIsNone(model.get_lm_head_up_weight())
 
+    # freeze_lm_head 后两段权重都不可训练，而 Q 投影仍可训练；验证冻结范围没有漏掉 up 或误覆盖骨干。
     def test_freeze_covers_both_factors(self):
         model = _build(lm_head_rank_divisor=DIVISOR)
 
@@ -171,6 +183,7 @@ class TestModelIntegration(unittest.TestCase):
         self.assertFalse(model.lm_head.up.weight.requires_grad)
         self.assertTrue(model.midlayer.self_attn.q_proj.weight.requires_grad)
 
+    # 两个真实草稿只改 head 配置，参数差应为 V*H-R*(H+V)；排除模型集成时暗中保留了额外稠密头。
     def test_factorized_head_shrinks_the_trainable_set(self):
         dense = sum(p.numel() for p in _build().parameters() if p.requires_grad)
         low_rank = sum(

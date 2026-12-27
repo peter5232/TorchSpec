@@ -34,11 +34,13 @@ class SequenceFirstEmbedding(nn.Module):
     """Adapt an ``nn.Embedding`` to the keyword, sequence-first call Megatron makes."""
 
     # 保存已有 embedding 模块引用，避免重新分配或复制词表参数。
+    # MegatronMTPModel 包装传入的教师 embedding；子模块注册保留同一权重对象，冻结动作由外层构造器执行。
     def __init__(self, embedding: nn.Embedding):
         super().__init__()
         self.embedding = embedding
 
     # 查表得 [B,S,H]，转成连续 [S,B,H] 供 Megatron；position_ids 不影响 token embedding。
+    # 原生 MultiTokenPredictionLayer 以关键字调用此适配器；返回连续的序列优先张量，Megatron 的 token 移位逻辑不在这里重复实现。
     def forward(self, *, input_ids: torch.Tensor, position_ids=None) -> torch.Tensor:
         return self.embedding(input_ids).transpose(0, 1).contiguous()
 
@@ -53,6 +55,7 @@ class MegatronMTPModel(nn.Module):
     # 持有 MTP 层和 RoPE，冻结传入的 embedding/head；loss 的选择留给训练调用方。
     # requires_grad_(False) 原地作用于传入模块；若调用方传教师模块本身，两处引用都被冻结。
     # Qwen 构造器则创建独立容器并加载教师权重，不自动把 embedding.weight 与 head.weight 绑在一起。
+    # build_qwen35_mtp_model 把原生层、独立 embedding/head 和 rotary 交到这里；只持有一层 MTP，词表监督目标由调用者选择。
     def __init__(
         self,
         *,
@@ -69,11 +72,13 @@ class MegatronMTPModel(nn.Module):
 
     # 将 MTP 输出直接送冻结 LM head；完整序列得 [B,S,V]，目标函数筛行后则得 [N,V]。
     # 设 logits = z @ W.T，冻结 W 只取消 dW，仍有 dz = dlogits @ W；不可用 no_grad 包住这里。
+    # 供 MTP 目标函数从 forward 的隐藏态求分布；不会附加 final norm，因为原生层输出已经过自己的最终归一化。
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
         return self.lm_head(hidden_states)
 
     # 校验 token 与 hidden 的 [B,S] 对齐，转 [S,B,H] 后交给原生 MTP，再转回。
     # 原生层把 hidden[t] 与 token[t+1] 的 embedding 结合；最后一行卷回 token 必须由上游 loss mask 排除。
+    # 面向未 padding 的完整批序列；调用者拿 [B,S,H] 输出再送 compute_logits，末行卷回的 token 不可作为有效未来监督。
     def forward(
         self,
         *,

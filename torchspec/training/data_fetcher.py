@@ -50,6 +50,7 @@ from torchspec.utils.logging import logger
 
 # 复制接收 buffer 的张量视图，并同步 clone 所在 CUDA stream 后才允许下一次 GPUDirect GET。
 # 仅 clone 不够：clone 是异步 CUDA 操作，而远端写 buffer 不受 CUDA stream 顺序保护。
+# 仅 PP 分层装配调用此保护；返回字典中每个张量已拥有独立存储，后续 cat 不依赖接收区原值。
 def _clone_fragment_before_receive_buffer_reuse(
     tensors: Dict[str, torch.Tensor],
 ) -> Dict[str, torch.Tensor]:
@@ -86,6 +87,8 @@ class MooncakeDataset(IterableDataset):
 
     # 保存队列、存储客户端、mask 策略和本地序列上限，再初始化 SP 坐标。
     # batch_size 影响读取结果是否必须 clone：collator 同时保留多个样本时不能共享可复用接收 buffer。
+    # create_mooncake_dataloader 建立此 IterableDataset，DataLoader 使用 num_workers=0，
+    # 因此这里持有的 Ray Queue/store 客户端不会再被 DataLoader 子进程复制。
     def __init__(
         self,
         ray_queue: RayQueue,
@@ -122,6 +125,7 @@ class MooncakeDataset(IterableDataset):
         self._init_sp_context()
 
     # 先建立无 SP 的单 rank 默认上下文；USP 开启且组存在时记录本 rank 在 SP/Ring 组内的位置。
+    # 构造时读取 TrainerActor.init 已创建的 SP/Ring 组；缺组保持单 rank 上下文，不在此补建通信组。
     def _init_sp_context(self) -> None:
         self._sp_group = None
         self._sp_world_size = 1
@@ -147,6 +151,7 @@ class MooncakeDataset(IterableDataset):
     # 把序列化 dtype 名转换为 torch.dtype，按 metadata 决定整样本读取还是 PP 分层读取。
     # 多样本 batch 复制接收视图后释放 store key；单样本保留 pinned 视图以便非阻塞 H2D。
     # packed mask 与 last_turn 标志属于控制元数据，需要并入结果给后续 collator 解析。
+    # 普通 __iter__ 每条输入调用一次；返回尚未统一 batch 维的字典，随后才补维并由 DataLoader collate。
     def _load_from_mooncake(self, sample: TrainSample) -> Dict[str, Any]:
         """Load tensors from mooncake key into device memory."""
         dtypes_raw = sample.tensor_dtypes or {}
@@ -211,6 +216,8 @@ class MooncakeDataset(IterableDataset):
 
     # 要求 PP manifest 完整，逐层读 [S,H] 并 clone+同步，验证各片 token 一致。
     # 辅助层按最后维拼成 [S,L*H]，末层特征单独保留；成功收集后删除每个片段 key。
+    # _load_from_mooncake 根据 manifest 分支进入；只有完整遍历后才删除片段，途中 token 不匹配会直接失败，
+    # 先前已读取片段的 store key 没有 finally 清理，因此异常路径不能认为已经完成远端回收。
     def _load_vllm_pp_layers(
         self,
         sample: TrainSample,
@@ -285,6 +292,7 @@ class MooncakeDataset(IterableDataset):
         }
 
     # 根据 shapes 中是否存在末层特征/target 删除相应 store 条目，释放生产端存储空间。
+    # 普通 _load_from_mooncake 成功取得本地数据后调用；PP 和 USP 使用自己的分片 key 清理路径。
     def _cleanup_mooncake_data(self, sample: TrainSample) -> None:
         """Remove data from mooncake store to release buffer space."""
         shapes = sample.tensor_shapes or {}
@@ -298,6 +306,8 @@ class MooncakeDataset(IterableDataset):
         )
 
     # 把动态匹配、显式 mask 与 last-turn 策略交给 resolve_loss_mask，返回解析后的监督区域。
+    # _resolve_and_neutralize_loss_mask 调用的统一策略入口；resolve_loss_mask 会将有效 mask 写回 data，
+    # 返回 None 表示没有有效监督，之后由调用者创建零 mask 保留样本槽位。
     def _compute_loss_mask(self, data: Dict[str, Any]) -> torch.Tensor | None:
         return resolve_loss_mask(
             data,
@@ -309,6 +319,8 @@ class MooncakeDataset(IterableDataset):
         )
 
     # 空监督样本优先用 input_ids 最后一维推断长度，否则用特征倒数第二维，兜底长度为 1。
+    # 只在中和空 mask 时兜底，优先 input_ids 长度再取特征倒数第二维；返回 1 是最后保护值，
+    # 不是对缺失输入的完整修复，模型仍可能因缺少必须字段报错。
     @staticmethod
     def _fallback_mask_len(data: Dict[str, Any]) -> int:
         """Sequence length for a neutralized sample's zero loss mask."""
@@ -323,6 +335,7 @@ class MooncakeDataset(IterableDataset):
 
     # 无有效 mask 或监督 token 少于阈值时原地换成全零 mask，并返回更新后的计数。
     # 不能直接丢弃：一个 DP rank 少一次 forward/backward 会让其余 rank 卡在 FSDP collective。
+    # 普通 __iter__ 在补 batch 维之前调用；返回更新后的计数，真正的数据修改是原地覆盖 data[loss_mask]。
     def _resolve_and_neutralize_loss_mask(
         self, data: Dict[str, Any], mooncake_key: str, neutralized_count: int
     ) -> int:
@@ -356,6 +369,8 @@ class MooncakeDataset(IterableDataset):
 
     # 阻塞读取 TrainSample，超时/异常或 None 结束；普通路径补 batch 维后逐样本 yield。
     # [ S ] token/mask 变 [1,S]，特征 [S,H] 变 [1,S,H]；USP 则交给预分片读取路径。
+    # DataLoader 每取一个样本会推进这个生成器；队列等待异常被当作本次迭代结束，
+    # 而读取 store/解析张量异常会直接传出，不能把两类失败都当成可忽略的缺样本。
     def __iter__(self) -> Iterator[Dict[str, torch.Tensor]]:
         """Iterate over samples synchronously.
 
@@ -425,6 +440,7 @@ class MooncakeDataset(IterableDataset):
             yield data
 
     # 从全局 input_ids shape 取原始长度，并应用 max_seq_length 上限，保持分片几何一致。
+    # 形状计算与 mask 裁剪共用同一有效全长；只改本地逻辑长度，不在此下载或裁切 store 张量。
     def _usp_global_len(self, sample: TrainSample) -> int:
         global_len = sample.tensor_shapes["input_ids"][-1]
         if self.max_seq_length is not None:
@@ -432,10 +448,12 @@ class MooncakeDataset(IterableDataset):
         return global_len
 
     # 向上取整 global_len/SP，所有 rank 使用相同主块长度，最后一片不足部分由 padding 补齐。
+    # _local_usp_shapes 与位置重建共用向上取整；例如全长 10、SP=3 得主片段长 4，末 rank 的主段需补 2 位。
     def _usp_chunk_size(self, global_len: int) -> int:
         return (global_len + self._sp_world_size - 1) // self._sp_world_size
 
     # USP 必须携带 packed mask；解包后按 global_len 截断/补零，得到所有 SP rank 一致的全局监督信息。
+    # 局部 mask 和全局中和判定都从同一 packed 元数据解码；缺元数据直接失败，不能退回各 rank 自行猜 mask。
     def _usp_loss_mask(self, sample: TrainSample, global_len: int) -> torch.Tensor:
         if sample.packed_loss_mask is None:
             raise RuntimeError("USP sharded Mooncake reads require packed_loss_mask metadata")
@@ -447,6 +465,8 @@ class MooncakeDataset(IterableDataset):
 
     # 本地序列长度为 ceil(S/SP)+ttt_length；额外尾部供多步目标跨片边界对齐。
     # 返回 batch=1 的 token 和特征 shape，按元数据决定是否请求 last_hidden_states/target。
+    # _usp_get_sharded_item 用结果向 store 请求本 rank 的分片；长度包含 ttt_length 尾部重叠，
+    # 这部分用于递归移位依赖，不表示各 SP rank 多获得独立训练样本。
     def _local_usp_shapes(self, sample: TrainSample) -> dict[str, tuple[int, ...]]:
         local_len = self._usp_chunk_size(self._usp_global_len(sample)) + self.ttt_length
         shapes: dict[str, tuple[int, ...]] = {
@@ -465,6 +485,8 @@ class MooncakeDataset(IterableDataset):
 
     # 按 SP rank 截出本地 mask 并补零，attention_mask 仅标记实际读取的有效 token。
     # RoPE position_ids 覆盖当前 Ring 块中 Ulysses 聚合后的主序列，不含额外 ttt 尾部，长度未必等于本地输入长度。
+    # _usp_get_sharded_item 将本结果并入远端张量字典；mask 按本 rank 范围切，position_ids 却按 Ring 块构造，
+    # 两者末维不必相等，后续 USP attention 负责 Ulysses 重排后的位置布局。
     def _local_usp_loss_and_position(
         self,
         sample: TrainSample,
@@ -516,6 +538,7 @@ class MooncakeDataset(IterableDataset):
         }
 
     # 用全局监督 mask 判定不足阈值，保证同一 SP 样本各 rank 决定一致；调用者实际置零而非丢弃。
+    # 调用者虽然命名 should_skip，实际仅把 loss_mask 清零；用全局 mask 计数使同组 SP rank 决策一致。
     def _should_skip_usp_sharded_sample(self, sample: TrainSample) -> bool:
         """Return the SP-consistent skip decision for a pre-sharded USP sample."""
         full_loss_mask = self._usp_loss_mask(sample, self._usp_global_len(sample))
@@ -524,6 +547,8 @@ class MooncakeDataset(IterableDataset):
 
     # 验证 usp_sharded 标记，读取本 rank 的 _usp{rank} key，附加本地 mask/position 后删除该分片。
     # 无监督样本仍返回同形状张量但 loss_mask 全零，维持 DP/FSDP 步数一致。
+    # USP __iter__ 消费 (data, neutralized)；第二项是本次新增计数，外层再累计，不是当前总数。
+    # 读取成功后先删除本 rank 的 shard key，再返回张量；不替其他 SP rank 删除分片。
     def _usp_get_sharded_item(
         self, neutralized_count: int
     ) -> tuple[Dict[str, torch.Tensor] | None, int]:
@@ -593,6 +618,8 @@ class MooncakeDataset(IterableDataset):
 
 # 把队列包装为 IterableDataset，再用 collator 组 batch；num_workers=0 避免复制存储/通信上下文。
 # prefetch_factor 在该数据路径是兼容字段，真正后台预取由 PrefetchedDataFetcher 负责。
+# MooncakeDataFetcher 构造时唯一调用；batch_size 交给 DataLoader，prefetch_factor 仅传到 Dataset 保存，
+# 没有启用 worker 预取，实际后台预取由另一个 PrefetchedDataFetcher 负责。
 def create_mooncake_dataloader(
     ray_queue: RayQueue,
     mooncake_store,
@@ -686,6 +713,8 @@ class MooncakeDataFetcher:
     """
 
     # 构造并持有 DataLoader，完整转交 mask、USP、序列上限配置；它不自行创建生产任务。
+    # Trainer.set_train_queue/set_eval_queue 创建此对象；所有 mask/USP 参数透传到 Dataset，
+    # 构造不主动消费队列，实际阻塞在迭代时发生。
     def __init__(
         self,
         queue: RayQueue,
@@ -728,6 +757,7 @@ class MooncakeDataFetcher:
         )
 
     # 返回底层 DataLoader 迭代器，由它调用 dataset 并按 batch_size 执行 collator。
+    # Trainer 的 islice 或 PrefetchedDataFetcher 后台线程通过它取得 DataLoader 迭代器；返回批次而非原始条目。
     def __iter__(self) -> Iterator[Dict[str, torch.Tensor]]:
         return iter(self._dataloader)
 
@@ -752,6 +782,8 @@ class PrefetchedDataFetcher:
     _SENTINEL = object()
 
     # 建立有界线程队列和错误/线程状态；容量限制预取驻留内存，并对生产线程形成背压。
+    # Trainer.set_train_queue 仅在 prefetch_depth>0 时使用；此时 inner 通常读 CPU，target_device 是最终训练 GPU。
+    # 构造有界队列但不启动线程，避免绑定队列后尚未开训就提前消耗数据。
     def __init__(
         self,
         inner: MooncakeDataFetcher,
@@ -769,6 +801,8 @@ class PrefetchedDataFetcher:
         self._error: Optional[BaseException] = None
 
     # 后台连续读取 inner 并 put；保存异常原始 traceback，finally 投递 sentinel 让消费者退出。
+    # _ensure_started 把它设为线程入口；异常保存在 _error，主线程 __next__ 负责重新抛出。
+    # finally 中 put 哨兵也可能等待队列空位；daemon 线程并不使有界 put 变成非阻塞。
     def _prefetch_loop(self) -> None:
         try:
             for batch in self.inner:
@@ -787,6 +821,7 @@ class PrefetchedDataFetcher:
             self._queue.put(self._SENTINEL)
 
     # 只在首次消费时启动 daemon 线程；后续多个训练步共享同一线程和迭代流。
+    # 由 __iter__ 调用，_started 防止每次 islice 重建线程；没有锁，依赖单一训练消费线程启动。
     def _ensure_started(self) -> None:
         if not self._started:
             self._started = True
@@ -794,11 +829,13 @@ class PrefetchedDataFetcher:
             self._thread.start()
 
     # 确保后台线程启动后返回自身，所以多次 islice 不会重建或回放已消费的样本。
+    # 返回 self 保持一次后台输入流跨优化器窗口连续消费；不会重置已缓存 batch 或重新打开数据集。
     def __iter__(self) -> Iterator[Dict[str, torch.Tensor]]:
         self._ensure_started()
         return self
 
     # 只搬运 tensor 字段，元数据保持原样；non_blocking 允许 pinned CPU 来源与 GPU 工作重叠。
+    # 只由主线程 __next__ 调用；仅转换字典第一层 tensor，字符串/元数据原样保留，不递归搬嵌套容器。
     def _to_device(self, batch: Dict[str, torch.Tensor]) -> Dict[str, torch.Tensor]:
         """Move a batch of tensors to the target device (GPU)."""
         if self.target_device is None:
@@ -811,6 +848,8 @@ class PrefetchedDataFetcher:
         }
 
     # 先传播后台错误，再等待队列元素；sentinel 转为 StopIteration，普通 batch 在消费线程搬目标设备。
+    # Trainer._iter_batches_from_queue 最终从这里取批；已记录错误优先抛出，即使队列中还残留成功 batch。
+    # 哨兵被取走后不会重新放回，耗尽后的再次 next 并非可重复返回 StopIteration 的独立保证。
     def __next__(self) -> Dict[str, torch.Tensor]:
         # 若生产者读 C 失败，队列里可能还有 A/B；这里先查 error，可能直接跳过它们并抛错。
         # 有界队列保证背压，但并不提供失败后排空成功样本、重试 GET 或恢复游标的事务语义。

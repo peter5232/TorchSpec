@@ -30,6 +30,8 @@ class OfflineReplayEngine(InferenceEngine, RayActor):
 
     # 初始化数据集、存储及按 data_id 检索的索引占位；此时尚未读取记录正文。
     def __init__(self, args, rank: int, engine_group: int = 0, **_kwargs) -> None:
+        # factory._prepare_offline_replay_engines 给 actor 分配零 GPU；_rows_by_id 是索引，
+        # 不把所有记录的张量预加载进内存，真实数据在 _replay_one 调用 dataset.load 时读取。
         self.args = args
         self.rank = rank
         self._mooncake_config = None
@@ -40,6 +42,8 @@ class OfflineReplayEngine(InferenceEngine, RayActor):
 
     # 复制配置并禁用 GPU Direct，读取 train/eval 索引且拒绝跨 split 重复 ID，再建立 CPU 存储客户端。
     def init(self, mooncake_config=None) -> None:
+        # dataclasses.replace 创建本 actor 的配置副本，避免禁用 GPU Direct 时改动调用方配置；
+        # GPU Direct 虽关闭，HostBuffer 仍使用 pinned CPU 分配，其可用性依赖安装环境。
         if mooncake_config is None:
             raise ValueError("OfflineReplayEngine requires a Mooncake configuration")
 
@@ -75,6 +79,8 @@ class OfflineReplayEngine(InferenceEngine, RayActor):
 
     # 按 ID 定位磁盘记录，为本次发布生成新键，写入四种可选张量并带回原 mask 和元数据。
     def _replay_one(self, data_id: str) -> dict[str, Any]:
+        # OfflineDataset.load 校验/还原磁盘记录，本方法只发布本次所需字段；
+        # record metadata 做浅拷贝，底层 tensor 内容不会经返回字典传给 Ray 调度端。
         if self._dataset is None or self._mooncake_store is None:
             raise RuntimeError("OfflineReplayEngine not initialized. Call init() first.")
         row = self._rows_by_id.get(str(data_id))
@@ -119,6 +125,8 @@ class OfflineReplayEngine(InferenceEngine, RayActor):
         return_logits: bool = True,
         multimodal_inputs: list[dict] | None = None,
     ) -> list[dict[str, Any]]:
+        # _replay_one 缺 ID 时立即 KeyError；批内更早 put 已提交，末尾 flush 还未执行，
+        # 失败恢复应考虑遗留对象，而不能只重新发整批就假设前一批没有任何远端副作用。
         del (
             input_ids_ref,
             packed_loss_mask_list,
@@ -139,11 +147,14 @@ class OfflineReplayEngine(InferenceEngine, RayActor):
 
     # 数据集与存储都存在才算就绪；不扫描磁盘或检测远端服务健康。
     def health_check(self, timeout: float = 5.0) -> bool:
+        # 这里只要求两个引用存在；init 在 store.setup 前已赋 store，
+        # 若初始化中途失败，这个轻量谓词仍可能为 True，实际 ready 以 init RPC 成功为准。
         del timeout
         return self._dataset is not None and self._mooncake_store is not None
 
     # 关闭客户端并清空索引和数据集引用，释放回放占用的本地资源。
     def shutdown(self) -> None:
+        # 清空的是本地索引，磁盘数据集和此前发布的 Mooncake 对象都不会在这里逐项删除。
         if self._mooncake_store is not None:
             self._mooncake_store.close()
             self._mooncake_store = None
@@ -153,6 +164,8 @@ class OfflineReplayEngine(InferenceEngine, RayActor):
 
     # 返回记录数和数据路径，便于确认 actor 加载了哪一批离线样本。
     def get_status(self) -> dict:
+        # records 同时计入 train/eval 索引，data_path 是输入配置路径；
+        # initialized 只看 dataset 引用，比 health_check 还少一个 store 条件。
         return {
             "rank": self.rank,
             "initialized": self._dataset is not None,

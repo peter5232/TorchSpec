@@ -33,6 +33,7 @@ from torchspec.utils.misc import _to_local_gpu_id, get_current_node_ip, get_free
 
 
 # 在存活 Ray 节点中查 IP 并生成硬亲和约束（soft=False）；找不到时立即报错而非换机器。
+# transfer.mooncake.utils.launch_mooncake_master 用于把 master 放到服务地址所在节点；返回调度策略，不创建 actor。
 def node_affinity_for_ip(ip: str, name: str = None) -> NodeAffinitySchedulingStrategy:
     """Return a NodeAffinitySchedulingStrategy pinned to the live Ray node with the given IP.
 
@@ -62,12 +63,14 @@ class RayActor:
     """Base class for all torchspec Ray actors."""
 
     # 取得当前 actor 所在节点的可用 IP，不是提交作业的 driver 地址。
+    # setup_master 在训练 rank 0 未显式给地址时调用；返回当前 actor 网络地址，供其他训练 rank 连接。
     @staticmethod
     def get_node_ip() -> str:
         """Get current node IP address."""
         return get_current_node_ip()
 
     # 在当前节点寻找空闲端口或连续端口段；寻找与之后绑定并非一个原子操作。
+    # setup_master 及推理 factory 的端口规划使用；返回候选首端口，调用者仍要随后让实际服务绑定。
     @staticmethod
     def find_free_port(start_port=10000, consecutive=1) -> int:
         """Find available port(s) on current node."""
@@ -75,12 +78,14 @@ class RayActor:
 
     # 将物理卡号转换到 CUDA_VISIBLE_DEVICES 定义的进程可见编号。
     # 例如进程只看到物理卡 5，torch.cuda 使用的索引可能是 0。
+    # setup_gpu 先把 Ray/显式物理卡号交给本映射，再调用 torch.cuda.set_device，避免 rank 编号与可见卡序混用。
     @staticmethod
     def resolve_local_gpu_id(physical_gpu_id: int) -> int:
         """Convert physical GPU ID to node-local GPU ID."""
         return _to_local_gpu_id(physical_gpu_id)
 
     # 从显式卡号或 Ray 分配结果选卡，设置当前 CUDA device 和 LOCAL_RANK，返回本地编号。
+    # TrainerActor 构造以及 HF/SGL/vLLM/TokenSpeed 引擎初始化共用；它只选当前设备，不分配模型或建立通信组。
     def setup_gpu(self, base_gpu_id: int | None = None) -> int:
         """Resolve GPU, set CUDA device, set LOCAL_RANK env var.
 
@@ -102,6 +107,7 @@ class RayActor:
         return local_gpu_id
 
     # 跟随已有主地址或为首 rank 选择本节点空闲端口，保存 rendezvous 信息供其余 rank 使用。
+    # TrainerActor 构造调用；rank 0 用自动发现，其余 rank 接收首 actor 返回的地址，显式 master_addr 时不检查端口可达性。
     def setup_master(self, master_addr=None, master_port=None, port_range=(10000, 11000)):
         """Resolve master address/port for distributed communication.
 
@@ -116,6 +122,7 @@ class RayActor:
             self.master_port = self.find_free_port(start_port=random.randint(*port_range))
 
     # 返回初始化过的通信主地址/端口，让创建组的进程传给后续 actor。
+    # RayTrainGroup 创建 rank 0 后立即远程读取这个二元组，随后传给其他 actor 构造器。
     def get_master_addr_and_port(self):
         """Return (master_addr, master_port) tuple."""
         return self.master_addr, self.master_port

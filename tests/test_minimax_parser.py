@@ -15,6 +15,7 @@ class MockMiniMaxTokenizer:
     """Mock tokenizer that behaves like MiniMax-M2 tokenizer for testing."""
 
     def __init__(self):
+        # pad/unk 与模型风格的控制符 ID 分开，普通词片段后续动态分配；不加载真实 MiniMax tokenizer。
         self.pad_token_id = 200000
         self.unk_token_id = 200021
         self._vocab = {
@@ -39,6 +40,7 @@ class MockMiniMaxTokenizer:
         self._next_id = 2000
 
     def _get_token_id(self, token: str) -> int:
+        # 词表只在第一次见到片段时增加，重复格式化同一文本应得到同一 ID。
         if token in self._vocab:
             return self._vocab[token]
         self._vocab[token] = self._next_id
@@ -46,6 +48,7 @@ class MockMiniMaxTokenizer:
         return self._vocab[token]
 
     def encode(self, text: str, add_special_tokens: bool = True) -> list:
+        # 除空白、尖括号外还在方括号处切分以识别 MiniMax 控制串；扫描结果不能用字符数估算真实 token 长度。
         tokens = []
         i = 0
         while i < len(text):
@@ -73,6 +76,7 @@ class MockMiniMaxTokenizer:
         return_tensors: str = None,
         add_special_tokens: bool = True,
     ):
+        # 产生 [1,T] 供 parser 按单样本处理；截断只切列表，未进行真实 tokenizer 的 padding/特殊 token 后处理。
         tokens = self.encode(text, add_special_tokens)
         if truncation and max_length and len(tokens) > max_length:
             tokens = tokens[:max_length]
@@ -84,31 +88,37 @@ class MockMiniMaxTokenizer:
         return result
 
     def decode(self, token_ids) -> str:
+        # 通过同实例逆词表恢复片段；用它检查格式文本时，覆盖的是替身编码后的内容保留。
         if isinstance(token_ids, torch.Tensor):
             token_ids = token_ids.tolist()
         id_to_token = {v: k for k, v in self._vocab.items()}
         return "".join(id_to_token.get(tid, f"[{tid}]") for tid in token_ids)
 
     def convert_tokens_to_ids(self, token: str) -> int:
+        # 未知符号返回 unk；这条回退使测试可继续运行，但不能证明远端模型认识该控制符。
         return self._vocab.get(token, self.unk_token_id)
 
 
 @pytest.fixture
 def mock_tokenizer():
+    # 每次 fixture 重置可变词表，防止此前 encode 的片段影响后续最长前缀匹配。
     return MockMiniMaxTokenizer()
 
 
 @pytest.fixture
 def minimax_template():
+    # 从真实注册表取minimax-m2对象，供MiniMaxParser使用同一默认system与占位配置，不在测试内重造模板。
     return TEMPLATE_REGISTRY.get("minimax-m2")
 
 
 # 模型注册项定义 ai/user 的换行头、[e~[ 结束标记、图片占位与默认 system 文本。
 class TestMiniMaxTemplateRegistration:
     def test_template_registered(self):
+        # 公开模板名称必须出现在注册列表，保护配置查找入口；不调用真实模型tokenizer。
         assert "minimax-m2" in TEMPLATE_REGISTRY.get_all_template_names()
 
     def test_template_attributes(self):
+        # 固定ai/user头、结束符、parser类型、图片占位和默认system全文，避免模板与专用解析协议脱节。
         template = TEMPLATE_REGISTRY.get("minimax-m2")
         assert template.assistant_header == "]~b]ai\n"
         assert template.user_header == "]~b]user\n"
@@ -124,6 +134,7 @@ class TestMiniMaxTemplateRegistration:
 # 小对话检查输出可解析。显式 system 内容应替换默认自我介绍，未提供时使用模板默认。
 class TestMiniMaxParserBasic:
     def test_parser_initialization(self, mock_tokenizer, minimax_template):
+        # 构造真实MiniMaxParser，核对BOS+system头和各角色常量，防止后续format使用不匹配的协议字符串。
         parser = MiniMaxParser(mock_tokenizer, minimax_template)
         assert parser.ASSISTANT_HEADER == "]~b]ai\n"
         assert parser.USER_HEADER == "]~b]user\n"
@@ -131,6 +142,7 @@ class TestMiniMaxParserBasic:
         assert parser.SYSTEM_HEADER == "]~!b[]~b]system\n"
 
     def test_single_turn_conversation(self, mock_tokenizer, minimax_template):
+        # 最小问答经parse返回等长ID/mask Tensor且有监督；该烟雾测试不逐位证明只有助手被标记。
         parser = MiniMaxParser(mock_tokenizer, minimax_template)
         conversation = [
             {"role": "user", "content": "Hello!"},
@@ -144,6 +156,7 @@ class TestMiniMaxParserBasic:
         assert loss_mask.sum() > 0
 
     def test_multi_turn_conversation(self, mock_tokenizer, minimax_template):
+        # 两轮输入检查parse仍产生token Tensor和非零监督，覆盖角色重复后的基本可解析性，不验证每轮精确边界。
         parser = MiniMaxParser(mock_tokenizer, minimax_template)
         conversation = [
             {"role": "user", "content": "Hello!"},
@@ -157,6 +170,7 @@ class TestMiniMaxParserBasic:
         assert loss_mask.sum() > 0
 
     def test_format_structure(self, mock_tokenizer, minimax_template):
+        # 没有显式system时检查BOS系统前缀、user/ai头及三个结束符，锁定默认系统消息也占一个完整轮次。
         parser = MiniMaxParser(mock_tokenizer, minimax_template)
         conversation = [
             {"role": "user", "content": "Hello"},
@@ -172,6 +186,7 @@ class TestMiniMaxParserBasic:
 
 class TestMiniMaxParserSystemMessage:
     def test_explicit_system_message(self, mock_tokenizer, minimax_template):
+        # 首条自定义system应覆盖模板介绍；同时要求新正文出现、MiniMax-M2.5消失，防止两个system文本叠加。
         parser = MiniMaxParser(mock_tokenizer, minimax_template)
         conversation = [
             {"role": "system", "content": "You are a custom assistant."},
@@ -184,6 +199,7 @@ class TestMiniMaxParserSystemMessage:
         assert "MiniMax-M2.5" not in formatted
 
     def test_default_system_prompt(self, mock_tokenizer, minimax_template):
+        # 不提供system消息时format应补模板默认身份文本；与显式覆盖用例共同约束回退分支。
         parser = MiniMaxParser(mock_tokenizer, minimax_template)
         conversation = [
             {"role": "user", "content": "Hello"},
@@ -207,6 +223,7 @@ class TestMiniMaxParserSystemMessage:
 # 多轮只保留最新 think，前轮答案仍在上下文。单独的 reasoning_content 会转成带换行的标签区。
 class TestMiniMaxParserThinkingBlocks:
     def test_thinking_preserved_single_turn(self, mock_tokenizer, minimax_template):
+        # 最后user之后的助手正文带完整think，检查标签、推理与答案都留下；仅验证文本内容，不验证mask或换行逐字相等。
         parser = MiniMaxParser(mock_tokenizer, minimax_template)
         conversation = [
             {"role": "user", "content": "What is 2+2?"},
@@ -222,6 +239,7 @@ class TestMiniMaxParserThinkingBlocks:
         assert "The answer is 4." in formatted
 
     def test_thinking_stripped_from_earlier_turns(self, mock_tokenizer, minimax_template):
+        # 两轮各带t1/t2，要求历史t1消失而A1仍在，末轮t2和A2保留，保护去推理不丢历史上下文。
         parser = MiniMaxParser(mock_tokenizer, minimax_template)
         conversation = [
             {"role": "user", "content": "Q1"},
@@ -238,6 +256,7 @@ class TestMiniMaxParserThinkingBlocks:
         assert "A2" in formatted
 
     def test_three_turns_only_last_thinking_kept(self, mock_tokenizer, minimax_template):
+        # 三轮用独立标记区分，要求删除t1/t2而保留t3及所有答案；覆盖多段历史清理而非仅上一轮。
         parser = MiniMaxParser(mock_tokenizer, minimax_template)
         conversation = [
             {"role": "user", "content": "Q1"},
@@ -257,6 +276,7 @@ class TestMiniMaxParserThinkingBlocks:
         assert "A3" in formatted
 
     def test_reasoning_content_field(self, mock_tokenizer, minimax_template):
+        # 推理放独立reasoning_content、答案放content，要求带换行的think重建和答案共存，覆盖非内联输入格式。
         parser = MiniMaxParser(mock_tokenizer, minimax_template)
         conversation = [
             {"role": "user", "content": "Hello"},
@@ -269,6 +289,7 @@ class TestMiniMaxParserThinkingBlocks:
 
     # 现有测试只比较 mask.sum() > 0；未切出 reasoning 的 token 位置，不能把它当作逐位监督检查。
     def test_thinking_in_loss_mask(self, mock_tokenizer, minimax_template):
+        # 这里只约束监督总数大于零；答案被监督即可通过，不能单凭本例证明 think 内每个 token 都为 1。
         parser = MiniMaxParser(mock_tokenizer, minimax_template)
         conversation = [
             {"role": "user", "content": "Question"},
@@ -283,6 +304,7 @@ class TestMiniMaxParserThinkingBlocks:
 # 助手正文中的形似占位符的文本不展开，两张图的控制符按图片数配对。
 class TestMiniMaxParserImageHandling:
     def test_image_placeholder_replacement(self, mock_tokenizer, minimax_template):
+        # 用户正文一个<image>必须被三个视觉控制符替代，原占位消失；只测文本序列化，不生成视觉patch。
         parser = MiniMaxParser(mock_tokenizer, minimax_template)
         conversation = [
             {"role": "user", "content": "<image>\nWhat is this?"},
@@ -296,6 +318,7 @@ class TestMiniMaxParserImageHandling:
         assert "]<]end of image[>[" in formatted
 
     def test_multiple_images(self, mock_tokenizer, minimax_template):
+        # 用户正文连续两个图片占位，要求视觉开始和结束各两次，防止只替换首项或丢失成对边界。
         parser = MiniMaxParser(mock_tokenizer, minimax_template)
         conversation = [
             {"role": "user", "content": "<image>\n<image>\nCompare these."},
@@ -307,6 +330,7 @@ class TestMiniMaxParserImageHandling:
         assert formatted.count("]<]end of image[>[") == 2
 
     def test_image_not_replaced_in_assistant(self, mock_tokenizer, minimax_template):
+        # 助手把<image>当普通解释文本时不得生成视觉开始符，保护字符串展开只适用于用户角色。
         parser = MiniMaxParser(mock_tokenizer, minimax_template)
         conversation = [
             {"role": "user", "content": "Hello"},
@@ -317,6 +341,7 @@ class TestMiniMaxParserImageHandling:
         assert "]<]start of image[>[" not in formatted
 
     def test_multimodal_list_content(self, mock_tokenizer, minimax_template):
+        # content列表用image项加text项，format应同时输出媒体头与问题文字，覆盖结构化输入到字符串的拼接。
         parser = MiniMaxParser(mock_tokenizer, minimax_template)
         conversation = [
             {
@@ -334,6 +359,7 @@ class TestMiniMaxParserImageHandling:
         assert "What is this?" in formatted
 
     def test_multimodal_image_url_content(self, mock_tokenizer, minimax_template):
+        # 换用OpenAI风格image_url并在前面放text，要求媒体头与Describe均保留；链接只是元数据，不下载图像。
         parser = MiniMaxParser(mock_tokenizer, minimax_template)
         conversation = [
             {
@@ -356,6 +382,7 @@ class TestMiniMaxParserMediaTokenPassthrough:
     """Tests for expand_media_tokens=False (sglang inference passthrough)."""
 
     def test_string_placeholder_kept(self, mock_tokenizer, minimax_template):
+        # 关闭展开后保留<image>且不出现视觉开始/pad，确保引擎还可接手原始占位处理。
         parser = MiniMaxParser(mock_tokenizer, minimax_template)
         conversation = [
             {"role": "user", "content": "<image>\nWhat is this?"},
@@ -368,6 +395,7 @@ class TestMiniMaxParserMediaTokenPassthrough:
         assert "]<]vision pad[>[" not in formatted
 
     def test_multiple_placeholders_kept(self, mock_tokenizer, minimax_template):
+        # 禁用展开的双图输入必须留下两个占位并无视觉头；原图数量不能因透传模式被合并。
         parser = MiniMaxParser(mock_tokenizer, minimax_template)
         conversation = [
             {"role": "user", "content": "<image>\n<image>\nCompare."},
@@ -379,6 +407,7 @@ class TestMiniMaxParserMediaTokenPassthrough:
         assert "]<]start of image[>[" not in formatted
 
     def test_list_content_placeholder_kept(self, mock_tokenizer, minimax_template):
+        # 结构化image项在透传模式下转为<image>，同列文本仍保留；防止开关只影响字符串输入。
         parser = MiniMaxParser(mock_tokenizer, minimax_template)
         conversation = [
             {
@@ -397,6 +426,7 @@ class TestMiniMaxParserMediaTokenPassthrough:
         assert "Describe this." in formatted
 
     def test_default_expands_media_tokens(self, mock_tokenizer, minimax_template):
+        # 比较省略开关与显式True的完整渲染结果，并确认有视觉头，锁定默认值与执行分支一致。
         parser = MiniMaxParser(mock_tokenizer, minimax_template)
         conversation = [
             {"role": "user", "content": "<image>\nWhat is this?"},
@@ -409,6 +439,7 @@ class TestMiniMaxParserMediaTokenPassthrough:
         assert formatted_default == formatted_explicit
 
     def test_no_images_unaffected(self, mock_tokenizer, minimax_template):
+        # 对纯文本问答切换媒体展开，要求完整输出一致，证明开关不会改普通角色或正文结构。
         parser = MiniMaxParser(mock_tokenizer, minimax_template)
         conversation = [
             {"role": "user", "content": "Hello!"},
@@ -424,6 +455,7 @@ class TestMiniMaxParserMediaTokenPassthrough:
 # 多条连续工具消息组成一个 tool 角色正文内的多个 response。没有调用任何工具。
 class TestMiniMaxParserToolCalls:
     def test_tool_call_formatted(self, mock_tokenizer, minimax_template):
+        # 给JSON字符串参数及工具返回，检查invoke函数名、city命名参数和response正文；验证序列化协议，不实际调用天气服务。
         parser = MiniMaxParser(mock_tokenizer, minimax_template)
         conversation = [
             {"role": "user", "content": "What is the weather?"},
@@ -506,6 +538,7 @@ class TestMiniMaxParserToolCalls:
 
     # 这里只检查至少有一个监督位置，工具段本身是否全零没有按下标断言。
     def test_tool_no_loss_mask(self, mock_tokenizer, minimax_template):
+        # 工具消息之后还有助手输出，非零总量断言不能定位工具消息是否被错误标成监督。
         parser = MiniMaxParser(mock_tokenizer, minimax_template)
         conversation = [
             {"role": "user", "content": "Check"},
@@ -524,6 +557,7 @@ class TestMiniMaxParserToolCalls:
         assert loss_mask.sum() > 0
 
     def test_consecutive_tool_messages_grouped(self, mock_tokenizer, minimax_template):
+        # 两条连续tool结果对应一个tool角色头、两个独立response，防止逐条开新角色或将结果正文混成一个返回。
         parser = MiniMaxParser(mock_tokenizer, minimax_template)
         conversation = [
             {"role": "user", "content": "Do stuff"},
@@ -551,6 +585,7 @@ class TestMiniMaxParserToolCalls:
 # 一轮多轮均应产出监督，last_turn_only 的监督数不得超过全部轮次。计数约束无法单独发现监督错轮或边界偏移。
 class TestMiniMaxParserLossMask:
     def test_loss_mask_only_on_assistant(self, mock_tokenizer, minimax_template):
+        # 一轮问答只断言mask总量为正，能发现全零监督但不能定位用户/角色头是否被误标；不应扩大本测试结论。
         parser = MiniMaxParser(mock_tokenizer, minimax_template)
         conversation = [
             {"role": "user", "content": "Hello"},
@@ -561,6 +596,7 @@ class TestMiniMaxParserLossMask:
         assert loss_mask.sum() > 0
 
     def test_loss_mask_multi_turn(self, mock_tokenizer, minimax_template):
+        # 两轮问答经parse检查至少有监督；无逐位置或逐轮断言，因此不能仅凭通过证明两个助手段都正确。
         parser = MiniMaxParser(mock_tokenizer, minimax_template)
         conversation = [
             {"role": "user", "content": "Q1"},
@@ -573,6 +609,7 @@ class TestMiniMaxParserLossMask:
         assert loss_mask.sum() > 0
 
     def test_last_turn_only(self, mock_tokenizer, minimax_template):
+        # last_turn_only 的总和不大于全轮只是必要条件；两者都标错位置也可能满足，不能代替逐位置对照。
         parser = MiniMaxParser(mock_tokenizer, minimax_template)
         conversation = [
             {"role": "user", "content": "Q1"},
@@ -590,6 +627,7 @@ class TestMiniMaxParserLossMask:
 # 长对话设最大长度 100，检查 ID 和掩码各自不超上限。
 class TestMiniMaxParserTruncation:
     def test_truncation(self, mock_tokenizer, minimax_template):
+        # 长串 A/B 在简化 tokenizer 中可能只占很少片段；上界断言不保证真正走过超长截断分支。
         parser = MiniMaxParser(mock_tokenizer, minimax_template)
         conversation = [
             {"role": "user", "content": "A" * 1000},
@@ -604,6 +642,7 @@ class TestMiniMaxParserTruncation:
 # 直接输入已包含角色控制符的字符串，parse 应返回 token 张量与非空监督。
 class TestMiniMaxParserPreformatted:
     def test_preformatted_text(self, mock_tokenizer, minimax_template):
+        # 传入已含system/user/ai和结束符的完整串，preformatted=True跳过format；要求token Tensor及非零mask，覆盖直接读预渲染数据。
         parser = MiniMaxParser(mock_tokenizer, minimax_template)
         preformatted = (
             "]~!b[]~b]system\nYou are helpful.[e~[\n]~b]user\nHello[e~[\n]~b]ai\nHi there![e~[\n"
@@ -617,6 +656,7 @@ class TestMiniMaxParserPreformatted:
 # 只有 tool_calls 的 assistant 可令 content=None，必须能产生调用块且不会把 Python 的 None 字面量渲染进助手正文。
 class TestMiniMaxParserNullContent:
     def test_null_content_with_tool_calls(self, mock_tokenizer, minimax_template):
+        # content=None 不能字符串化成 'None'；工具参数仍需保留，以区分空正文与空助手消息。
         parser = MiniMaxParser(mock_tokenizer, minimax_template)
         conversation = [
             {"role": "user", "content": "Do something"},

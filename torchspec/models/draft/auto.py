@@ -46,6 +46,7 @@ class EagleLlamaConfig(LlamaConfig):
 
     # 跳过 Llama 专有的 hidden_size 整除 head 数校验，保留通用配置校验。
     # 显式 head_dim 可使注意力宽度独立于残差宽度，例如 24*256 不必等于 hidden_size。
+    # Transformers 配置校验钩子，由 EagleLlamaConfig 构造/加载调用；只替换该项架构校验，模型投影仍按显式 head_dim 建权重。
     def validate_architecture(self):
         # Skip only LlamaConfig's hidden_size % num_attention_heads check, which explicit
         # head_dim drafts break (Qwen3.8: 24 heads x 256 over hidden_size 5120).
@@ -64,6 +65,7 @@ class AutoEagle3DraftModel(AutoModelForCausalLMBase):
     }
 
     # 按配置的精确类型选择模型类，再按需转换浮点 dtype；不会自动加载预训练权重。
+    # Eagle3Trainer.init_model 的参数构造入口；AutoDraftModelConfig 先决定配置类型，这里再决定模型类，返回尚未加载 checkpoint 的对象。
     @classmethod
     def from_config(cls, config: PretrainedConfig, torch_dtype=None, **config_kwargs):
         # 这是精确 type 查表，不是 isinstance 分派；新增配置子类必须显式登记，
@@ -78,6 +80,7 @@ class AutoEagle3DraftModel(AutoModelForCausalLMBase):
         return model
 
     # 临时过滤 embedding 未初始化提示，让基类完成权重加载；finally 必须恢复全局 logger 方法。
+    # 供 HF 风格草稿 checkpoint 恢复，tests/test_draft_from_pretrained.py 检查往返；临时改的是模块全局 logger，作用范围不局限于该实例。
     @classmethod
     def from_pretrained(
         cls,
@@ -88,6 +91,7 @@ class AutoEagle3DraftModel(AutoModelForCausalLMBase):
         original_warn = modeling_utils.logger.warning
 
         # 只吞掉涉及 embed_tokens.weight 的初始化提示，其余 warning 原样转发。
+        # 基类加载期间替代 modeling_utils.logger.warning；匹配到 embedding 初始化提示才早退，finally 恢复后本闭包不再接收日志。
         def filtered_warning(msg):
             if "embed_tokens.weight" in str(msg) and "initialized" in str(msg):
                 return
@@ -117,6 +121,7 @@ class AutoDraftModelConfig:
 
     # 复制字典后强制显式出现的 tie_word_embeddings=False，验证唯一 architecture 并选择配置类。
     # 未提供 draft_vocab_size 时补成 target 词表尺寸，避免把缺省误认为裁剪。
+    # train_entry 的自动配置生成和 from_file 共用；其结果再交 AutoEagle3DraftModel，名称映射不是读取权重的过程。
     @classmethod
     def from_dict(cls, config: dict):
         config = dict(config)
@@ -149,6 +154,7 @@ class AutoDraftModelConfig:
         return cls._config_mapping[architecture].from_dict(config)
 
     # 从 JSON 读取配置，再走与字典入口完全相同的架构与词表校验。
+    # TrainerActor/init 配置入口读取 JSON；与 train_entry 内存字典路径统一经 from_dict，避免两种入口出现不同架构规则。
     @classmethod
     def from_file(cls, config_path: str):
         with open(config_path, "r") as f:

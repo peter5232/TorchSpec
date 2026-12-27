@@ -34,10 +34,12 @@ class StubK3Tokenizer:
     }
 
     def __init__(self):
+        # 记录每次模板调用的原始参数供透传断言，不缓存渲染结果。
         self.calls: list[dict[str, Any]] = []
 
     @staticmethod
     def _text_ids(text: str) -> list[int]:
+        # 字符编号加 1000 避开 900 系列控制符；用户文本即便含控制符字面量，也不会伪造结构 token。
         return [1000 + ord(char) for char in text]
 
     # 记录透传入参后生成 [角色头、可选名字、SEP、正文、CLOSE、EOM]。名字只加在有 name 的助手头中。
@@ -61,6 +63,7 @@ class StubK3Tokenizer:
 
 
 def _body_indices(token_ids: list[int], text: str) -> list[int]:
+    # 按完整字符 token 子串找到首个正文区间，再返回其绝对位置；文本在用例里刻意唯一以消除重复匹配歧义。
     body_ids = StubK3Tokenizer._text_ids(text)
     start = next(
         i
@@ -224,6 +227,8 @@ def test_render_preserves_enabled_generation_effort(thinking_effort):
     assert call["thinking_effort"] == thinking_effort
 
 
+# 向真实 K3Renderer.render 传 thinking=False、thinking_effort=None 和 reasoning_effort=none，用 tokenizer 记录器检查透传。
+# 显式关闭与显式空值必须保留，不能被默认思考模式替换；仅断言前两字段，不验证真实模型分词或推理行为。
 def test_render_preserves_disabled_generation_mode():
     tokenizer = StubK3Tokenizer()
     renderer = K3Renderer(tokenizer)
@@ -344,6 +349,7 @@ def test_last_turn_only_keeps_only_the_last_semantic_assistant_span():
 
 
 def test_last_turn_is_selected_before_right_truncation():
+    # 先选最后助手语义区间再右截断：若保留前缀只含旧回答，其 mask 应全零，不能退而监督历史回答。
     renderer = K3Renderer(StubK3Tokenizer())
     messages = [
         {"role": "assistant", "content": "first"},

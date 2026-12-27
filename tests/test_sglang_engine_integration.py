@@ -62,6 +62,7 @@ def get_aux_layer_ids(model_path: str) -> tuple[list[int], int, int]:
     model's final layer output, so aux_hidden_state_layer_ids should NOT
     include the final layer.
     """
+    # 例如 N=36 返回 [1,17,32]，三个辅助层使 H_aux=3H；末层另由 SGLang 导出，不进入这份列表。
     cfg = AutoConfig.from_pretrained(model_path, trust_remote_code=True)
     cfg = getattr(cfg, "text_config", cfg)
     num_layers = cfg.num_hidden_layers
@@ -72,6 +73,7 @@ def get_aux_layer_ids(model_path: str) -> tuple[list[int], int, int]:
 # 真实 Engine 打开 aux hidden states 与 Mooncake 发布，关闭 radix cache、CUDA graph 与 chunked prefill。
 # TP 指单副本用多少 GPU，参数和本地单测注入的虚拟 Engine 不同。
 def create_engine(model_path: str, tp_size: int, aux_layer_ids: list[int]):
+    # 调用者负责提供 Mooncake 环境与模型；本函数只建真实引擎，不建接收 store，也不处理失败后的销毁。
     import sglang as sgl
 
     engine = sgl.Engine(
@@ -103,6 +105,7 @@ def fetch_and_dump(
     label: str,
 ) -> dict[str, torch.Tensor]:
     """Retrieve tensors from mooncake, verify shapes, save to disk."""
+    # 从 CUDA 接收后 .cpu() 获得可落盘张量；shape 按请求规格分配也会吻合，shape 通过不等于读到正确 token/层数值。
     shapes = {
         "hidden_states": (seq_len, hidden_dim),
         "input_ids": (seq_len,),
@@ -161,6 +164,7 @@ def run_test_input_ids(
     test_name: str,
 ):
     """Run test with pre-tokenized input_ids."""
+    # 以输入行的原始 token 数为 T，只使用返回 store_keys 的首项；没有断言返回行数与输入相等，也未逐值比较 IDs。
     print(f"\n{'=' * 60}")
     print(f"TEST: {test_name}")
     print(f"{'=' * 60}")
@@ -210,6 +214,7 @@ def run_test_text_prompts(
     test_name: str,
 ):
     """Run test with text prompts (defer tokenization)."""
+    # T 来自后端 prompt_tokens，避免把字符数当 token 数；只有元数据非空和输出形状被验证。
     print(f"\n{'=' * 60}")
     print(f"TEST: {test_name}")
     print(f"{'=' * 60}")
@@ -250,6 +255,7 @@ def run_test_text_prompts(
 # 默认依次验证短 token ID、较长 token ID 和文本请求，并用真实客户端生成转储。
 # 脚本没有测试训练模块、采样质量或相对于其他引擎的数值等价。
 def main():
+    # 正常路径最后 shutdown 引擎；异常没有 finally，接收 store 也未显式 close，因此脚本失败后的清理由进程退出承担。
     parser = argparse.ArgumentParser()
     parser.add_argument("--model", default="Qwen/Qwen3-8B")
     parser.add_argument("--tp", type=int, default=4)

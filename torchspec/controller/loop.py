@@ -45,6 +45,7 @@ from torchspec.utils.logging import get_tb_writer, logger
 
 
 # 输出训练日志并发送到已启用的跟踪后端；推理与训练指标可以使用不同横轴步数。
+# training_loop 在正常步和尾部 flush 后调用；只将数值字段写 TensorBoard，其他字典内容仍可整体交给 wandb。
 def _write_training_metrics(metrics: dict, train_step: int, inference_step: int) -> None:
     loss = metrics.get("train/avg_loss")
     if isinstance(loss, (int, float)):
@@ -64,6 +65,7 @@ def _write_training_metrics(metrics: dict, train_step: int, inference_step: int)
 # 仅在 decode 训练且到同步间隔时导出草稿并通知各引擎从磁盘加载。
 # 训练进程与推理进程不共享 nn.Module，训练端更新参数不会自动更新服务端副本。
 # 当前实现使用本地临时目录，多节点可见性受文件系统部署约束；finally 保证清理临时目录。
+# training_loop 每完成一步调用本判定；命中间隔才走全组导出→全引擎加载，失败记日志后继续训练。
 def _maybe_sync_draft_weights(args, completed_steps, train_group, inference_engines):
     """Sync draft model weights to inference engines (decode mode only)."""
     weight_sync_enabled = getattr(args, "decode_weight_sync_enabled", False)
@@ -104,12 +106,14 @@ def _maybe_sync_draft_weights(args, completed_steps, train_group, inference_engi
 
 
 # interval>0 才启用周期保存，再检查整除；零或负数明确关闭这项调度。
+# training_loop 同时用它避免重复 eval 和决定实际保存；step=0 且 interval>0 时数学上为 True，主循环通常传完成步数。
 def _is_save_interval_step(step: int, interval: int) -> bool:
     return interval > 0 and step % interval == 0
 
 
 # 只按 iter_数字 目录的步数排序删除较早项，保留非该命名的元数据文件。
 # 保留 best_* 指示文件不等于保证它指向的旧 iter 目录也保留，读者需区分指针和实际权重。
+# training_loop 在成功保存后调用；删除失败记录后继续，max_checkpoints<=0 表示不清理，而非不保留任何目录。
 def _cleanup_old_checkpoints(checkpoint_dir: str | None, max_checkpoints: int) -> None:
     """Delete old checkpoints, keeping only the most recent `max_checkpoints`.
 
@@ -144,6 +148,7 @@ def _cleanup_old_checkpoints(checkpoint_dir: str | None, max_checkpoints: int) -
 
 # 先停推理管理器并等待它退出，再关闭引擎和 Mooncake master；各阶段异常仅记日志。
 # 这样清理失败不会遮住原来的训练异常，且尽量避免存储先退出而引擎仍在写入。
+# run_training_loop 的 finally 调用；只关闭推理链和 master，没有调用训练 actor 的 Trainer.close 或清空控制器队列。
 def _safe_training_cleanup(
     args, inference_manager, inference_future, inference_engines=None
 ) -> None:
@@ -189,6 +194,7 @@ def _safe_training_cleanup(
 # 外层计步，内层尝试凑齐并预取 dispatch；当前一步已备齐时即开算，不必等所有预取槽填满。
 # 每次同时向全部训练 actor 发请求后 ray.get 等待：DP rank 必须共同参与梯度通信。
 # 恢复位置按已完成步数推算，异步队列尾部不能保证逐样本精确恢复。
+# run_training_loop 负责启动 manager 并包住本函数；该函数自身不负责 finally 清理，直接调用者需另管生命周期。
 def training_loop(
     args,
     controller,
@@ -566,6 +572,7 @@ def training_loop(
 
 # 启动后台推理后进入同步训练循环；进入 try 后的正常/异常退出都执行清理。
 # run.remote() 的提交在 try 外，若提交本身同步失败，不经过下面的 finally。
+# train_entry 的作业入口调用；返回 training_loop 的返回值（当前为 None），清理完成后才结束调用。
 def run_training_loop(
     args,
     controller,

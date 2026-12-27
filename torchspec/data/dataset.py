@@ -76,6 +76,8 @@ _PRETOKENIZED_CONTRACT_COLUMNS = frozenset(
 # 依据列 schema 同时识别 input_ids 和 mask；只出现其中之一就报错，避免把不完整预分词数据当原始对话。
 def _is_pretokenized_dataset(dataset) -> bool:
     """Return whether an HF dataset exposes the offline token/mask contract."""
+    # load_conversation_dataset 在要求模板之前调用；JSON逐行生成器可能没有 column_names，
+    # 即使某一行含 input_ids 也不在这里猜测schema，避免一遍流式读取被探测消耗。
     columns = set(getattr(dataset, "column_names", None) or ())
     has_ids = "input_ids" in columns
     has_mask = bool(columns & {"packed_loss_mask", "loss_mask"})
@@ -98,6 +100,8 @@ def _pretokenized_metadata(sample) -> dict:
     Non-scalar values are skipped so a stray tensor column cannot be pinned in
     memory for the lifetime of the dataset.
     """
+    # 只对非协议列做浅值筛选，嵌套 metadata 字典也会被排除；
+    # 预分词生产者若要保留来源/策略，应写成独立标量列，而不是期望任意嵌套字段自动透传。
     return {
         key: value
         for key, value in sample.items()
@@ -112,6 +116,8 @@ def _pretokenized_metadata(sample) -> dict:
 # 超长直接拒绝而非截断，保持离线生产方定义的监督范围不被悄悄改变。
 def _load_pretokenized_dataset(dataset, *, max_length: int, total=None):
     """Load already-rendered rows without applying a chat template again."""
+    # 这是已编码语料的严格入口，区别于训练端 resolve_loss_mask 对长度的补零/截断容忍；
+    # 例 ids长6、packed="0,2,2,2" 代表110011，loss_tokens应为4，绝不能省略开头0段。
     prompts = []
     seen_ids = set()
     for idx, sample in enumerate(tqdm(dataset, desc="Loading pretokenized dataset", total=total)):
@@ -200,6 +206,8 @@ def _init_tokenize_worker(
     renderer_name=None,
 ):
     """Initializer for each worker process — loads tokenizer once."""
+    # load_conversation_dataset 用作 mp.Pool initializer，num_proc<=1时在主进程调用；
+    # _worker_state 属于各进程自己的字典，不是多个worker间的共享模型或共享队列。
     _logging.getLogger("transformers_modules").setLevel(_logging.ERROR)
     tokenizer = load_tokenizer(tokenizer_path, trust_remote_code=trust_remote_code)
     _worker_state["tokenizer"] = tokenizer
@@ -216,6 +224,8 @@ def _init_tokenize_worker(
 
 # auto 模式在原始消息中检测真实思考内容，再决定是否只监督最后一轮；显式布尔值直接遵从。
 def _resolve_last_turn_loss_only(messages):
+    # _tokenize_single/_format_single 在套模板前调用；auto只决定监督哪轮，
+    # 不会调用模型生成思考内容，也不会根据已插入的空think控制符反向推断原数据。
     ltlo = _worker_state.get("last_turn_loss_only", False)
     # “user 提到 <think>”不会触发；assistant 的非空 reasoning 字段会触发。
     # 这个决定是样本级的：只要任一 assistant 有真实思考，就选整个样本的最后一轮监督。
@@ -232,6 +242,8 @@ def _auto_decision_metadata(last_turn_only: bool) -> dict:
     against unexpanded media placeholders), so the decision made here must
     travel as metadata or the training-time matcher has nothing to consult.
     """
+    # 结果稍后由主进程收进 entry.metadata；显式 True/False 不写 has_thinking，
+    # 因为训练侧已有统一配置，auto才需要保存逐样本的决定供媒体展开后重建。
     if _worker_state.get("last_turn_loss_only", False) != "auto":
         return {}
     return {"has_thinking": last_turn_only}
@@ -241,6 +253,8 @@ def _auto_decision_metadata(last_turn_only: bool) -> dict:
 # 跨 CPU 进程返回 NumPy 数组而不是每 token 一个 Python int 或 torch 共享内存句柄，降低 IPC 对象开销。
 def _tokenize_single(args):
     """Worker function — tokenize one sample."""
+    # 返回 None 是数据准备期的过滤，不产生占位训练项；主进程仍用有序结果与raw_samples配对后跳过，
+    # 不会让下一条样本的mask错配给被跳过的ID。
     messages, tools, generation_config, max_length, train_with_decode = args
     last_turn_only = _resolve_last_turn_loss_only(messages)
     auto_metadata = _auto_decision_metadata(last_turn_only)
@@ -301,6 +315,8 @@ def _tokenize_single(args):
 def _init_format_worker(
     tokenizer_path, trust_remote_code, chat_template_name, last_turn_loss_only=False
 ):
+    # 仅创建parser，不创建renderer；上层已经拒绝 renderer+defer_tokenization，
+    # 否则先转字符串再交引擎分词会丢掉renderer负责的分段编码契约。
     _logging.getLogger("transformers_modules").setLevel(_logging.ERROR)
     tokenizer = load_tokenizer(tokenizer_path, trust_remote_code=trust_remote_code)
     _worker_state["template"] = TEMPLATE_REGISTRY.get(chat_template_name)
@@ -313,6 +329,8 @@ def _format_single(args):
     """
     Worker function — format only, skip tokenization.
     """
+    # work item中的 tools、generation_config、max_length 在这里用下划线忽略；
+    # 因此format-only结果与K3 renderer执行同名配置不等价，样本级生成选项没有自动透传给parser。
     messages, _, _, _, train_with_decode = args
     messages = _normalize_conversation(messages)
 
@@ -335,6 +353,8 @@ def _drop_stale_multimodal_masks(
     prompts, dynamic_loss_mask: bool, last_turn_loss_only=False
 ) -> None:
     """Remove masks rendered before the engine expands media placeholders."""
+    # 原地pop发生在兼容性检查之前；若旧缓存缺auto元数据而抛错，当前内存条目已被改动，
+    # 但磁盘缓存未重写。此校验无法从已经展平的formatted_prompt可靠恢复原始思考策略。
     if not dynamic_loss_mask:
         return
     for prompt in prompts:
@@ -384,6 +404,8 @@ def load_conversation_dataset(args):
         defer_tokenization=True:  data_id, formatted_prompt, multimodal_inputs, metadata
         defer_tokenization=False: data_id, input_ids, packed_loss_mask, formatted_prompt, multimodal_inputs, metadata
     """
+    # AsyncTrainingController加载在线输入经此处；返回条目是数据描述，尚无teacher hidden。
+    # pretokenized路径直接return且跳过本地tokenization缓存，原始消息路径才创建worker池及缓存文件。
     prompt_key = getattr(args, "prompt_key", "text")
     chat_template_name = getattr(args, "chat_template", None)
     renderer_name = getattr(args, "renderer", None)

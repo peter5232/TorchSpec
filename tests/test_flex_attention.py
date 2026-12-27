@@ -33,6 +33,8 @@ except ImportError:
 # 真实 CUDA FP32；B=2、H=128、8 个 Q 头和 2 个 KV 头，输入 [2,S,256] 投影为 [2,S,128] 输出。
 # S 覆盖 128 到 2048 含非整块长度。两后端复制同一组 Q/K/V/O 参数，缓存各自逐轮构建。
 class TestFlexAttention(unittest.TestCase):
+    # unittest 每个测试重新设置种子和小模型配置，固定权重抽样以减少后端比较噪声；长度列表同时覆盖 128 整块与尾块。
+    # 这里只定义配置，实际 CUDA 模型在 helper 内创建，不是加载真实语言模型权重。
     def setUp(self):
         torch.manual_seed(0)
         self.config_dict = {
@@ -52,6 +54,8 @@ class TestFlexAttention(unittest.TestCase):
         self.seq_lengths = [128, 200, 256, 300, 512, 800, 1024, 2048]
         self.dtype = torch.float32
 
+    # 对每个长度调用同一个前向对照 helper，subTest 让失败报告指出具体 S。
+    # 比较的是两种注意力实现的输出，不包含 lm_head、采样或投机接受判定。
     def test_forward_pass_comparison(self):
         """Test forward pass comparison between LlamaAttention and LlamaFlexAttention."""
         for seq_len in self.seq_lengths:
@@ -59,6 +63,8 @@ class TestFlexAttention(unittest.TestCase):
                 self._test_forward_pass_comparison_for_seq_len(seq_len)
 
     # 七轮分别输入标准化随机张量，位置 ID 初值一致。Flex 通过因果加同槽掩码从平坦 KV 中读各轮对应键。
+    # 复制 Q/K/V/O 权重保证唯一主要变量是后端；每轮输入互相克隆，缓存则分别递增。
+    # no_grad 隔离前向检查，输出形状与有限性断言可区分布局错误和数值异常；不验证输入梯度。
     def _test_forward_pass_comparison_for_seq_len(self, seq_len):
         """Helper method to test forward pass comparison for a specific sequence length."""
         attention = LlamaAttention(self.config).to("cuda").to(self.dtype)
@@ -139,6 +145,8 @@ class TestFlexAttention(unittest.TestCase):
             self.assertFalse(torch.isnan(flex_out).any())
             self.assertFalse(torch.isinf(flex_out).any())
 
+    # 把全部长度交给反向 helper，检查缓存跨轮参与计算时两种后端是否得到相近投影梯度。
+    # 它不执行 optimizer.step，因此不是训练收敛或更新后权重一致性测试。
     def test_backward_pass_gradient_comparison(self):
         """Test backward pass comparing gradients between LlamaAttention and LlamaFlexAttention."""
         for seq_len in self.seq_lengths:
@@ -146,6 +154,8 @@ class TestFlexAttention(unittest.TestCase):
                 self._test_backward_pass_gradient_comparison_for_seq_len(seq_len)
 
     # 反传组实际 attention mask 全有效；目标 mask 随轮左移并在右端补零，背后的缓存仍跨轮连图。
+    # 各轮 loss 先 sum 成标量，紧随的 mean 不再除 token 数；最后才平均展开轮数。
+    # loss_mask 左移排除没有后继标签的尾槽，缓存不 detach，使早轮 K/V 能收到后轮损失的梯度。
     def _test_backward_pass_gradient_comparison_for_seq_len(self, seq_len):
         """Helper method to test backward pass gradient comparison for a specific sequence length."""
         attention = LlamaAttention(self.config).to("cuda").to(self.dtype)
@@ -249,6 +259,8 @@ class TestFlexAttention(unittest.TestCase):
 # Q=1024、KV=3072，每块 128，to_dense 展开的是 [1,1,8,24] 的块访问表，包含部分块和整块。
 # 例如块行 1 可查首轮块 0、1，加第二/三轮同块槽 9、17；此矩阵不直接证明块内每个 token 的可见性。
 class TestEagle3FlexMask(unittest.TestCase):
+    # 直接调用生产 mask builder 并逐块比较固定真值，随后执行一次 FlexAttention 确认该表可被消费。
+    # 没有比较 attention 数值参考；to_dense 的 1 表示某块含可见元素，块内仍靠谓词细分。
     def test_eagle3_flex_mask(self):
         B = 1
         H = 1
@@ -291,6 +303,8 @@ class TestEagle3FlexMask(unittest.TestCase):
 # CUDA BF16，双样本长度 128，第二条有效前缀 96；跑两轮并比较 Q/K/V/O 参数梯度。
 @unittest.skipUnless(standard_flash_attn_func is not None, "flash_attn not installed")
 class TestFlashAttentionCachedPath(unittest.TestCase):
+    # 两轮共享权重但独立缓存，第二轮覆盖有历史 K/V 的路径；输出仅进入加权 loss，再比较四组参数梯度。
+    # finally 恢复模块级替身避免污染后续测试；有效前缀与逐轮缩短的监督范围不能等同任意 padding 支持。
     def test_cached_path_gradients_match_flex_attention(self):
         cfg = LlamaConfig(
             hidden_size=128,
@@ -318,6 +332,8 @@ class TestFlashAttentionCachedPath(unittest.TestCase):
         llama_mod._std_flash_attn_mod = None
 
         # 这两个测试替身只替换定长 FA 入口。当前 _FlashCachedMergeFunc 走 varlen 前后向，因此对照仍依赖真实 varlen kernel。
+        # 为旧定长入口适配关键字和返回元组：要求标准 FA 返回 LSE，再补两个占位值满足内部接口。
+        # 它不是 varlen 的替身，当前 cached merge 若走变长入口不会使用这里的实现。
         def _standard_flash_attn_forward_wrapper(*args, **kwargs):
             kwargs.pop("window_size_left", None)
             kwargs.pop("window_size_right", None)
@@ -329,6 +345,8 @@ class TestFlashAttentionCachedPath(unittest.TestCase):
             )
             return out, lse, None, None
 
+        # 数学参考在 FP32 重建 P=exp(score−LSE)，用 dS=P*(dP−sum(dO*O)) 求 Q/K/V 梯度，再写入调用者缓冲。
+        # 共享 KV 头需要把多个 Q 头的贡献求和；忽略 dropout/窗口等参数，故只适用于本测试传入的受限配置。
         def _standard_flash_attn_backward_wrapper(
             dout,
             q,
@@ -466,6 +484,8 @@ class TestCompiledBlockMask(unittest.TestCase):
     under one block stay eager.
     """
 
+    # 同一 EAGLE3 谓词、相同尺寸分别走包装入口与 eager create_block_mask，比较块访问表防止编译改变掩码布局。
+    # 本断言不测编译速度、缓存命中率或 attention 输出。
     @unittest.skipUnless(torch.cuda.is_available(), "create_block_mask needs CUDA")
     def test_compiled_build_matches_eager(self):
         q_len, kv_len = 1024, 2048
@@ -476,6 +496,8 @@ class TestCompiledBlockMask(unittest.TestCase):
 
         torch.testing.assert_close(compiled.to_dense(), eager.to_dense())
 
+    # Q=64、KV=128 整体落入一个块，生产包装器应可通过 eager 回退构造同样的表。
+    # 测试只观察结果与不报错，没有拦截编译调用来证明内部必然走了哪条分支。
     @unittest.skipUnless(torch.cuda.is_available(), "create_block_mask needs CUDA")
     def test_single_block_shape_still_builds(self):
         """Q_LEN and KV_LEN both within one block: the eager fallback must be taken."""

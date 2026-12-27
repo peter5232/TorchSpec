@@ -36,6 +36,8 @@ from torchspec.utils.logging import logger
 
 
 # 只提取已有 grad 的参数，detach+clone 后搬 CPU，避免后续 zero_grad/step 改写快照。
+# 训练调试路径在 backward 后采样，dump_eagle3_batch 只负责保存传入结果；采样时刻决定是否包含多个累积微批。
+# clone 先在原设备形成副本再搬 CPU，可能短暂增加 GPU 峰值，不能当作零开销日志。
 def extract_gradients(model: nn.Module) -> Dict[str, torch.Tensor]:
     """Extract gradients from model parameters.
 
@@ -55,6 +57,8 @@ def extract_gradients(model: nn.Module) -> Dict[str, torch.Tensor]:
 
 
 # 按可选前缀筛参数，detach+clone 并搬 CPU，得到与后续权重更新隔离的调试副本。
+# 与 extract_gradients 配对保存训练边界；named_parameters 不包含 t2d/d2t 等注册 buffer。
+# 所以这份字典不是完整 state_dict，也不能代替 checkpoint 恢复优化器和词表语义。
 def extract_model_weights(model: nn.Module, filter_prefix: str = None) -> Dict[str, torch.Tensor]:
     """Extract model weights from parameters.
 
@@ -74,6 +78,8 @@ def extract_model_weights(model: nn.Module, filter_prefix: str = None) -> Dict[s
 
 
 # 按 1 起点步号判断是否位于前 max_dump_steps；不检查路径或执行 I/O。
+# Trainer 用它限制早期调试文件量；实现只有上界比较，step=0 或负值也返回 True。
+# “1-indexed”是调用约定而非本函数强制校验，max_dump_steps 不是采样间隔。
 def should_dump_step(step: int, max_dump_steps: int = 5) -> bool:
     """Check if current step should be dumped.
 
@@ -89,6 +95,8 @@ def should_dump_step(step: int, max_dump_steps: int = 5) -> bool:
 
 # 把路径模板中的 step/rank/batch_idx 展开，收集输入与可选损失/梯度/权重并 torch.save。
 # 张量转换为 CPU 以便离线比较，可能触发设备同步，因此只用于少量调试步骤。
+# 上游训练器先决定要不要 dump，再把本批输入/指标及已采集的梯度传进来；这里不重新计算模型。
+# batch 只对顶层 Tensor 做 cpu()，不会递归搬运嵌套容器；比较工具也只读取选定白名单字段。
 def dump_eagle3_batch(
     args,
     *,
@@ -164,6 +172,8 @@ def dump_eagle3_batch(
 
 # 读取两份 dump，比较共同输入/损失字段及参数梯度/权重，返回 match、diffs 和键集合摘要。
 # 参数名字缺失会记错，但未同时存在的可选 batch/指标字段会跳过，需结合覆盖范围解释结果。
+# 目录比较器或 CLI 调用本函数；返回的是可检查的字典，调用者再决定是否把 match=False 转成失败退出码。
+# 加载使用 weights_only=False，面向本地自有调试产物；不会恢复训练或重新运行 forward 来验证语义。
 def compare_eagle3_outputs(
     path1: str,
     path2: str,
@@ -194,6 +204,8 @@ def compare_eagle3_outputs(
 
     # 先查形状；整数 token/mask 必须完全相等，浮点转 float32 后按 atol/rtol 比较。
     # 失败记录差异计数或最大/平均绝对误差，verbose 输出每个已检查张量的结果。
+    # 闭包写入共享 results，任何一项失败都会保留 match=False，后续成功项不会把它改回 True。
+    # 整数分支由第一个张量 dtype 决定；它不单独断言两份 dtype 一致，查看摘要时仍需核对采集配置。
     def _compare_tensors(t1, t2, name: str):
         """Compare two tensors and record differences."""
         if t1.shape != t2.shape:
@@ -305,6 +317,8 @@ def compare_eagle3_outputs(
 
 # 按同名文件求交集并逐对比较，另列目录独有文件；独有文件本身不会把 match 设为 False。
 # 因此 files_compared=0 的成功不代表完成了有效数值验证。
+# CLI 在两个输入均为目录时走此路径，再逐对委托 compare_eagle3_outputs；不是递归验证整个训练目录。
+# 按 f.name 建索引：若传递递归 glob 且子目录有同名文件，会覆盖字典项，应使用唯一文件名模板。
 def compare_eagle3_batches(
     dir1: str,
     dir2: str,
@@ -371,6 +385,8 @@ def compare_eagle3_batches(
 
 
 # 输出 dump 的步号、张量 shape/dtype、loss/accuracy；梯度和权重最多列前 20 项范数。
+# CLI show 路径的终点；只读产物并打印概要，不调用比较函数或改变 match 状态。
+# show_gradients 只控制梯度打印；权重摘要在文件含 model_weights 时仍会显示。
 def load_and_print_eagle3_dump(path: str, show_gradients: bool = False):
     """Load and print summary of an Eagle3 training dump.
 
@@ -427,6 +443,8 @@ def load_and_print_eagle3_dump(path: str, show_gradients: bool = False):
 
 # 只打印分别生成两组 dump 及比较的命令示例，并返回目录路径，不实际启动训练任务。
 # 示例中包含旧版入口名，使用时应核对当前仓库入口和配置格式。
+# 这是供人工调试使用的命令提示函数，名称中的 run 不表示执行；返回目录字符串给后续比较者使用。
+# 两个配置应对齐随机种子、输入批次与 dump 时点，否则数值差异可能来自实验条件而非实现错误。
 def run_comparison_test(
     config1_path: str,
     config2_path: str,

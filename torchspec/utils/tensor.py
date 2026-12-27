@@ -25,6 +25,8 @@ import torch
 
 # 沿序列维 1 移一位并补零，保持 [B,S,...] 形状；left=False 把 [a,b,c] 变为 [b,c,0]。
 # left=True 则变 [0,a,b]；no_grad 表示这个目标对齐操作不建立反向图。
+# Eagle3Trainer 用 left=False 对齐下一 token 的 ID/teacher hidden，Eagle3Model 用它推进后续展开位置。
+# 例如 teacher hidden[t] 预测 token[t+1]，右侧补零只维持长度，末槽是否计 loss 必须由 mask 排除。
 @torch.no_grad()
 def padding(tensor, left=True):
     # zeros_like 保留最后一槽的 dtype/device/尾随形状；[B,S,H] 生成 [B,1,H] 零向量，

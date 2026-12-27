@@ -40,6 +40,8 @@ class HostBuffer:
 
     # 按字节分配 page-locked 主机张量并记录地址，使 CUDA 可以直接异步复制到目的内存。
     def __init__(self, size: int):
+        # MooncakeHiddenStateStore.setup 经 HostBufferPool 分配本对象；size 的单位是字节，
+        # 不是 token 数。pin_memory 是 CUDA 拷贝条件，网络注册要等 store._register_buffer。
         self.size = size
         # Allocate pinned CPU memory for RDMA compatibility
         self._tensor = torch.empty(size, dtype=torch.uint8, pin_memory=True)
@@ -48,6 +50,7 @@ class HostBuffer:
     # 返回底层分配首地址供原生传输接口使用；它不是可跨机器直接解引用的 Python 数据。
     @property
     def ptr(self) -> int:
+        # AsyncPutManager 用这个基址认领整块在途缓冲；即使只发送尾部切片，也不能拿切片地址代替。
         return self._ptr
 
     # 把连续张量按字节复制到指定偏移，检查容量并返回实际字节数；non_blocking 只入队，不代表数据已可交给网卡读取。
@@ -59,6 +62,8 @@ class HostBuffer:
         """
         # 按层切出的 [S,H] 常跨过同 token 的其他层，stride 可能是 [L*H,1]。
         # 先 contiguous 才能按逻辑顺序发送；view(uint8) 重解释位模式，不把浮点数转换成整数值。
+        # EagleMooncakeStore._stage_tensors_into_buffer 依次传入累计 offset；返回值供下一字段递增，
+        # 不会为 dtype 自动插入对齐空隙，读写双方须采用同一字段次序和字节偏移。
         tensor = tensor.contiguous()
         nbytes = tensor.numel() * tensor.element_size()
 
@@ -79,6 +84,8 @@ class HostBuffer:
 
     # 释放持有的张量并将地址归零；调用者须已确保没有 CUDA 拷贝或后台 put 还在使用它。
     def free(self) -> None:
+        # 本方法不调用 Mooncake.unregister_buffer；释放 Python 分配与注销网卡注册是两层操作，
+        # 正常由 store.close 在排空任务后统一收尾，不能在 put 期间单独调用。
         if self._tensor is not None:
             del self._tensor
             self._tensor = None
@@ -86,6 +93,7 @@ class HostBuffer:
 
     # 对象析构时调用同一释放逻辑，作为显式生命周期清理之外的兜底。
     def __del__(self):
+        # 正常显式 free 后这里再次进入会因 _tensor=None 成为空操作；析构不是异步任务完成通知。
         self.free()
 
 
@@ -97,6 +105,7 @@ class HostBufferPool:
 
     # 仅记录单块大小、块数和当前下标，实际 pinned 内存在 initialize 中申请。
     def __init__(self, buffer_size: int = 4 * 1024**3, pool_size: int = 2):
+        # 池属于单个 store，_current_idx 是本进程轮转游标，与请求 ID、GPU rank 均无关。
         self.buffer_size = buffer_size
         self.pool_size = pool_size
         self._buffers: List[HostBuffer] = []
@@ -105,6 +114,7 @@ class HostBufferPool:
     # 一次预分配所有主机缓冲，后续样本复用这些分配以避免反复注册内存。
     def initialize(self) -> None:
         """Pre-allocate all buffers."""
+        # setup 会显式调用一次；这里没有幂等保护，重复调用会追加 pool_size 块而不是替换原池。
         for _ in range(self.pool_size):
             self._buffers.append(HostBuffer(self.buffer_size))
         logger.info(
@@ -116,6 +126,7 @@ class HostBufferPool:
     # 按轮转取下一块，池为空则初始化；它不会等待旧写入，等待责任在 AsyncPutManager。
     def get_buffer(self) -> HostBuffer:
         """Get the next buffer (round-robin)."""
+        # 这里只借出 HostBuffer 引用，不从列表摘除；发送方必须保持“取块→等旧任务→覆写”的顺序。
         if not self._buffers:
             self.initialize()
         # 两块缓冲 A/B 可先后装入两批数据；第三批再次拿到 A 时，
@@ -126,6 +137,7 @@ class HostBufferPool:
 
     # 逐块释放主机内存并清空列表；上层先 drain 后台任务才能安全调用。
     def shutdown(self) -> None:
+        # 清空后 _current_idx 未归零；本对象设计用于关闭后丢弃，不能把 shutdown 当作任意游标的重置操作。
         for buf in self._buffers:
             buf.free()
         self._buffers.clear()
@@ -146,6 +158,8 @@ class AsyncPutManager:
 
     # 建立线程池、在途表和首个错误槽；put 锁串行化原生 store 调用，多个线程仍可重叠等待 CUDA 事件。
     def __init__(self, store: Any, max_workers: int = 1, replicate_config: Any = None):
+        # Eagle store 以 host pool 大小设置线程数；_in_flight 由提交调用线程维护，
+        # _put_lock 只保护原生 store 的并发 put，不让整个管理器自动成为多生产者安全队列。
         self._store = store
         self._replicate_config = replicate_config
         self._executor = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="async_put")
@@ -156,6 +170,7 @@ class AsyncPutManager:
     # 取出并清空缓存的异常后重新抛出，使异步失败在调用线程可见且不会永久重复报告。
     def check_last_error(self) -> None:
         """Re-raise the first async failure that hasn't been surfaced yet."""
+        # flush、缓冲复用路径会调用此入口；清槽只代表已向调用方报告，不撤销失败批次已经写出的对象。
         if self._last_error is not None:
             err = self._last_error
             self._last_error = None
@@ -169,6 +184,8 @@ class AsyncPutManager:
         their host buffers immediately reusable.  Futures that are still
         running remain in ``_in_flight`` and this method returns immediately.
         """
+        # connector.wait_for_save/get_finished 经 store.check_async_errors 调用这里；
+        # 因此函数名中的检查只观察已完成任务，不应改成逐 Future 阻塞等待。
         self.check_last_error()
         for buffer_ptr, future in list(self._in_flight.items()):
             if not future.done():
@@ -186,6 +203,8 @@ class AsyncPutManager:
 
         Raises the original exception if the transfer failed.
         """
+        # pop 在等待之前执行：即使 Future.result 抛错，也不会留下此 Future 等下次再次等待；
+        # 异常另存 _last_error，调用方若捕获后继续生产仍须处理该错误槽。
         future = self._in_flight.pop(buffer_ptr, None)
         if future is None:
             return
@@ -221,6 +240,8 @@ class AsyncPutManager:
         ``record_stream`` — the CUDA caching allocator keeps the underlying
         memory alive until the copy stream passes the recorded point.
         """
+        # 返回 None 而非 Future，是因为释放条件由 owner_buffer_ptr 统一管理；
+        # 调用者不能靠 submit 正常返回就宣布 keys 在远端已经可读。
         future = self._executor.submit(
             self._do_put, keys, buffer_ptrs, sizes, wait_event, device_index
         )
@@ -238,6 +259,8 @@ class AsyncPutManager:
         wait_event: Optional[Any] = None,
         device_index: Optional[int] = None,
     ) -> None:
+        # 这里只持有地址整数、长度和事件，不拥有 HostBuffer；池和上层 shutdown 顺序才确保地址有效。
+        # 原生调用直接抛出的异常会落入 Future，下面的逐返回码清理只覆盖正常返回错误码的情况。
         if wait_event is not None:
             if device_index is not None:
                 torch.cuda.set_device(device_index)
@@ -271,6 +294,7 @@ class AsyncPutManager:
         """Wait for every in-flight transfer to finish."""
         # 即使 A 失败也继续等 B：若在第一处异常提前退出，上层 shutdown 释放 B 会与网卡读并发。
         # 这里只保存首个错误；EagleMooncakeStore.flush 在 drain 之后显式检查并抛出它。
+        # 此遍历使用快照，要求上层已停止新增提交；它不是与其他生产线程同时运行的全局停机屏障。
         for ptr, future in list(self._in_flight.items()):
             try:
                 future.result()
@@ -283,6 +307,8 @@ class AsyncPutManager:
     # 先排空已提交工作再关闭线程池，保证缓冲释放前不再有后台读访问。
     def shutdown(self) -> None:
         """Drain pending work and shut down the thread pool."""
+        # store.close 调用本方法后才释放发送区；drain 记录的错误在此不重抛，
+        # 需要确认发布成功的业务边界应使用 EagleMooncakeStore.flush。
         self.drain()
         self._executor.shutdown(wait=True)
 
@@ -299,6 +325,8 @@ class _GPUBuffer:
 
     # 保存字节容量和设备但不立即分配显存；首地址为零表示尚未初始化。
     def __init__(self, size: int, device: torch.device = None):
+        # 默认 cuda 设备在后续 initialize 分配时解析；store 应在正确设备上下文完成 setup，
+        # 不能把这个对象的 device 当成远端推理 GPU 的标识。
         self.size = size
         self.device = torch.device(device) if device is not None else torch.device("cuda")
         self._tensor: Optional[torch.Tensor] = None
@@ -307,6 +335,7 @@ class _GPUBuffer:
 
     # 在指定设备申请连续字节张量，初始化标志避免重复申请；注册 RDMA 仍由 store 负责。
     def initialize(self) -> None:
+        # 接收和发送子类共享这一分配过程，_label 只影响日志；每个对象各自拥有一块显存，不能混用首地址。
         if self._initialized:
             return
         self._tensor = torch.empty(self.size, dtype=torch.uint8, device=self.device)
@@ -322,10 +351,13 @@ class _GPUBuffer:
     # 返回 GPU 内存基址，供已经注册该分配的传输引擎使用。
     @property
     def ptr(self) -> int:
+        # 返回零表示尚未分配或已经 free；读取属性不会触发 initialize，也不会保证网卡注册成功。
         return self._ptr
 
     # 清空显存张量、地址和初始化标志；释放前必须由上层完成传输同步。
     def free(self) -> None:
+        # 仅释放本对象持有的引用；若消费者还持有 get_slice 返回的 view，PyTorch 存储可能继续存活，
+        # 但这不延长原生客户端注册状态的有效期。
         if self._tensor is not None:
             del self._tensor
             self._tensor = None
@@ -334,6 +366,7 @@ class _GPUBuffer:
 
     # 析构时回收显存引用，不能替代上层对在途 RDMA 的等待。
     def __del__(self):
+        # store 的显式关闭流程已负责等待；这里无法推断外部 RDMA 是否仍在读写，只能回收本地引用。
         self.free()
 
 
@@ -350,6 +383,8 @@ class GPUReceiveBuffer(_GPUBuffer):
     # 返回 [offset, offset+size) 的字节视图，不复制；上层随后 view(dtype) 和 reshape 解释形状。
     def get_slice(self, offset: int, size: int) -> torch.Tensor:
         """Get a slice of the buffer as a tensor view."""
+        # Eagle store 随后执行 view(dtype).reshape(shape)，offset/size 都是字节坐标。
+        # 切片本身不做容量等值校验；上层先用全部 tensor_specs 的总字节数验证接收区大小。
         if not self._initialized:
             raise RuntimeError("GPU buffer not initialized")
         return self._tensor[offset : offset + size]
@@ -376,6 +411,8 @@ class GPUSendBuffer(_GPUBuffer):
 
         Returns the number of bytes copied.
         """
+        # Eagle store 在所有字段 staging 后同步 current_stream，再调用同步 batch_put_from；
+        # 这一步 copy_ 自身不建立 CUDA stream 与网卡读之间的依赖。
         if not self._initialized:
             raise RuntimeError("GPU send buffer not initialized")
 

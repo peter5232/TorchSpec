@@ -21,6 +21,8 @@ class _WrappedStorageReader(FileSystemReader):
     """FileSystemReader that auto-locates the 'model/' subdirectory."""
 
     # 发现 model/ 子目录时自动向下定位，再初始化父类 storage reader。
+    # main 的 DCP 分支使用此 reader；自动进入 model 子目录可接受训练迭代目录和模型目录两种路径。
+    # 这里不解析 latest tracker，也不自动寻找最近一次 checkpoint，路径版本由调用者选定。
     def __init__(self, path: str):
         model_dir = os.path.join(path, "model")
         if os.path.isdir(model_dir):
@@ -28,6 +30,8 @@ class _WrappedStorageReader(FileSystemReader):
         super().__init__(path)
 
     # 直接复用父类元数据读取，当前包装不修改其中内容。
+    # DCP loader 调用此接口获得键、形状和 dtype，随后 _EmptyStateDictLoadPlanner 据此分配张量。
+    # 这层 override 当前只是透传，不做 convert_to_hf 中可能存在的配置兼容处理。
     def read_metadata(self):
         metadata = super().read_metadata()
         return metadata
@@ -36,6 +40,8 @@ class _WrappedStorageReader(FileSystemReader):
 # 为未知完整权重键空间分配 CPU 张量，方便不实例化模型就提取 DCP。
 class _EmptyStateDictLoadPlanner(dist_cp.default_planner.DefaultLoadPlanner):
     # 忽略 optimizer 项，按存储元数据分配张量并调用默认加载规划。
+    # no_dist 加载时动态建立未知的完整 state_dict；Tensor 元数据转为同形状 CPU 空张量，实际内容稍后由 reader 填入。
+    # 按键中是否含 optimizer 过滤，非 Tensor 元数据直接保留交给默认 planner；并非按某个模型类逐项校验键。
     @override
     def set_up_planner(self, state_dict, metadata=None, is_coordinator=False):
         for k, v in metadata.state_dict_metadata.items():
@@ -49,6 +55,9 @@ class _EmptyStateDictLoadPlanner(dist_cp.default_planner.DefaultLoadPlanner):
 
 # 先尝试普通 checkpoint 文件筛选，再尝试 no_dist DCP 提取；剥离 draft 前缀并排除词表映射，最后 torch.save 写出。
 # 普通文件分支保留原键名，DCP 分支会去前缀；无 draft 键时退回保存所有项，因此输出格式需看日志核对。
+# 独立 CLI，只导出方便检查的 .pt，不经过服务端 key remap，也不生成 HF config。
+# 普通文件若筛不到任何 draft/context 键，会继续把原文件路径当 DCP 路径尝试，未提供通用文件格式兜底。
+# 例如 draft_model.layers.0... 在 DCP 分支去成 layers.0...，但普通文件分支保留前缀；加载者应核对实际键名。
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument(

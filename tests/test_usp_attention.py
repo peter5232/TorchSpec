@@ -28,6 +28,7 @@ def _find_free_port() -> int:
         return sock.getsockname()[1]
 
 
+# Q头8、KV头2均可被Ulysses度2整分，hidden128给每头16维；构造真实attention所需配置，输入融合宽度由worker再乘2。
 def _build_config() -> LlamaConfig:
     return LlamaConfig(
         hidden_size=128,
@@ -238,6 +239,7 @@ def _run_usp_vs_flex_worker(
 
 # 分别比较 (Ulysses=2,ring=1) 与 (1,2)，覆盖纯交换和纯环，不涉及两种并行同时使用。
 class TestUSPAttention(unittest.TestCase):
+    # 启动两个真实CUDA进程，传Ulysses=2/ring=1；worker将局部loss求和、参数梯度求和、输入梯度拼接后对照完整Flex。
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA not available")
     @unittest.skipUnless(torch.cuda.device_count() >= 2, "Requires at least 2 CUDA devices")
     @unittest.skipUnless(_has_usp_runtime(), "USP test requires flash_attn and yunchang")
@@ -250,6 +252,7 @@ class TestUSPAttention(unittest.TestCase):
             join=True,
         )
 
+    # 同样两进程但切成Ulysses=1/ring=2，强制首轮上下文跨ring流转；后续同槽链仍本地，复用相同数值/梯度断言。
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA not available")
     @unittest.skipUnless(torch.cuda.device_count() >= 2, "Requires at least 2 CUDA devices")
     @unittest.skipUnless(_has_usp_runtime(), "USP test requires flash_attn and yunchang")

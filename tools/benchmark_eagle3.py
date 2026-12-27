@@ -35,6 +35,7 @@ from torchspec.training.optimizer import BF16Optimizer
 # Helpers (aligned with max_seq_search.py)
 # ---------------------------------------------------------------------------
 # 先同步 GPU，再收集 Python 垃圾和释放空闲缓存；仍被模型或优化器引用的显存不会被清除。
+# 探测长度前后及模型销毁后调用；同步CUDA再GC/清缓存，使跨试验的可回收缓存尽量退出峰值背景。
 def clear_memory():
     torch.cuda.synchronize()
     gc.collect()
@@ -42,6 +43,8 @@ def clear_memory():
 
 
 # 根据 H/V 构造随机 Llama draft 的维度配置，draft_vocab_size 等于完整词表，不加载预训练权重。
+# main用尺寸参数合成LlamaConfig，make_eagle3_model随后读该配置；词表保持全量以减少裁剪变量。
+# 这不是从真实teacher权重推导的结构，H/头数等需形成后端支持的几何才能测量。
 def make_config(H, V, num_heads=32, num_kv_heads=8):
     config = LlamaConfig(
         hidden_size=H,
@@ -61,6 +64,8 @@ def make_config(H, V, num_heads=32, num_kv_heads=8):
 
 
 # 实例化 BF16 draft、冻结 embedding，包装多步 EAGLE3 并启用训练模式；checkpointing 与 attention 后端由参数控制。
+# memory/speed两条入口共同构造生产draft和Eagle3Model包装器，冻结embedding、设BF16训练模式。
+# 随机初始化不检验已发布checkpoint兼容性；gradient_checkpointing影响激活保存与重算成本。
 def make_eagle3_model(
     config,
     length=7,
@@ -82,17 +87,22 @@ def make_eagle3_model(
 
 
 # 为 draft 建 BF16Optimizer，测量包括 FP32 主权重及 AdamW 状态带来的成本。
+# 为当前draft建立BF16Optimizer，训练forward权重与独立FP32 master由优化器维护；不包含教师模型更新。
 def make_optimizer(model):
     return BF16Optimizer(model.draft_model, lr=1e-4)
 
 
 # 清空底层 Adam 动量/方差，减少上一候选长度残留影响；不重新随机化模型或重建优化器对象。
+# try_seq_len/time_eagle3在新试验前清底层Adam状态以重新暴露首次状态分配成本。
+# 不重置模型和FP32 master的数值，不能视为从同一随机初始化重新开始。
 def reset_optimizer_state(optimizer: BF16Optimizer):
     """Reset optimizer state to free memory from momentum/variance buffers."""
     optimizer.optimizer.state.clear()
 
 
 # 生成 [B,T] token/mask、[B,T,3H] 辅助表示及 [B,T,H] 目标表示；它们是随机数，不能用 loss 判断真实收敛。
+# run_train_step每次重新构造；hidden_states末维3H模拟三路teacher特征拼接，target_hidden_states为H宽末层。
+# 这些独立随机量没有真实语言/teacher对应关系，随机loss_mask约半数有效，只能用于执行/内存负载。
 def create_synthetic_batch(B, T, H, V, device="cuda"):
     """Create synthetic training batch matching Eagle3 expected format."""
     input_ids = torch.randint(0, V, (B, T), device=device)
@@ -110,6 +120,7 @@ def create_synthetic_batch(B, T, H, V, device="cuda"):
 
 
 # 逐键删除 batch 对张量的引用；若计算图仍引用这些张量，实际分配不会立即释放。
+# run_train_step删除字典中的张量引用；外层仍持有的loss/计算图等不会因字典清空自动消失。
 def cleanup_batch(batch: dict):
     """Delete batch tensors and free memory."""
     for k in list(batch.keys()):
@@ -117,6 +128,8 @@ def cleanup_batch(batch: dict):
 
 
 # 按是否裁剪词表选择 eager 目标概率或 lazy 目标表示，再运行多步 draft 并返回每步 loss。
+# 由run_train_step调用；按是否裁词表选择预计算或lazy教师分布，再交给生产Eagle3Model展开。
+# 这里复用draft的head权重合成teacher目标，没有加载独立教师，且绕过真实Trainer的原始样本位移流程。
 def run_eagle3_forward(model, batch):
     eagle3 = model.module if hasattr(model, "module") else model
     draft_model = eagle3.draft_model
@@ -150,6 +163,8 @@ def run_eagle3_forward(model, batch):
 
 
 # 以 0.8 的幂衰减组合各步 loss，反向并更新优化器；不同展开步不是独立 batch。
+# run_train_step收到逐深度loss后以0.8**depth加权求和反传，再调用优化器step。
+# 权重和没有归一化；本入口也没有显式zero_grad，解读测试负载需沿BF16Optimizer的实际清梯度路径继续看。
 def run_eagle3_backward_and_update(plosses, optimizer):
     """Run backward pass and optimizer step (matches eagle3_trainer.py)."""
     ploss_weight = [0.8**i for i in range(len(plosses))]
@@ -160,6 +175,8 @@ def run_eagle3_backward_and_update(plosses, optimizer):
 
 
 # 每步重新构造合成数据、执行前向反向和更新，再释放 batch 引用；计时会包含随机输入生成成本。
+# try_seq_len和time_eagle3共用这个测量单元：随机数据创建→目标与草稿前向→反向更新→释放batch引用。
+# 因此墙钟计时含随机张量生成，不是只测attention kernel。
 def run_train_step(model, optimizer, B, T, H, V):
     """Full training step: forward + backward + optimizer step."""
     batch = create_synthetic_batch(B, T, H, V)
@@ -173,6 +190,8 @@ def run_train_step(model, optimizer, B, T, H, V):
 # 1. Memory benchmark: binary search for max sequence length
 # ---------------------------------------------------------------------------
 # 重置优化器状态后执行预热与测试步，同步后读取峰值显存；仅把明确 OOM 当不可行，其他 RuntimeError 继续抛出。
+# binary_search_max_seq用返回bool决定区间方向；只把CUDA OOM及含out of memory的RuntimeError当容量不足，其他错误上抛。
+# 峰值计数在warmup前清零，中间clear_memory没有再次reset_peak，故返回峰值可包含warmup分配。
 def try_seq_len(model, optimizer, T, B, H, V, warmup_iters=2, test_iters=3) -> Tuple[bool, float]:
     reset_optimizer_state(optimizer)
     clear_memory()
@@ -202,6 +221,8 @@ def try_seq_len(model, optimizer, T, B, H, V, warmup_iters=2, test_iters=3) -> T
 
 
 # 按 step 网格二分可容纳的 T，成功增大下界、失败缩小上界；依赖可行性近似单调这一假设。
+# benchmark_memory在step网格上搜索可执行长度；例如step=256时返回值只代表该离散网格上的观测边界。
+# best初值为lo而非成功哨兵，若所有试验都失败也可能返回lo和0显存，不能仅凭正长度宣布测量成功。
 def binary_search_max_seq(
     model, optimizer, B, H, V, lo=256, hi=131072, step=256, verbose=True
 ) -> Tuple[int, float]:
@@ -237,6 +258,8 @@ def binary_search_max_seq(
 
 
 # 创建一组模型/优化器做容量搜索，结束后删除并清理缓存，返回最大候选及对应峰值。
+# main先调用本入口得到速度测试上限；它为整次二分复用一个model/optimizer，最后删除并清CUDA缓存。
+# 多轮更新会改变权重，结论是当前结构/随机负载/设备条件下的容量，不是固定数值模型的严格单调证明。
 def benchmark_memory(
     B,
     H,
@@ -277,6 +300,8 @@ def benchmark_memory(
 # 2. Speed benchmark: full training step time
 # ---------------------------------------------------------------------------
 # 预热后重置峰值，用前后 CUDA 同步包住每个完整训练步的墙钟计时，返回平均毫秒和峰值 GiB。
+# benchmark_speed经_try_time调用；warmup之后重置峰值，每次墙钟计时前后同步设备，避免只计CPU发射时间。
+# 返回平均毫秒与GiB；重复之间沿用同一模型状态，没有重建权重或模拟远端teacher供料等待。
 def time_eagle3(model, optimizer, B, T, H, V, warmup=3, repeats=10) -> Tuple[float, float]:
     reset_optimizer_state(optimizer)
     clear_memory()
@@ -304,6 +329,7 @@ def time_eagle3(model, optimizer, B, T, H, V, warmup=3, repeats=10) -> Tuple[flo
 
 
 # 把 OOM 及所有 RuntimeError 都转换成无穷耗时；因此表中 OOM 标记也可能代表其他运行错误。
+# 速度汇总把失败转成inf/0供_fmt展示；当前捕获所有RuntimeError，非OOM的后端错误也会被显示成OOM。
 def _try_time(model, optimizer, B, T, H, V, **kwargs):
     try:
         return time_eagle3(model, optimizer, B, T, H, V, **kwargs)
@@ -314,6 +340,7 @@ def _try_time(model, optimizer, B, T, H, V, **kwargs):
 
 
 # 每个 T 独立创建模型和优化器，减少跨长度状态干扰；收集步耗时和显存并格式化输出。
+# 每个T都新建模型/优化器使尺寸之间释放显存，单个T内部由time_eagle3反复执行；返回字典列表给main汇总。
 def benchmark_speed(
     B,
     H,
@@ -349,6 +376,7 @@ def benchmark_speed(
         results.append({"T": T, "ms": ms, "mem": mem})
 
         # 把无穷时间显示为 OOM，零显存显示 N/A；只是报告约定，并没有进一步判别异常原因。
+        # 只把inf显示为OOM、非正显存显示N/A，不进行错误分类；前一层吞掉的RuntimeError类型在表格里已丢失。
         def _fmt(ms, mem):
             ms_s = f"{ms:.1f}" if ms != float("inf") else "OOM"
             mem_s = f"{mem:.1f}" if mem > 0 else "N/A"
@@ -364,6 +392,8 @@ def benchmark_speed(
 # Main
 # ---------------------------------------------------------------------------
 # 读取模型/后端维度，先搜索容量，再测能放下的候选长度并打印硬件与配置，便于解释结果边界。
+# 先读取设备与几何，再做容量二分，最后挑不超过观测上限的固定长度做速度表。
+# 若候选列表为空会回退256/512，仍可能OOM；输出是合成负载报告，不是训练质量或线上接受率评测。
 def main():
     parser = argparse.ArgumentParser(description="Benchmark Eagle3 end-to-end training")
     parser.add_argument("--hidden-size", type=int, default=4096)

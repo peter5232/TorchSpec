@@ -139,6 +139,7 @@ def _make_config(H=128, V=256, draft_V=None, num_heads=4, num_kv_heads=2):
     return config
 
 
+# 真实Llama参数骨干配Eagle3Model，统一BF16/eval以比较目标表示；loss_type与设备可变，未冻结参数但调用方的no_grad控制前向图。
 def _make_model(
     config,
     length=3,
@@ -181,6 +182,7 @@ def _make_batch(B, T, H, V, device="cpu"):
 class TestCompiledForwardKLLoss(unittest.TestCase):
     """compiled_forward_kl_loss should match the reference implementation."""
 
+    # 给全部32个有效行与略加噪的教师分布；生产sum/count还原均值后对照eager RMSNorm+soft CE，连同argmax准确率一起核对。
     def test_matches_reference(self):
         torch.manual_seed(42)
         N, H, V = 32, 128, 256
@@ -233,6 +235,7 @@ class TestCompiledForwardKLLoss(unittest.TestCase):
         torch.testing.assert_close(loss, expected_entropy, atol=1e-3, rtol=1e-3)
         self.assertAlmostEqual(acc.item(), 1.0, places=2)
 
+    # 随机BF16 hidden/head和独立归一化教师概率，检查soft CE有限非负及accuracy在[0,1]；不要求随机模型预测准确。
     def test_loss_non_negative_and_finite(self):
         torch.manual_seed(0)
         N, H, V = 16, 64, 32
@@ -257,6 +260,7 @@ class TestCompiledForwardKLLoss(unittest.TestCase):
 class TestCompiledLkAlphaLoss(unittest.TestCase):
     """compiled_lk_alpha_loss should match the reference implementation."""
 
+    # coverage全一作为未裁剪基线；生产输出的loss/accuracy/alpha分别除count，与显式min(p,q)参考对齐。
     def test_matches_reference(self):
         torch.manual_seed(42)
         N, H, V = 32, 128, 256
@@ -349,6 +353,7 @@ class TestCompiledLkAlphaLoss(unittest.TestCase):
         self.assertAlmostEqual(alpha.item(), 1.0, places=3)
         self.assertAlmostEqual(acc.item(), 1.0, places=2)
 
+    # 独立随机p/q且coverage=1，验证-log重合质量不会产生非有限loss，alpha仍是合法概率质量。
     def test_loss_finite_and_alpha_in_range(self):
         torch.manual_seed(0)
         N, H, V = 16, 64, 32
@@ -372,6 +377,7 @@ class TestCompiledLkAlphaLoss(unittest.TestCase):
 class TestCompiledLkLambdaLoss(unittest.TestCase):
     """compiled_lk_lambda_loss should match the reference implementation."""
 
+    # eta=3、coverage=1、无外部alpha输入，对照本批共享lambda的eager公式；同时检查accuracy和alpha未被混合损失改写。
     def test_matches_reference(self):
         torch.manual_seed(42)
         N, H, V = 32, 128, 256
@@ -407,6 +413,7 @@ class TestCompiledLkLambdaLoss(unittest.TestCase):
         torch.testing.assert_close(acc, ref_acc, atol=1e-3, rtol=1e-3)
         torch.testing.assert_close(alpha, ref_alpha, atol=1e-3, rtol=1e-3)
 
+    # 固定所有张量只改eta3→10，要求均值loss不同；防止配置参数未传入编译函数或被错误忽略。
     def test_eta_sensitivity(self):
         """Different eta values should produce different losses."""
         torch.manual_seed(42)
@@ -613,6 +620,7 @@ class TestCompiledLkLambdaLoss(unittest.TestCase):
         # 两侧用同一 logits 且 coverage 为 1，重合质量应接近 1。
         self.assertAlmostEqual(alpha.item(), 1.0, places=3)
 
+    # 随机BF16输入走KL/TV混合，确认有限且非负；该健康断言不同于与参考公式精确比较。
     def test_loss_finite(self):
         torch.manual_seed(0)
         N, H, V = 16, 64, 32
@@ -659,6 +667,7 @@ class TestUspLambdaAlphaReduction(unittest.TestCase):
         norm_weight, lm_head_weight, norm_eps = model.draft_model.get_lm_head_params()
         return model, hidden_states, target, mask, norm_weight, lm_head_weight, norm_eps
 
+    # 用人工对端统计改变全组均值，真实_calculate_loss应匹配外部mean_alpha版本且区别于本地版；此处替代通信但不替代损失计算。
     def test_lambda_uses_sp_reduced_alpha_not_local_shard_alone(self):
         model, hidden_states, target, mask, norm_weight, lm_head_weight, norm_eps = (
             self._make_usp_model_and_inputs()
@@ -672,6 +681,7 @@ class TestUspLambdaAlphaReduction(unittest.TestCase):
         peer_alpha_sum = torch.tensor(50.0)
         peer_count = torch.tensor(10.0)
 
+        # 检查调用使用预置SP组，并把对端alpha_sum/count原地加到统计tensor；模拟的是规约结果，不创建真实进程组。
         def fake_all_reduce(tensor, op, group):
             self.assertEqual(group, "fake-sp-group")
             tensor[0] += peer_alpha_sum
@@ -784,6 +794,7 @@ class TestUspLambdaAlphaReduction(unittest.TestCase):
         peer_alpha_sum = torch.tensor(50.0)
         peer_count = torch.tensor(10.0)
 
+        # 为LazyTarget分支注入同样的对端两个可加统计量；外层手算全组均值，核对延迟投影路径也使用全局调度。
         def fake_all_reduce(tensor, op, group):
             tensor[0] += peer_alpha_sum
             tensor[1] += peer_count
@@ -865,6 +876,7 @@ class TestUspLambdaAlphaReduction(unittest.TestCase):
 class TestComputeTargetPPadded(unittest.TestCase):
     """compute_target_p_padded: shape, dtype, and probability correctness."""
 
+    # 从128词选前32词、序列16补3行；检查概率缓冲与position_mask尺寸，以及真实行子词表概率重新归一化为1。
     def test_pruning_shapes_and_position_mask(self):
         torch.manual_seed(0)
         B, T, D = 2, 16, 64
@@ -1035,23 +1047,29 @@ class TestLazyVsPrecomputedTarget(unittest.TestCase):
                 msg=f"Alpha mismatch at position {i} (loss_type={loss_type})",
             )
 
+    # 共享比较器在CPU检验soft CE三轮loss/accuracy；两种目标表示源于同一教师head，排除输入差异。
     def test_forward_kl_losses_match_cpu(self):
         self._assert_paths_match("cpu", loss_type="forward_kl")
 
+    # CPU比较延迟投影与预计算概率的LKα，除了loss还核对alpha，防止概率重合统计遗漏。
     def test_lk_alpha_losses_match_cpu(self):
         self._assert_paths_match("cpu", loss_type="lk_alpha")
 
+    # CPU在同一批数据形成共享lambda，两种目标表示应得到同一混合loss和统计。
     def test_lk_lambda_losses_match_cpu(self):
         self._assert_paths_match("cpu", loss_type="lk_lambda")
 
+    # CUDA BF16运行同一完整wrapper，容差放宽到1e-3容纳设备舍入；并非只测试CPU张量搬运。
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA not available")
     def test_forward_kl_losses_match_cuda(self):
         self._assert_paths_match("cuda", loss_type="forward_kl", atol=1e-3, rtol=1e-3)
 
+    # CUDA上检查LKα的Lazy/预计算等价性，逐深度对齐loss、准确率与分布重合质量。
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA not available")
     def test_lk_alpha_losses_match_cuda(self):
         self._assert_paths_match("cuda", loss_type="lk_alpha", atol=1e-3, rtol=1e-3)
 
+    # CUDA上检查LKλ两种目标表示；1e-3比较的是同一单设备批次，没有启动USP通信。
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA not available")
     def test_lk_lambda_losses_match_cuda(self):
         self._assert_paths_match("cuda", loss_type="lk_lambda", atol=1e-3, rtol=1e-3)
@@ -1061,6 +1079,7 @@ class TestLazyVsPrecomputedTarget(unittest.TestCase):
 class TestRotaryConfigWiring(unittest.TestCase):
     """Model config should fully wire RoPE settings into rotary embeddings."""
 
+    # 构造真实Llama草稿并读其rotary参数，确认theta50000、原始4096和factor64均被传入；这里只保护构造接线。
     def test_yarn_uses_rope_theta_as_base(self):
         config = LlamaConfig(
             hidden_size=128,
@@ -1135,6 +1154,7 @@ class TestValidIdxSubsetting(unittest.TestCase):
 
     BT, H, V = 64, 128, 256
 
+    # 同一64行输入分别“函数内选行”和“调用前手选行”，都经生产compiled loss；比较loss/accuracy仅证明索引语义，不独立验证公式。
     def _check_forward_kl(self, valid_idx):
         torch.manual_seed(7)
         hs_flat = torch.randn(self.BT, self.H, dtype=torch.bfloat16)
@@ -1312,26 +1332,33 @@ class TestValidIdxSubsetting(unittest.TestCase):
 # Dynamically generate one test method per mask pattern per loss function.
 # 每种 mask × 四个函数，运行时共注册 24 个测试；用默认参数捕获各轮自己的索引。
 for _name, _vidx in _make_mask_patterns(TestValidIdxSubsetting.BT):
-
+    # 默认参数立即绑定当前mask索引，返回unittest方法；避免循环结束后所有用例都引用最后的all索引。
     def _make_kl(vidx=_vidx):
+        # 以本闭包索引调用soft CE选行比较器，实际断言在_check_forward_kl，名称由外层setattr按mask模式登记。
         def test(self):
             self._check_forward_kl(vidx)
 
         return test
 
+    # 为当前mask创建LazyTarget soft CE测试方法；绑定独立vidx，以覆盖稀疏/单行等所有模式。
     def _make_kl_from_hs(vidx=_vidx):
+        # 把绑定索引交给教师hidden延迟投影比较器，保护两侧hidden按同一行集合筛选。
         def test(self):
             self._check_forward_kl_from_hs(vidx)
 
         return test
 
+    # 为每种mask封装LKα选行用例；默认参数捕获当前tensor，不依赖外层变量后续变化。
     def _make_lk_alpha(vidx=_vidx):
+        # 委托_check_lk_alpha比较loss/accuracy/alpha，连coverage也按相同行号筛选。
         def test(self):
             self._check_lk_alpha(vidx)
 
         return test
 
+    # 构造当前mask对应的LKλ用例；各生成函数复用数学比较器，独立保留各自索引。
     def _make_lk_lambda(vidx=_vidx):
+        # 将vidx交LKλ比较器，核对有效行集合决定mean_alpha，未选行不能参与lambda调度。
         def test(self):
             self._check_lk_lambda(vidx)
 

@@ -77,6 +77,8 @@ _USP_SHARDED_MOONCAKE_ENV_KEYS = (
 
 # 把训练的序列并行布局传给后端写入端；切回非 USP 时清除旧环境变量，避免复用进程残留错误分片配置。
 def _configure_usp_sharded_mooncake_env(args: Any, max_seq_length: int | None) -> None:
+    # SglEngine.init 必须在 sgl.Engine 创建子进程前调用；例如 Ulysses=2、ring=4
+    # 会导出 SP_SIZE=8，而不是 TP 大小，写入端据此生成八个训练 SP rank 的分片键。
     values: dict[str, str] = {}
     if getattr(args, "attention_backend", None) == "usp":
         sp_ring_size = getattr(args, "sp_ring_size", 1)
@@ -127,6 +129,8 @@ class SglEngine(SglDecodeEngineMixin, InferenceEngine, RayActor):
             node_rank: Node rank for multi-node TP (0 = head).
             engine_group: Group index to disambiguate multiple engine groups on the same node.
         """
+        # 工厂跨节点时一份副本对应多个 actor；本实例 rank 是全 actor 编号，
+        # node_rank 才是副本内部节点号，日志身份与 NCCL 拓扑不能混用。
         self.args = args
         self.rank = rank
         self.base_gpu_id = base_gpu_id
@@ -158,6 +162,8 @@ class SglEngine(SglDecodeEngineMixin, InferenceEngine, RayActor):
             pre_allocated_port: Base port pre-allocated by the factory. Required for
                 single-node setups; multi-node engines fall back to local scan.
         """
+        # 初始化正常返回才可分发请求；_engine 赋值后仍要读配置取得 H，
+        # 因此后半段失败可能留下已启动子进程，调用方仍需通过 shutdown 收尾。
         if self.base_gpu_id is not None:
             self.local_gpu_id = self.setup_gpu(self.base_gpu_id)
             logger.info(
@@ -371,6 +377,8 @@ class SglEngine(SglDecodeEngineMixin, InferenceEngine, RayActor):
         for imageless requests prevents the normalizer from misdetecting the
         format when the first request in the batch has no images.
         """
+        # prefill 与 decode 共同调用该转换；这里只读取 images，不转换 videos，
+        # 也不验证列表长度，调用方必须让 multimodal_inputs 与当前活动请求顺序保持一致。
         if not multimodal_inputs:
             return None
         image_data = []
@@ -411,6 +419,8 @@ class SglEngine(SglDecodeEngineMixin, InferenceEngine, RayActor):
         Returns:
             List of dicts with mooncake_key and tensor metadata.
         """
+        # 模型内部写入 Mooncake，本 actor 不调用 put/get；原始 packed_loss_mask 在 token
+        # 模式传给后端，但返回字典未直接复制它，不能按 HFRunner 的 mask 透传行为理解此分支。
         if self._engine is None:
             raise RuntimeError("SglEngine not initialized. Call init() first.")
 
@@ -537,11 +547,14 @@ class SglEngine(SglDecodeEngineMixin, InferenceEngine, RayActor):
     # 只检查 SGLang 实例是否存在，并未验证子进程是否还能执行前向。
     def health_check(self, timeout: float = 5.0) -> bool:
         """Check if the engine is healthy."""
+        # 此处不查询 tokenizer_manager、worker PID 或存储服务；timeout 接口参数没有参与计算。
         return self._engine is not None
 
     # 关闭存储与 SGLang 子进程，再清空引用，避免 actor 退出后继续占用设备。
     def shutdown(self) -> None:
         """Clean up resources."""
+        # 本文件的 init 并不赋值 _mooncake_store，主要存储在补丁子进程内；
+        # 通常该第一分支为空，真正关闭子进程及其资源依赖后面的 sgl.Engine.shutdown。
         if self._mooncake_store is not None:
             self._mooncake_store.close()
             self._mooncake_store = None
@@ -554,6 +567,8 @@ class SglEngine(SglDecodeEngineMixin, InferenceEngine, RayActor):
     # 返回 rank、GPU 基址和 hidden_size 等小型状态，供控制端诊断。
     def get_status(self) -> dict:
         """Get engine status."""
+        # 状态字段中没有 node_rank，因此多节点诊断仍需结合工厂拓扑；
+        # 非 head actor 也可 initialized=True，但不会被返回给 InferenceManager 分发请求。
         return {
             "rank": self.rank,
             "initialized": self._engine is not None,
@@ -568,6 +583,8 @@ class SglEngine(SglDecodeEngineMixin, InferenceEngine, RayActor):
         Returns:
             Hidden size dimension.
         """
+        # 函数名虽提 engine，实际重新读取 AutoConfig，不访问 GPU 上的权重；
+        # 找不到 H 会返回 None，_get_tensor_shapes 才给出明确的未初始化错误。
         from transformers import AutoConfig
 
         config = AutoConfig.from_pretrained(
@@ -593,6 +610,8 @@ class SglEngine(SglDecodeEngineMixin, InferenceEngine, RayActor):
         Returns:
             Dict mapping tensor names to shapes.
         """
+        # prefill 与 decode 都复用此函数，区别只在上游传入的 seq_len；
+        # 它不检查物理对象，也不根据 USP 分片缩短 S，分片解释还需返回 metadata 中的 usp_sharded 标记。
         aux_hidden_state_layer_ids = self.aux_hidden_state_layer_ids
         num_aux_layers = len(aux_hidden_state_layer_ids)
         if self._hidden_size is None:
@@ -621,6 +640,8 @@ class SglEngine(SglDecodeEngineMixin, InferenceEngine, RayActor):
     # 按存储协议声明隐状态 BF16、token int64；是否包含最后隐状态与 shape 开关保持一致。
     def _get_tensor_dtypes(self) -> dict:
         """Get tensor dtypes for mooncake metadata."""
+        # 本方法只声明 wire dtype，没有执行张量转换；
+        # 后端补丁必须实际按 BF16 写入，模型权重为 FP16 并不能改变这里的读取协议。
         dtypes = {
             "hidden_states": HIDDEN_STATES_STORAGE_DTYPE,
             "input_ids": torch.long,

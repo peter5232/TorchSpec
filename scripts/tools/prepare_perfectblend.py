@@ -31,6 +31,8 @@ ROLE_MAPPING = {
 
 
 # 接受 role/content 或 from/value 消息，后者映射角色名称；任一消息不符合这两种格式就丢弃整段对话。
+# main 对每条候选记录先调用本函数，再调用 is_valid_conversation；输出新消息字典，不改原数据。
+# 已有 role/content 优先于 from/value，前一种不做角色映射；未知 from 值原样保留，不在这里验证轮次交替。
 def normalize_conversation(conv_list):
     """Normalize ShareGPT format to standard role/content format."""
     result = []
@@ -46,6 +48,8 @@ def normalize_conversation(conv_list):
 
 
 # 至少两条消息且包含 assistant，assistant 内容总字符数至少 50；这是字符启发式，不是 tokenizer 计算的 token 保证。
+# main 的初筛，仅要求消息数、assistant 存在和 assistant 字符总量；不检查 user 开头或严格交替。
+# 例如两个 assistant 消息共 60 字也可通过；tokenizer、模板与最终监督 token 数还需训练数据流水线校验。
 def is_valid_conversation(conv):
     """Check conversation has valid structure for training."""
     if not conv or len(conv) < 2:
@@ -61,6 +65,9 @@ def is_valid_conversation(conv):
 
 
 # 固定随机种子后下载 train split，先抽样再规范化和过滤，逐行覆盖写出 UTF-8 JSON，并报告保留/跳过数量。
+# 数据准备 CLI：Hub train split→可选随机候选子集→字段规范化/过滤→JSONL，供 dataset.train_data_path 后续消费。
+# 随机种子只固定候选索引选择；未固定远端数据 revision。输出按当前打开文件的默认编码写入，ensure_ascii=False 保留中文字符。
+# --min-turns 在这里计消息条数，--sample-size=0 因真假判断不会选择空集，而等同不抽样。
 def main():
     parser = argparse.ArgumentParser(description="Prepare PerfectBlend for DFlash training")
     parser.add_argument("--output", type=str, required=True, help="Output JSONL path")

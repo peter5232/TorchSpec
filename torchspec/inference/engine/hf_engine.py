@@ -57,6 +57,8 @@ class HFEngine(InferenceEngine, RayActor):
         base_gpu_id: int | None = None,
         engine_group: int = 0,
     ):
+        # factory._create_and_init_actors 把 rank 与物理 GPU 基址传入；rank 用于身份和日志，
+        # 不直接代表 CUDA_VISIBLE_DEVICES 内的设备下标。
         self.args = args
         self.rank = rank
         self.base_gpu_id = base_gpu_id
@@ -73,6 +75,8 @@ class HFEngine(InferenceEngine, RayActor):
         Args:
             mooncake_config: MooncakeConfig object for distributed storage.
         """
+        # 模型加载与 store.setup 在 HFRunner.from_pretrained 内同步完成，
+        # 所以工厂等待这个 init 的 Ray ObjectRef，实际等到 runner 的整体 setup 结束。
         from torchspec.inference.engine.hf_runner import HFRunner
 
         if self.base_gpu_id is not None:
@@ -131,6 +135,8 @@ class HFEngine(InferenceEngine, RayActor):
         Returns:
             List of dicts with mooncake_key or tensors.
         """
+        # InferenceManager 调用本 RPC 后按返回位置配对样本；ray.get 仅解开传入的 ObjectRef，
+        # 不改变张量设备，真正搬到 CUDA 的动作在 HFRunner.generate。
         if self._engine is None:
             raise RuntimeError("HFEngine not initialized. Call init() first.")
 
@@ -165,11 +171,15 @@ class HFEngine(InferenceEngine, RayActor):
     # 只判断 runner 是否已创建；timeout 在此实现中不触发额外探测。
     def health_check(self, timeout: float = 5.0) -> bool:
         """Check if the engine is healthy."""
+        # _engine 在 from_pretrained 成功返回后才赋值；这个标志能区分首次初始化成功与否，
+        # 但无法发现成功后才发生的 Mooncake 网络故障。
         return self._engine is not None
 
     # 先让 runner 回收存储和模型，再清空引用，使后续生成明确报未初始化。
     def shutdown(self) -> None:
         """Clean up resources."""
+        # controller.loop 的停止流程会发送此 RPC；如果 runner.shutdown 抛错，
+        # _engine=None 尚未执行，不能把 health_check 仍为 True 解释成关闭成功。
         if self._engine is not None:
             self._engine.shutdown()
             self._engine = None
@@ -178,6 +188,8 @@ class HFEngine(InferenceEngine, RayActor):
     # 汇报 actor 的 rank、初始化标志和 GPU 基址，供编排层查看部署位置。
     def get_status(self) -> dict:
         """Get engine status."""
+        # base_gpu_id 是工厂选定的物理位置，不是 runner 中当前 torch.cuda.current_device；
+        # 返回值不会执行跨进程 GPU 探测。
         return {
             "rank": self.rank,
             "initialized": self._engine is not None,

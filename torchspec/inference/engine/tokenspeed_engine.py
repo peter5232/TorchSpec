@@ -73,6 +73,8 @@ class TokenSpeedEngine(InferenceEngine, RayActor):
         node_rank: int = 0,
         engine_group: int = 0,
     ) -> None:
+        # factory._prepare_tokenspeed_engines 创建一组单节点副本；node_rank 留作接口一致性，
+        # 但 init 会拒绝非零节点角色，不会为它创建 follower。
         self.args = args
         self.rank = rank
         self.base_gpu_id = base_gpu_id
@@ -93,6 +95,8 @@ class TokenSpeedEngine(InferenceEngine, RayActor):
         dist_init_addr: str | None = None,
         pre_allocated_port: int | None = None,
     ) -> None:
+        # 工厂可以异步发起这个 init，函数内部 Engine 构造仍同步加载；
+        # _mooncake_config 保存的是后端连接配置，本 actor 不持有 EagleMooncakeStore，发布由子执行路径完成。
         del dist_init_addr, pre_allocated_port
         if self.node_rank != 0 or getattr(self.args, "tokenspeed_nnodes", 1) != 1:
             raise NotImplementedError("The initial TokenSpeed integration supports one node only")
@@ -214,6 +218,8 @@ class TokenSpeedEngine(InferenceEngine, RayActor):
         return_logits: bool = True,
         multimodal_inputs: list[dict] | None = None,
     ) -> list[dict[str, Any]]:
+        # InferenceManager 提交训练样本后由本层只搬运元数据；这里没有显式 store.flush，
+        # 是否已完成发布取决于 TokenSpeed 捕获实现，消费侧仍通过 wait_for_keys 检查所需字段。
         del data_id, packed_loss_mask_list, return_last_hidden_states, return_logits
         if self._engine is None:
             raise RuntimeError("TokenSpeedEngine is not initialized")
@@ -296,11 +302,14 @@ class TokenSpeedEngine(InferenceEngine, RayActor):
 
     # 当前仅检查 Engine 实例存在，不发起推理请求。
     def health_check(self, timeout: float = 5.0) -> bool:
+        # timeout 被删除表明没有使用定时探测；Engine 对象存在不等于下次 generate 或 Mooncake 写入必然成功。
         del timeout
         return self._engine is not None
 
     # 调用 TokenSpeed 自身的关闭入口，再清空本地引用。
     def shutdown(self) -> None:
+        # controller 的远程关闭会到此；后端关闭抛错将阻止清空 _engine，
+        # 而 _hidden_size/捕获层配置即使成功关闭也保留用于诊断，不代表模型继续驻留。
         if self._engine is not None:
             self._engine.shutdown()
             self._engine = None
@@ -308,6 +317,8 @@ class TokenSpeedEngine(InferenceEngine, RayActor):
 
     # 汇报 actor 位置与读取到的 hidden_size，帮助核对元数据维度。
     def get_status(self) -> dict:
+        # hidden_size 可能在 Engine 构造失败前已经赋值；判断启动结果必须看 init RPC，
+        # 不能只看到非空 H 就推断模型已装载完成。
         return {
             "rank": self.rank,
             "initialized": self._engine is not None,

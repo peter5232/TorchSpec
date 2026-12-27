@@ -40,12 +40,14 @@ class _TargetRMSNorm(nn.Module):
     """Weight-only RMSNorm used when remote model construction is unavailable."""
 
     # 为无法从完整架构提取 norm 的教师建立等价 weight-only RMSNorm，eps 来自教师配置。
+    # TargetLMHead._create_norm_module 无法提取原生 norm 时的后备结构；这里只初始化 gamma，真实教师参数仍需后续加载或广播。
     def __init__(self, hidden_size: int, eps: float):
         super().__init__()
         self.weight = nn.Parameter(torch.ones(hidden_size))
         self.variance_epsilon = eps
 
     # float32 求均方并归一化，回输入 dtype 后乘缩放权重，保持教师 RMSNorm 的运算顺序。
+    # trainer 显式读取 verifier_norm 才调用；输入须是 pre-norm 状态，TargetLMHead.forward 不会隐式执行该归一化。
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         input_dtype = hidden_states.dtype
         hidden_states = hidden_states.float()
@@ -66,6 +68,7 @@ class TargetLMHead(nn.Module):
     """
 
     # 保留完整多模态配置用于架构重建，另取 text_config 决定 H/V，并初始化可选 norm=None。
+    # from_pretrained 或同步加载的非零 rank 构造；只分配 head，norm 初始为 None，不代表当前教师一定没有最终 norm。
     def __init__(self, config):
         super().__init__()
         # Both configs are kept: ``model_config`` is what ``AutoModelForCausalLM``
@@ -78,6 +81,7 @@ class TargetLMHead(nn.Module):
         self.norm: nn.Module | None = None
 
     # 解析配置、定位本地/Hub 权重，加载 head 和按需 norm，再转设备/dtype、eval 并冻结全部参数。
+    # load_synced_target_lm_head 仅在 rank0 调用；返回 eval 且冻结的模块，加载 norm 的选择由存储特征边界决定。
     @classmethod
     def from_pretrained(
         cls,
@@ -114,6 +118,7 @@ class TargetLMHead(nn.Module):
         return instance
 
     # 优先从索引定位指定 head key 的分片，无索引则选单文件；缺键/文件直接报错。
+    # from_pretrained 调用以定位包含 head 的分片；不做 tied embedding 的自动替代，所给 lm_head_key 必须真实存在。
     def _load_lm_head(self, model_path: str, lm_head_key: str):
         index_files = glob.glob(os.path.join(model_path, "*.index.json"))
 
@@ -139,6 +144,7 @@ class TargetLMHead(nn.Module):
                 raise FileNotFoundError(f"No checkpoint file found in {model_path}")
 
     # 读取 safetensors 单张量或 bin 字典中的 key，copy 到 head 参数；不允许保留随机初始化头继续训练。
+    # _load_lm_head 完成文件选择后调用；参数以 copy_ 原地覆盖，缺键直接报错，不把初始随机 head 当成成功恢复。
     def _load_key_from_file(self, file_path: str, key: str):
         tensor = None
         if file_path.endswith(".safetensors"):
@@ -157,6 +163,7 @@ class TargetLMHead(nn.Module):
             raise KeyError(f"Key {key} not found in {file_path}")
 
     # 非 rank0 构建与加载 rank 相同的 norm 参数结构，分配 CPU 空存储后填 1，等待广播真正权重。
+    # 同步加载中非零 rank 使用；这里只建与 rank0 同形的容器，ones 是广播前占位，不能拿来代表教师 norm 权重。
     def _init_norm_structure(self) -> None:
         """Create the norm module structure (no weights loaded).
 
@@ -175,6 +182,7 @@ class TargetLMHead(nn.Module):
         torch.nn.init.ones_(self.norm.weight)
 
     # 创建真实 norm 模块并载入指定权重；任何失败都清空 norm 后抛错，避免对 pre-norm 状态直接投影。
+    # from_pretrained(load_norm=True) 调用；失败清空 self.norm 并抛错，同步外层随后把失败状态通知其他 rank。
     def _init_and_load_norm(self, model_path: str, norm_key: str) -> None:
         """Create the final norm module and load its checkpoint weight.
 
@@ -200,6 +208,7 @@ class TargetLMHead(nn.Module):
             ) from e
 
     # 优先从完整模型架构提取 norm，失败时仅在配置含 hidden_size/rms_norm_eps 时构造 RMSNorm 替代。
+    # 真实加载与结构占位两个入口共用；返回模块结构或 None，不在这里读取 checkpoint，meta 参数由外层 to_empty 物化。
     def _create_norm_module(self) -> "nn.Module | None":
         """Create the model final norm, with a config-driven RMSNorm fallback.
 
@@ -243,6 +252,7 @@ class TargetLMHead(nn.Module):
         return None
 
     # 在 meta 设备只建立结构，逐层解开 model/language_model 包装并寻找 norm，不分配完整模型权重。
+    # _create_norm_module 的优先路径；返回的 norm 持有自身模块引用，删除 skeleton 不会删除这个被返回的子模块。
     def _extract_norm_from_architecture(self) -> "nn.Module | None":
         """Instantiate the model on meta device and return the final norm module."""
         from transformers import AutoModelForCausalLM
@@ -267,6 +277,7 @@ class TargetLMHead(nn.Module):
         return norm_module
 
     # 按索引或单文件定位任意 norm 参数 key，并 copy 到目标 Parameter；读取与赋值分离可复用到不同 norm。
+    # _init_and_load_norm 用它向 norm.weight 写入；与 head 单键读取相似，但目标 Parameter 由调用者明确指定。
     def _load_key_into(self, model_path: str, key: str, param: torch.nn.Parameter) -> None:
         """Load a single key from safetensors/bin files into a parameter."""
         index_files = glob.glob(os.path.join(model_path, "*.index.json"))
@@ -302,6 +313,7 @@ class TargetLMHead(nn.Module):
             raise KeyError(f"Key {key} not found in {file_path}")
 
     # 这里只执行 lm_head(hidden_states)，不会自动调用 self.norm；pre-norm 输入的归一化由训练调用方显式负责。
+    # 输出 [*,V] 仅经过 lm_head；Eagle3/DFlash trainer 如需 pre→post norm，会在形成教师分布之前单独处理。
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """Compute logits from hidden states."""
         return self.lm_head(hidden_states)
@@ -309,6 +321,7 @@ class TargetLMHead(nn.Module):
 
 # rank0 读取检查点，其余 rank 建同样 head/norm；先 all_reduce(MIN) 确认每个 rank 初始化成功。
 # 只在全体成功后逐参数 broadcast，避免一个 rank 抛错、其他 rank 永久等权重；最终各 rank 均为冻结教师头。
+# Eagle3Trainer/DFlashTrainer 初始化教师监督头调用；需要进程组已初始化，各 rank 先统一成功标志，再按相同参数顺序 broadcast。
 def load_synced_target_lm_head(
     model_path: str,
     *,

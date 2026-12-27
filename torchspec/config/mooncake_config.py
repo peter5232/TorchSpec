@@ -82,6 +82,8 @@ class MooncakeConfig:
 
     # 先将容量字符串变成字节，再为未指定的写入/接收缓冲计算容量。
     # 写入按单样本 staging，接收按 get_batch_size；GPU direct 关闭时不额外推导 GPU 接收区。
+    # 所有 cls(...) 构造入口最终都会触发本方法；下游 store.setup 才真正注册/分配这些容量。
+    # 容量估算依赖 BF16 特征、序列上限和采集层数，不是一次动态探测当前 batch 大小。
     def __post_init__(self):
         # Coerce size fields: accept str ("4GB") or int
         for field_name in (
@@ -125,6 +127,8 @@ class MooncakeConfig:
             )
 
     # 优先依据实际草稿配置的目标层列表/层数，再用输入配置，最后回退三层，避免 buffer 漏算特征层。
+    # 仅供 from_flat_args 推导存储几何；优先读取入口已解析的 draft_model_config_obj，避免仍按默认三层估算 DFlash。
+    # 判断用 truthy：空列表和零不会被当作显式选择零层，而会继续寻找下一来源。
     @staticmethod
     def _infer_num_aux_layers(args) -> int:
         draft_cfg = getattr(args, "draft_model_config_obj", None)
@@ -142,6 +146,8 @@ class MooncakeConfig:
 
     # 读取 mooncake_* 配置，补元数据地址并把 localhost 改成本机可通信 IP。
     # 异步写池默认跟推理批大小，接收 batch 默认跟训练 DP rank 批大小；二者服务不同阶段。
+    # 训练/推理侧从扁平配置进入 Mooncake 的桥梁；最后 cls(**kwargs) 再统一转换字节容量。
+    # local_hostname 是客户端本节点地址，master_server_address 是远端服务地址；多节点时二者通常不同。
     @classmethod
     def from_flat_args(cls, args) -> "MooncakeConfig":
         """Create config from a flat args namespace (mooncake_* prefixed fields).
@@ -203,6 +209,8 @@ class MooncakeConfig:
 
     # 把配置导出为当前进程环境，供后端创建子进程/存储客户端时读取。
     # 调用者需先设置正确本机地址；这会修改 os.environ，是带副作用的配置传播。
+    # 引擎在创建工作子进程前调用，子进程继承环境后可用 from_env 重建客户端配置。
+    # 它修改当前进程环境而不远程广播；已经启动的 actor 不会因为 driver 随后修改环境而自动更新。
     def export_env(self) -> None:
         """Export mooncake configuration as environment variables.
 
@@ -239,6 +247,8 @@ class MooncakeConfig:
         os.environ["MOONCAKE_ENABLE_HARD_PIN"] = "1" if self.enable_hard_pin else "0"
 
     # TCP 模式且用户未设置时禁用已知有问题的 memcpy 快路；显式用户设置保持不变。
+    # export_env 和存储初始化可使用此入口；只在 TCP 且变量完全未设置时填值。
+    # 显式空字符串也算“已设置”，不会被覆盖；它不是每次都强行禁用 memcpy。
     def apply_env_defaults(self) -> None:
         """Apply Mooncake process defaults that are needed before client setup."""
         # Fix: https://github.com/kvcache-ai/Mooncake/issues/1986
@@ -249,6 +259,8 @@ class MooncakeConfig:
 
     # 从环境恢复客户端配置；数字容量变量期待字节整数，和 dataclass 的字符串容量入口有所区别。
     # 该入口的部分重试默认值与直接构造默认值不同，排查超时要确认用了哪个入口。
+    # 面向引擎补丁/独立客户端，而非读取完整训练 YAML；布尔开关严格以字符串 "1" 为真。
+    # 例如 MOONCAKE_GLOBAL_SEGMENT_SIZE=4GB 会在 int 转换失败，应传字节数字或走支持单位的 dataclass 构造。
     @classmethod
     def from_env(cls) -> "MooncakeConfig":
         """Create config from environment variables."""
@@ -305,6 +317,8 @@ class MooncakeConfig:
         )
 
     # 兼容纯端口和容器注入的 URL/host:port，提取端口部分供组装服务地址。
+    # 供 from_env 兼容容器服务变量：tcp://host:50051 提取 50051，纯 50051 原样返回。
+    # 这不是完整地址校验器；非法 URL 端口仍可能由 urlparse.port 抛错，返回值也仍是字符串。
     @staticmethod
     def _env_port(name: str, default: str) -> str:
         value = os.getenv(name, default)
@@ -314,6 +328,8 @@ class MooncakeConfig:
         return value.rsplit(":", 1)[-1] if ":" in value else value
 
     # 根据 master 主机和两类端口组装 RPC 与 HTTP metadata 地址，其余参数交给构造器。
+    # 便捷构造器只合成两个服务端点，仍由 __post_init__ 计算容量；它不会启动 master。
+    # local_hostname 如需跨节点通信应通过 kwargs 明确提供，不能把 master_host 当成本机地址。
     @classmethod
     def from_master_address(
         cls,
@@ -335,6 +351,8 @@ class MooncakeConfig:
 
     # 先匹配较长后缀，再匹配较短后缀，避免 4GB 被误当成以 B 结尾的裸数字。
     # 例如 1.5GB → 1.5×1024³ 字节；无后缀字符串按整数字节解析。
+    # 供 __post_init__ 处理容量字段；带单位允许小数并 int 截断，无单位只接受整数字符串。
+    # 不检查正值，也不接受 GiB 拼写；例如 1.5KB 得 1536，最终是否够用还取决于 store 的实际载荷。
     @staticmethod
     def parse_size(size_str: str) -> int:
         """Parse size string like '4GB', '512MB', or '4G' to bytes."""

@@ -93,6 +93,7 @@ def _mla_draft():
     return Eagle3DeepseekV2ForCausalLM(config, attention_backend="sdpa").cuda().float()
 
 
+# 固定上下文S=12、槽N=4，调用生产 anchored_bool_mask 后去掉 batch/head 单例维；便于下游逐行检查文本位置与链槽。
 def _mask(anchors, keep, kv_len):
     """[N, KV] view of the anchored mask for one batch element."""
     return anchored_bool_mask(anchors, keep, S, N, kv_len)[0, 0]
@@ -160,6 +161,7 @@ class TestAnchoredModel(unittest.TestCase):
             hidden_states=torch.randn(bsz, seq, hidden * 3, device="cuda"),
         )
 
+    # seed0 与64宽真实 Auto 草稿隔离参数差异；length=4固定展开深度，kwargs 只调整锚点预算等 wrapper 选项。
     def _model(self, **kwargs):
         torch.manual_seed(0)
         config = AutoDraftModelConfig.from_dict(dict(_EAGLE3))
@@ -168,6 +170,7 @@ class TestAnchoredModel(unittest.TestCase):
             draft_model=draft, length=T, attention_backend="flex_attention", **kwargs
         )
 
+    # 给真实 MRoPE 配置构建草稿，再检查 anchored 构造拒绝；多维坐标不能被只支持文本位置的 gather 路径静默忽略。
     def test_rejects_mrope_drafts(self):
         """MRoPE rotates through apply_multimodal_rotary_pos_emb, which this path does not."""
         torch.manual_seed(0)
@@ -270,16 +273,19 @@ class TestMatchesDense(unittest.TestCase):
     anchor (an anchor needs ``loss_mask[a] & loss_mask[a + 1]``).
     """
 
+    # 按共享EAGLE配置生成CUDA FP32参数模型，overrides 每次只改变被测结构选项；与同一模型上的 dense/anchored 比较配套。
     def _llama_draft(self, **overrides):
         config = AutoDraftModelConfig.from_dict(dict(_EAGLE3, **overrides))
         return AutoEagle3DraftModel.from_config(config, torch_dtype=torch.float32).cuda()
 
+    # 两种 QKV 架构交叉三种损失调用共享比较器；完整锚点预算消除抽样误差，断言关注各深度目标的一致性。
     def test_per_depth_losses_match_dense(self):
         for name, make_draft in (("llama", self._llama_draft), ("mla", _mla_draft)):
             for loss_type in ("forward_kl", "lk_alpha", "lk_lambda"):
                 with self.subTest(draft=name, loss_type=loss_type):
                     self._assert_matches_dense(make_draft, loss_type)
 
+    # 逐一启用滑窗、attn_norm、post-MLP norm、无RoPE，复用相同覆盖策略；检查 gathered-query 实现没有漏掉某个结构开关。
     def test_eagle4_switches_match_dense(self):
         for name, overrides in _EAGLE4_SWITCHES.items():
             with self.subTest(switch=name):
@@ -297,6 +303,7 @@ class TestMatchesDense(unittest.TestCase):
             torch.testing.assert_close(ignored[depth], plain[depth], rtol=0, atol=0)
             self.assertFalse(torch.allclose(windowed[depth], plain[depth]), f"depth {depth}")
 
+    # 显式EAGLE4窗口搭配四个未实现相应窗口掩码的后端；要求构造即失败，不允许运行成无窗口语义。
     def test_sliding_window_refuses_unmasked_backends(self):
         config = AutoDraftModelConfig.from_dict(dict(_EAGLE3, **_EAGLE4_SWITCHES["sliding_window"]))
         for backend in ("flex_attention", "fa4", "fa", "usp"):
@@ -387,16 +394,19 @@ class TestAnchorGap(unittest.TestCase):
 
     TTT = 4
 
+    # 生成单条前缀监督mask，候选a必须同时满足a与a+1监督；因此 supervised=200 时只有199个有效锚点。
     def _mask(self, seq, supervised):
         m = torch.zeros(1, seq)
         m[:, :supervised] = 1.0
         return m
 
+    # 调用真实采样器后仅保留keep=True的槽并排序；排序用于分析空间间距，不假定生产返回顺序有序。
     def _kept(self, seq, supervised, n, ttt=None, **kw):
         mask = self._mask(seq, supervised)
         anchors, keep = sample_anchor_positions(seq, mask, n, ttt or self.TTT, "cpu", **kw)
         return mask, sorted(anchors[0][keep[0]].tolist())
 
+    # 排序相邻距离并去掉最大一项，排除环形采样窗口在原序列坐标中的接缝；返回其余间距集合供步长断言。
     def _spacings(self, kept):
         """Gaps between neighbours, dropping the single seam where the window wraps."""
         diffs = sorted(b - a for a, b in zip(kept, kept[1:]))

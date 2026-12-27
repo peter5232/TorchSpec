@@ -51,6 +51,8 @@ class MooncakeHiddenStateStore(ABC):
 
     # 只保存配置与空资源，Event 表示 setup 完成，注册表按指针记录已交给传输引擎的内存。
     def __init__(self, config: MooncakeConfig):
+        # 生产端 HFRunner/OfflineReplayEngine 与消费端分别创建自己的客户端；
+        # 这里的注册表只记录本进程内存，不可作为跨节点共享地址表。
         self.config = config
         self._store: Optional[MooncakeDistributedStore] = None
         self._initialized = False
@@ -68,6 +70,8 @@ class MooncakeHiddenStateStore(ABC):
     # CPU 回放不会创建 CUDA 复制流；网络协议与是否存在 GPU Direct 缓冲是两个独立条件。
     def setup(self, device: torch.device | int | None = None) -> None:
         """Initialize the Mooncake Store client."""
+        # _initialized 仅在整个 setup 成功后为真；若中途分配/注册抛错，资源可能部分存在，
+        # 本函数不在异常分支自动 close，调用方仍需收尾，不能把再次调用当作无副作用重试。
         if self._initialized:
             return
 
@@ -151,6 +155,8 @@ class MooncakeHiddenStateStore(ABC):
     # 分别分配并注册接收/发送显存；接收注册失败则放弃，发送失败仍可保留接收快路径。
     def _setup_gpu_direct(self, device: torch.device = None) -> None:
         """Initialize GPU send/receive buffers and register for GPU Direct RDMA."""
+        # 此入口只由 setup 选用；成功注册接收区后若发送区分配抛异常，异常分支会释放两块内存。
+        # 代码并未同步清理 _registered_buffers 的条目，故失败回退不等于完成原生注册回滚。
         try:
             self._gpu_receive_buffer = GPUReceiveBuffer(
                 size=self.config.gpu_buffer_size,
@@ -213,6 +219,8 @@ class MooncakeHiddenStateStore(ABC):
         *timeout* seconds for it to finish.  If nobody has called setup() yet,
         falls back to calling it on the current thread.
         """
+        # 直接构造后首次 put/get 若没有显式 setup，通常会先等待 timeout 才回退初始化；
+        # 这段等待是为异步启动留窗口，不是对远端样本键就绪的等待。
         if self._init_event.is_set():
             return
         # Event 是完成通知而不是初始化互斥锁：超时后的 setup 回退不应被理解为任意并发首次调用的锁。
@@ -223,6 +231,7 @@ class MooncakeHiddenStateStore(ABC):
     # 同指针已登记即复用；否则调用原生注册接口并只在返回成功时记录，失败返回 False 供上层回退。
     def _register_buffer(self, buffer_ptr: int, size: int) -> bool:
         """Register a buffer for RDMA transfers."""
+        # 缓存命中只比较指针，不核对 size 或分配代数；同一虚拟地址重新分配不能据此证明仍注册有效。
         if buffer_ptr in self._registered_buffers:
             return True
 
@@ -244,6 +253,8 @@ class MooncakeHiddenStateStore(ABC):
     @property
     def supports_multi_buffer_put(self) -> bool:
         """Whether this Mooncake client can build one object from many buffers."""
+        # connector 用它选择原页发布能力；callable 仅检查 API 入口存在，
+        # 实际 RDMA 注册、dtype 和页内连续布局还需在 connector 分别检查。
         self._ensure_initialized()
         return callable(getattr(self._store, "batch_put_from_multi_buffers", None))
 
@@ -256,12 +267,16 @@ class MooncakeHiddenStateStore(ABC):
         Sub-ranges of the registered allocation may subsequently be passed to
         ``batch_put_from_multi_buffers``.
         """
+        # vLLM connector 传整个 hidden cache 的基址与长度，逐请求只借用其中的页；
+        # 注册不锁住页内容，防覆写仍由 request_finished/get_finished 的页释放协议承担。
         self._ensure_initialized()
         return self._register_buffer(buffer_ptr, size)
 
     # 注销已登记外部地址，只有原生调用成功才从注册表删除，避免失败时误认为可以安全释放。
     def unregister_external_buffer(self, buffer_ptr: int) -> bool:
         """Unregister caller-owned memory previously registered with Mooncake."""
+        # 只取消内存注册，不会等待异步 put；调用者应先保证所有使用此地址的传输结束。
+        # 未知地址返回 True 表示本表无需处理，不是对底层客户端任意地址状态的查询。
         self._ensure_initialized()
         if buffer_ptr not in self._registered_buffers:
             return True
@@ -291,6 +306,8 @@ class MooncakeHiddenStateStore(ABC):
         paged hidden-state cache without first packing the blocks into a host
         or GPU staging buffer.
         """
+        # connector 在调用前已同步缓存写入流；本层只同步网络读取，不替调用者同步 CUDA。
+        # 结果数量异常分支立即抛错，没有进入下方 batch_remove 补偿，故异常不能当成零对象已发布。
         self._ensure_initialized()
         # 两层列表分别是“远端对象”与“该对象的源片段”。
         # 例如 keys=[layer2, layer8]、sizes=[[64,32],[64,32]] 表示两个各 96 字节的对象，
@@ -350,6 +367,8 @@ class MooncakeHiddenStateStore(ABC):
     # 借用一块主机缓冲做 4 KiB 写入和删除，提前触发数据路径初始化；没有主机池则跳过。
     def warmup_rdma(self) -> None:
         """Do a small test PUT to warm up the RDMA data path."""
+        # 这是正式生产之前的预热辅助入口：没有 wait_for_buffer，也不检查 put 返回码，
+        # 不要在已有在途样本占用池的阶段调用；host_buffer_size 还需至少容纳这里固定的 4096 字节。
         import uuid
 
         self._ensure_initialized()
@@ -366,6 +385,8 @@ class MooncakeHiddenStateStore(ABC):
     # 单键轻量探测只读元数据；异常折成 False，因此它适合探测，不能区分服务失败和确实缺键。
     def exists(self, key: str) -> bool:
         """Check if a key exists in the store (metadata-only, no data download)."""
+        # 此便利探测没有 _ensure_initialized；未 setup 时 _store=None 的异常也被折成 False，
+        # 严格消费路径使用 wait_for_keys/batch_exists，而不据此决定永久丢弃样本。
         try:
             result = self._store.is_exist(key)
             return result == 1
@@ -381,6 +402,8 @@ class MooncakeHiddenStateStore(ABC):
         errors so readers fail closed rather than mistaking a metadata failure
         for a missing object.
         """
+        # 重复 keys 在返回字典中合并；每个结果只有等于 1 才算存在，
+        # 原生负返回码也映射为 False，只有 Python 调用异常和数量不匹配会显式抛出。
         self._ensure_initialized()
         key_list = list(keys)
         batch_is_exist = getattr(self._store, "batch_is_exist", None)
@@ -410,6 +433,8 @@ class MooncakeHiddenStateStore(ABC):
         byte movement.  A timeout reports the exact missing keys, which turns
         an incomplete pipeline fragment into a fail-closed sample.
         """
+        # EagleMooncakeStore.get 在两个传输分支之前调用这里；这是元数据可见性门槛，
+        # 不会下载 hidden，也不会保留服务器对象租约到后续 get 完成。
         key_list = list(keys)
         if not key_list:
             return
@@ -446,6 +471,8 @@ class MooncakeHiddenStateStore(ABC):
     # 不排空写入队列，只把已完成后台任务的异常带回当前调用栈，适合推理调度步中的轻量检查。
     def check_async_errors(self) -> None:
         """Surface completed background put failures without draining puts."""
+        # vLLM connector 每步可调用，HF/offline 则主要在批末 flush 等待；
+        # 检查接口正常返回仍允许未完成的 Future 留在管理器中。
         self._ensure_initialized()
         if self._async_put_manager is not None:
             self._async_put_manager.check_errors()
@@ -458,6 +485,8 @@ class MooncakeHiddenStateStore(ABC):
         Primary check uses package version metadata; falls back to docstring
         heuristic for non-pip installs.
         """
+        # 这是启动期能力探测，不会真正执行一次删除；版本元数据或 docstring 是兼容性依据，
+        # 运行时网络失败仍由 remove_eagle3_tensors 的重试处理。
         batch_remove = getattr(self._store, "batch_remove", None)
         if batch_remove is None:
             raise RuntimeError(
@@ -484,6 +513,8 @@ class MooncakeHiddenStateStore(ABC):
     # 仅在请求 hard pin 且当前客户端支持时构造复制配置，否则记录降级原因并保留普通发布。
     def _build_replicate_config(self) -> None:
         """Build ReplicateConfig for batch_put_from if hard_pin is enabled and supported."""
+        # hard pin 配置随后传给同步、异步及多片段 put；不支持时保持 None，
+        # 不会改变 host pinned memory 的分配方式，这两个 pin 属于不同层面的概念。
         self._replicate_config = None
         if not self.config.enable_hard_pin:
             return
@@ -506,6 +537,8 @@ class MooncakeHiddenStateStore(ABC):
     # 先停止并等待后台写入，再释放 GPU/主机缓冲和复制流，关闭客户端并清除就绪事件。
     def close(self) -> None:
         """Close the Mooncake Store client."""
+        # 关闭后 _registered_buffers 没有 clear，_store 也未置空；再次 setup 虽可进入，
+        # 但不能把旧注册表理解成新客户端的有效注册证明。外部调用方通常应关闭后丢弃此 store。
         if self._async_put_manager is not None:
             self._async_put_manager.shutdown()
             self._async_put_manager = None

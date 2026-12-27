@@ -46,6 +46,7 @@ class DSparkTrainer(DFlashTrainer):
     _extra_loss_component_keys = ["ce_loss", "l1_loss", "confidence_loss"]
 
     # 在父类状态上覆盖 DSpark 的 anchor、目标层和损失权重；预测从槽 0 开始，不跳过首槽。
+    # 由 TrainerActor 的 DSparkConfig 分支构造；这些覆盖值在父类 init_model 调用 build hooks 时才被消费。
     def __init__(self, args: Namespace):
         super().__init__(args)
         # DSpark uses its own knobs; override the dflash_* defaults read by the
@@ -67,6 +68,7 @@ class DSparkTrainer(DFlashTrainer):
     # ------------------------------------------------------------------
 
     # K3DSparkConfig 使用专门 K3 网络，其余配置构造普通 DSparkDraftModel。
+    # 继承的 init_model 统一加载 embedding/初始权重；这个 hook 只选网络结构，返回值尚未进行 FSDP 包装。
     def _build_draft_model(self, config):
         if isinstance(config, K3DSparkConfig):
             return K3DSparkModel(config)
@@ -76,6 +78,8 @@ class DSparkTrainer(DFlashTrainer):
     # 返回的 loss 是本地分子/分母；父类 train_step 实际对分子反向，并在累积窗口末统一归一化。
     # 例如两个 microbatch 的 (num,den)=(2,1),(9,3)，优化目标为 11/4，不是两份均值的平均 2.5。
     # Markov/confidence 是 draft 子模块，随父类 optimizer/FSDP 一起管理；只有 token embedding 被冻结。
+    # DFlashTrainer.init_model 将返回 wrapper 纳入统一分布式包装；_extra_loss_component_keys
+    # 决定父类日志汇总的字段，不改变模型自身输出的训练标量。
     def _build_training_wrapper(self, draft_model):
         return DSparkModel(
             draft_model=draft_model,

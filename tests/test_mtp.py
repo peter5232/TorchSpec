@@ -9,6 +9,7 @@ from torchspec.training.mtp import compute_mtp_objective
 
 # 恒等 head 将最后一维直接视为 logits，便于独立检查标签选行和 CE；不引入权重或 Megatron 环境。
 class _IdentityHead:
+    # compute_mtp_objective 调用的最小输出头协议；直接返回输入，让 CE 的正确行号只由目标函数的 t+2 对齐决定。
     @staticmethod
     def compute_logits(hidden_states):
         return hidden_states

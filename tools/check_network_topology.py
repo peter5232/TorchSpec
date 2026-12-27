@@ -35,6 +35,8 @@ import time
 
 
 # 读取一个设备属性文件并去空白；不可读时返回空串，让报告仍能展示其他可用字段。
+# get_rdma_devices/get_nccl_interfaces读取Linux设备属性时共用；OSError转空串让单个属性缺失不阻止整机报告。
+# 空串表示无法取得值，不等同设备状态为down，报告使用方需保留这个区别。
 def _read_sysfs(path: str) -> str:
     try:
         with open(path) as f:
@@ -44,6 +46,8 @@ def _read_sysfs(path: str) -> str:
 
 
 # 优先遍历 Linux RDMA sysfs 的每端口状态，没有目录时尝试解析 ibv_devinfo，缺工具或失败则返回空列表。
+# run_local或远程gather_info的第一步枚举；一张HCA可有多个端口，结果按端口逐条记录而非每设备一行。
+# 仅当infiniband目录不存在才回退ibv_devinfo；目录存在但权限/端口目录异常不自动改走CLI。
 def get_rdma_devices() -> list[dict]:
     ib_root = "/sys/class/infiniband"
     devices = []
@@ -114,6 +118,8 @@ def get_rdma_devices() -> list[dict]:
 
 
 # 从每个 InfiniBand 设备关联的 net 目录收集网卡名，用于标记哪些 socket 接口属于 RDMA 设备。
+# get_nccl_interfaces用sysfs的device/net目录建立网卡名集合，使报告能区分RDMA硬件关联。
+# 它不探测跨节点连通性，也不意味着NCCL实际选择了该网卡或RDMA传输。
 def _rdma_backed_interfaces() -> set[str]:
     ib_root = "/sys/class/infiniband"
     ifaces: set[str] = set()
@@ -128,6 +134,8 @@ def _rdma_backed_interfaces() -> set[str]:
 
 
 # 调用 ip -4 addr 读取接口第一个 IPv4 地址，不解析全部地址或自动选择最佳路由。
+# 网卡与RDMA设备地址解析共用此函数；只返回ip命令输出中的第一个IPv4地址，忽略IPv6及其余地址。
+# 失败返回空串，后续报告显示n/a或跳过带宽测试，不修改网卡配置。
 def _iface_ipv4(iface: str) -> str:
     try:
         result = subprocess.run(
@@ -146,6 +154,7 @@ def _iface_ipv4(iface: str) -> str:
 
 
 # 过滤回环/容器前缀和非 up 网卡，附带 IPv4 与 RDMA 关联标志；这是候选枚举，不是 NCCL 实测。
+# 本地/远程信息汇总调用；先过滤虚拟/回环前缀与非up状态，再附IPv4和RDMA关联，返回候选而非NCCL实测结果。
 def get_nccl_interfaces() -> list[dict]:
     net_root = "/sys/class/net"
     if not os.path.isdir(net_root):
@@ -175,6 +184,7 @@ def get_nccl_interfaces() -> list[dict]:
 
 
 # 按设备和端口打印状态、速率及链路层，缺设备时报告空结果而不启动额外测试。
+# run_local/run_cluster把枚举结果交给它展示；不重新读取设备，保留采集时刻的state/rate文本。
 def print_rdma_report(devices: list[dict], node_label: str = "local") -> None:
     print(f"\nRDMA Devices on {node_label}:")
     if not devices:
@@ -193,6 +203,7 @@ def print_rdma_report(devices: list[dict], node_label: str = "local") -> None:
 
 
 # 打印接口并优先推荐第一个 RDMA 关联名称；不会自动写入环境，也不保证该接口跨所有节点可达。
+# 基于已排序候选优先推荐第一张RDMA关联卡，否则第一张普通卡；推荐是启发式，不比较路由、带宽或多机同名。
 def print_nccl_report(ifaces: list[dict], node_label: str = "local") -> None:
     print(f"\nNetwork Interfaces for NCCL_SOCKET_IFNAME on {node_label}:")
     if not ifaces:
@@ -211,6 +222,7 @@ def print_nccl_report(ifaces: list[dict], node_label: str = "local") -> None:
 
 
 # 逐端口尝试 TCP bind，成功立即关闭后返回；只是找到当前空闲候选，不是持续保留端口。
+# 本机ib_write_bw服务启动前用它探测控制端口；with返回时socket已关闭，因此随后Popen绑定仍可能竞争失败。
 def _find_free_port(start: int = 18500) -> int:
     port = start
     while True:
@@ -223,6 +235,7 @@ def _find_free_port(start: int = 18500) -> int:
 
 
 # 从 HCA 关联网卡中返回首个可读 IPv4，为同节点 ib_write_bw 客户端提供地址。
+# 带宽自环测试把返回地址交给同机client；同设备多个网口时取首个可用IPv4，并未测试各个地址。
 def _rdma_device_ip(dev_name: str) -> str | None:
     net_path = f"/sys/class/infiniband/{dev_name}/device/net"
     if os.path.isdir(net_path):
@@ -234,6 +247,8 @@ def _rdma_device_ip(dev_name: str) -> str | None:
 
 
 # 从工具输出的数字结果行取第四列为平均带宽；依赖 ib_write_bw 当前文本布局。
+# measure_rdma_bandwidth解析客户端stdout，取首条首列为数字的记录第四列；依赖perftest输出格式。
+# 例如表格数值列变更后可能解析到别的指标，因此None表示未识别，不能替换成0带宽。
 def _parse_ib_write_bw(stdout: str) -> float | None:
     for line in stdout.splitlines():
         parts = line.split()
@@ -246,6 +261,8 @@ def _parse_ib_write_bw(stdout: str) -> float | None:
 
 
 # 每 HCA 选一个 ACTIVE 端口，启动本地 server/client 做三秒写带宽测量，缺 perftest 时跳过并记录原因。
+# run_local/gather_info对每张设备选一个ACTIVE端口，本机起server/client跑3秒自环；不能视作节点间RDMA吞吐。
+# finally终止server避免残留端口；找不到工具后其余设备直接记missing，不反复创建失败进程。
 def measure_rdma_bandwidth(devices: list[dict]) -> list[dict]:
     by_device: dict[str, list[dict]] = {}
     for dev in devices:
@@ -342,6 +359,7 @@ def measure_rdma_bandwidth(devices: list[dict]) -> list[dict]:
 
 
 # 打印 Gb/s 带宽和失败说明；这里测的是设备本地回环，不能当成跨节点 RDMA 吞吐。
+# 显示测得Gb/s或n/a及失败原因；未采样与零吞吐有不同含义，保留None而不制造成功数值。
 def print_rdma_bw_report(bw_results: list[dict], node_label: str = "local") -> None:
     print(f"\nRDMA Bandwidth (ib_write_bw loopback) on {node_label}:")
     if not bw_results:
@@ -356,6 +374,7 @@ def print_rdma_bw_report(bw_results: list[dict], node_label: str = "local") -> N
 
 
 # 组合设备枚举、NCCL 候选和真实带宽测试；名字虽叫 info，执行仍可能启动 perftest 子进程。
+# NetworkProbeActor.gather_info在被固定的节点执行，合并设备/接口与实际带宽探测；并非纯读取元数据，会启动ib_write_bw。
 def _local_probe_info() -> dict:
     rdma = get_rdma_devices()
     return {
@@ -366,11 +385,13 @@ def _local_probe_info() -> dict:
 
 
 # 从 TORCHSPEC_PROBE_TIMEOUT 读取秒数，供 TCP 建连和服务接受窗口使用。
+# TCP listener和probe统一读取环境秒数；字符串转换失败会直接抛错，没有自动恢复5秒默认。
 def _connect_timeout() -> float:
     return float(os.environ.get("TORCHSPEC_PROBE_TIMEOUT", "5.0"))
 
 
 # 在所有 IPv4 地址监听系统分配的临时 TCP 端口，返回 socket 与端口交给远端探测调度。
+# 远程open_server保存返回socket，端口0由内核分配并一直保留监听；不同于先探测再释放的_find_free_port。
 def _tcp_server_listen() -> tuple[socket.socket, int]:
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -382,6 +403,8 @@ def _tcp_server_listen() -> tuple[socket.socket, int]:
 
 
 # 测一次 TCP connect 的墙钟时间并立即关闭；返回的毫秒不是应用层往返消息或吞吐测试。
+# 每条源→目的边调用，计量的是connect握手墙钟延迟，不发送训练张量、不测链路带宽；异常返回(False,-1)。
+# finally总是关闭客户端socket，避免O(N²)探测积累连接资源。
 def _tcp_probe(target_ip: str, port: int) -> tuple[bool, float]:
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     s.settimeout(_connect_timeout())
@@ -397,6 +420,7 @@ def _tcp_probe(target_ip: str, port: int) -> tuple[bool, float]:
 
 
 # 枚举本机接口并实际尝试 RDMA 带宽，顺序输出三种报告；不连接 Ray。
+# 无RAY_ADDRESS时CLI选择此入口；顺序采集并打印三个报告，结果只描述当前主机。
 def run_local() -> None:
     rdma = get_rdma_devices()
     ifaces = get_nccl_interfaces()
@@ -407,6 +431,8 @@ def run_local() -> None:
 
 
 # 连接现有 Ray 集群，在每活跃节点固定一个 actor，收集本机信息后建立有向两两 TCP 连通矩阵。
+# 有RAY_ADDRESS时CLI选择；hard node affinity为每个存活节点放一个探测actor，再同时监听并做有向两两连接。
+# 例如3节点得到6条非对角探测，不是3条无向边；A→B成功不能代替B→A的结果。
 def run_cluster() -> None:
     import ray
     from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
@@ -428,15 +454,19 @@ def run_cluster() -> None:
     @ray.remote(num_cpus=0, max_concurrency=max_concurrency)
     class NetworkProbeActor:
         # 在 actor 所在节点执行完整本机探测，包括可选 perftest 子进程。
+        # driver经ray.get收集此结果；所有文件/网卡查询发生在actor所在节点，不能在driver先采集再复用给每个节点。
         def gather_info(self) -> dict:
             return _local_probe_info()
 
         # 创建并保存该节点的监听 socket，端口回传驱动进程用于构造其他节点的目标地址。
+        # driver先收齐端口再发探测任务；_server要保存在actor实例上供accept_all继续使用，不可在方法返回时关闭。
         def open_server(self) -> int:
             self._server, port = _tcp_server_listen()
             return port
 
         # 在总期限内接受预期数量的连接并关闭它们，最后关闭监听器；未收齐不无限等待。
+        # 并发接受最多N-1个其他节点连接，使用共同截止时间限制总等待；单次超时后关闭服务。
+        # 若actor只有单并发，这个阻塞等待会挡住其probe方法，因此外层max_concurrency需容纳收发任务。
         def accept_all(self, count: int) -> None:
             deadline = time.monotonic() + _connect_timeout() * 2
             accepted = 0
@@ -454,6 +484,7 @@ def run_cluster() -> None:
             self._server.close()
 
         # 从当前节点向指定目标发起 TCP 建连，保持连通矩阵的方向性。
+        # 把本节点作为真实TCP源端交给_tcp_probe；返回的远端ObjectRef由driver统一聚合成矩阵。
         def probe(self, target_ip: str, port: int) -> tuple[bool, float]:
             return _tcp_probe(target_ip, port)
 

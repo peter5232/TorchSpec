@@ -62,6 +62,7 @@ _NESTED_CONFIG_FIELDS = (
 
 # 深拷贝原始配置，把服务字段归入 dflash_config，重命名教师层数并写 model_type=qwen3。
 # 非 vLLM 导出要求 input_embedding_scale=1，避免服务端不能复现训练缩放。
+# DFlash2DraftModel.config_for_serving 与转换工具使用；返回新字典给 config.json，原训练配置仍可继续使用平铺属性。
 def dflash2_config_for_serving(raw_config: dict, *, export_for_vllm: bool = False) -> dict:
     config = json.loads(json.dumps(raw_config))
     dflash_config = dict(config.get("dflash_config") or {})
@@ -81,6 +82,7 @@ def dflash2_config_for_serving(raw_config: dict, *, export_for_vllm: bool = Fals
 
 
 # 省略共享 embedding，重命名 context/final norm 前缀；其余卷积与 selector 权重原样保留。
+# 模型 state_dict_for_serving 委托到此处；仅改容器和键，非 embedding 的值没有 clone，写盘由 trainer/转换工具负责。
 def dflash2_state_dict_for_serving(
     state_dict: dict[str, torch.Tensor],
 ) -> dict[str, torch.Tensor]:
@@ -102,6 +104,7 @@ class DFlash2Config(DFlashConfig):
 
     # 归一化嵌套/平铺字段、教师捕获层列表、GQA/MLA 与 RoPE 配置，并逐项拒绝未支持的架构组合。
     # 校验卷积核不超过块长、group_size 整除 H、top-k/词表范围和逐层滑窗；最后保留可导出的嵌套副本。
+    # AutoDraftModelConfig.from_dict 选择此类；校验后的 block_size 同时约束采样 wrapper 与分组卷积，两者不一致会改变块边界语义。
     def __init__(
         self,
         block_size: int = 16,
@@ -372,6 +375,7 @@ class DFlash2Config(DFlashConfig):
 class DFlashGroupedConv(nn.Module):
     # 每组含 group_size 个通道，两侧分别有 [kernel,H] 基础核；动态投影每 token 生成组级偏移。
     # 基础 offset=0 为 1、其他为 0，动态权重全零，使初始卷积为恒等映射。
+    # DFlash2DecoderLayer 为 attention/MLP 分别创建实例；两组参数不共享，prepare 返回的后核必须配回同一实例 finish。
     def __init__(
         self,
         hidden_size: int,
@@ -399,6 +403,7 @@ class DFlashGroupedConv(nn.Module):
 
     # reshape 成 [B*N,K,G,C]，各 offset 仅向本块左侧取值，左缘补零，不跨块泄漏。
     # 每组动态系数广播到组内通道，再与通道级基础核相加；如 K=3、核长 2，第二槽混合 x1 与 x0。
+    # prepare/finish 分别传 side=0/1；不修改输入 hidden，输出 [B,N*K,H] 保持块顺序，方便残差直接相加。
     def _convolve(
         self,
         hidden_states: torch.Tensor,
@@ -433,6 +438,7 @@ class DFlashGroupedConv(nn.Module):
         return output.reshape(batch, length, hidden_size)
 
     # 一次投影生成前/后两套动态核，立即应用前核并返回后核；后核由子层输入决定。
+    # decoder 在子层之前调用，返回卷积输入与后核两项；后核仍带计算图，finish 的梯度会回到这次投影的原始输入。
     def prepare(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         # 同一份子层输入一次产生两侧核；side=1 表示子层之后使用，不表示向右读取未来槽。
         # finish 仍调用同一个左侧卷积，不在 attention/MLP 输出上重新预测动态核。
@@ -445,6 +451,7 @@ class DFlashGroupedConv(nn.Module):
         return self._convolve(hidden_states, dynamic[..., 0, :, :], 0), dynamic[..., 1, :, :]
 
     # 对子层输出使用 prepare 留下的后核，保持前后卷积条件来自同一份子层输入。
+    # decoder 在 attention/MLP 输出后调用；dynamic_kernel 来自对应 prepare，不保存在模块状态中，因此并行批次不会互相覆盖。
     def finish(
         self,
         hidden_states: torch.Tensor,
@@ -455,6 +462,7 @@ class DFlashGroupedConv(nn.Module):
 
 class CandidateSelector(nn.Module):
     # 分配前驱、后继 [V,R] 码本与 H→R 投影；只重排 top_k 候选，避免构造 V×V 转移矩阵。
+    # DFlash2DraftModel 持有它，但骨干 forward 不调用；训练 wrapper 的 _extra_training_loss 才为候选选择参数提供监督。
     def __init__(self, hidden_size: int, vocab_size: int, rank: int, top_k: int):
         super().__init__()
         if not 2 <= top_k <= vocab_size:
@@ -468,6 +476,7 @@ class CandidateSelector(nn.Module):
 
     # 先取 unary top-k；训练时若正确后继缺失，用它替换候选中最低 logit 的位置。
     # 分数为 unary+(前驱码*hidden投影)·后继码，返回分数及候选 token id；候选维索引不是词表 id。
+    # DFlash2Model._extra_training_loss 传入真实前驱/后继；返回候选 ID 供正确槽定位，后续 CE 只沿候选数 K 归一化。
     def score_candidates(
         self,
         hidden_states: torch.Tensor,
@@ -514,6 +523,7 @@ class CandidateSelector(nn.Module):
 
 class DFlash2DecoderLayer(DFlashDecoderLayer):
     # 按 attention_mode 可替换为 MLA；为 attention 和 MLP 各建立独立的前后分组卷积。
+    # DFlash2DraftModel 通过 decoder_layer_class 建立所有层；MLA 替换发生在父类分配 attention 之前，卷积仍采用相同块几何。
     def __init__(self, config: DFlash2Config):
         if config.attention_mode == "mla":
             from torchspec.models.draft.dspark import K3DSparkMLAAttention
@@ -533,6 +543,7 @@ class DFlash2DecoderLayer(DFlashDecoderLayer):
 
     # 每个残差子层执行 norm→前卷积→attention/MLP→后卷积→残差。
     # 两段动态核由各自 norm 后输入生成，卷积不改变 tensor 的 [B,N*K,H] 形状。
+    # 父类 DFlashDraftModel 的层循环调用；本层更新 draft，context 仍只读，两组 prepare/finish 必须围绕各自子层配对。
     def forward(
         self,
         draft_hidden: torch.Tensor,
@@ -569,6 +580,7 @@ class DFlash2DraftModel(DFlashDraftModel):
     decoder_layer_class = DFlash2DecoderLayer
 
     # 复用 DFlash 的层堆栈及上下文融合，额外挂 CandidateSelector 供训练包装器计算附加损失。
+    # DFlash2Trainer/Auto 工厂构造；selector 通过子模块注册进入 checkpoint 和优化器，最终 hidden 的前向不自动计算候选分数。
     def __init__(self, config: DFlash2Config):
         super().__init__(config)
         self.candidate_selector = CandidateSelector(
@@ -579,10 +591,12 @@ class DFlash2DraftModel(DFlashDraftModel):
         )
 
     # 将当前配置转换成服务端嵌套布局，并执行对应的输入缩放兼容性检查。
+    # Trainer._write_serving_artifacts 探测此接口并写返回字典；采用默认非 vLLM 规则，需要其他目标的工具应显式调用转换函数。
     def config_for_serving(self) -> dict:
         return dflash2_config_for_serving(self.config.to_dict())
 
     # 可转换显式提供的 state_dict，否则读取当前模型；这允许导出已聚合的分布式权重。
+    # Trainer._write_serving_artifacts 可传已经聚合的权重字典；不能无条件重新 self.state_dict 而丢掉调用者提供的分布式完整权重。
     def state_dict_for_serving(
         self,
         state_dict: dict[str, torch.Tensor] | None = None,
@@ -592,6 +606,7 @@ class DFlash2DraftModel(DFlashDraftModel):
         return dflash2_state_dict_for_serving(state_dict)
 
     # 确保 embedding 只查一次，并在进入继承的 DFlash 骨干前乘 input_embedding_scale。
+    # 共享训练 wrapper 通过模块调用进入；缩放后委托父类处理 decoder/final_norm，返回值仍供外层 head 与 selector 使用。
     def forward(
         self,
         draft_input_ids: torch.Tensor | None,

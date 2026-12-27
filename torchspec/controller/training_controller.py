@@ -83,6 +83,7 @@ class SpeedMonitor:
     _total_count: int = 0
 
     # 在锁内添加 (时间, 数量)，累计总数并裁掉过期事件，避免并发更新破坏队列。
+    # push_inference_results 记录到达量，try_dispatch_batch 记录分发量；训练监视器不等待 GPU 完成更新。
     def record(self, count: int = 1) -> None:
         """Record count entries at current time."""
         now = time.time()
@@ -92,6 +93,7 @@ class SpeedMonitor:
             self._prune_old_events(now)
 
     # 移除窗口左侧的旧事件；只调整用于测速的历史，不减少全程总计数。
+    # record/get_speed 持有 _lock 时调用，helper 本身不再次加锁，避免非重入 Lock 自锁。
     def _prune_old_events(self, now: float) -> None:
         """Remove events outside the window."""
         cutoff = now - self.window_seconds
@@ -99,6 +101,7 @@ class SpeedMonitor:
             self._events.popleft()
 
     # 用窗口内样本数除以从最老事件到当前的时间；空窗口或不足 1ms 返回零，避免无穷大。
+    # get_speeds 将结果保留两位小数；读取时也会裁旧事件，因此没有新样本时速率最终归零。
     def get_speed(self) -> float:
         """Get current speed in entries/sec over the window."""
         now = time.time()
@@ -115,6 +118,7 @@ class SpeedMonitor:
             return window_count / elapsed
 
     # 返回启动以来累计处理的条数；不是当前窗口中的样本数。
+    # get_speeds 用它算全程平均；直接读累计整数不遍历事件队列，过期裁剪不会让总量下降。
     def get_total_count(self) -> int:
         """Get total count since start."""
         return self._total_count
@@ -138,6 +142,7 @@ class AsyncTrainingController:
     # queue_count=DP×SP：同一 DP 组内的 SP rank 收到同一个样本基础 key 的描述，
     # 但当前 USP 由生产侧预先切片，每个消费者实际读取自己的 base_usp{rank} 分片 key。
     # _pool_bytes 只跟踪尚在训练 sample_pool 中的估算字节数，不等于整个 Mooncake 的实时物理占用。
+    # train_entry 可预先创建 controller，setup_async_training_with_engines 也能补建；保留数据集用于后续 epoch 重载。
     def __init__(self, args, dp_size: int):
         self.args = args
         self.dp_size = dp_size
@@ -191,6 +196,7 @@ class AsyncTrainingController:
         self._inference_error: str | None = None
 
     # 生成此控制器生命周期内递增的样本标识，用于关联异步请求与结果；它不是数据内容的哈希。
+    # add_dataset/_build_eval_entries 仅在条目没有可用 ID 时调用；重载含既有 ID 的样本不一定分配新 ID。
     def _generate_data_id(self) -> str:
         self._data_id_counter += 1
         return f"data_{self._data_id_counter}"
@@ -202,6 +208,7 @@ class AsyncTrainingController:
     # 把原始条目统一成 InferenceInput 并追加到待推理队列，返回加入数量。
     # 已有 input_ids 却无 loss mask 时要求开启动态 mask，否则无法知道哪些 token 应监督。
     # 不在这里生成 teacher 特征；这里只准备后续推理的输入。
+    # submit_training_dataset/reload_dataset 共用；逐项验证后立即 append，后面某项失败不会撤回此前已加入的条目。
     def add_dataset(self, dataset: list) -> int:
         with self._prompt_lock:
             for sample in dataset:
@@ -238,6 +245,7 @@ class AsyncTrainingController:
 
     # 按 train/eval 选择数据来源；offline 只读取清单 ID 和长度，在线模式执行对话预处理。
     # 评估用浅拷贝 args 改路径，避免意外把后续训练的数据路径改成验证集。
+    # load_dataset/load_eval_dataset 共享，offline 输出仅是回放描述，Online 输入才需要后续 tokenization 数据管线。
     def _load_dataset_split(self, args, split: str) -> list:
         """Load one split from either replay records or conversation data."""
         if split not in ("train", "eval"):
@@ -273,6 +281,7 @@ class AsyncTrainingController:
         return load_conversation_dataset(dataset_args)
 
     # 载入并保留训练数据；空数据立即失败，防止后续消费者一直等待不可能产生的样本。
+    # train_entry 先调用本方法再派生训练步数；只存原始处理结果，不把样本自动提交给推理 manager。
     def load_dataset(self, args) -> int:
         """Load and store the training dataset for later epochs."""
         self._stored_dataset = self._load_dataset_split(args, "train")
@@ -290,6 +299,7 @@ class AsyncTrainingController:
 
     # 复制保存的数据，再以 seed+epoch 打乱、按长度局部分组并跳过已消费前缀。
     # 随机种子可复现顺序，但异步在途结果没有完整保存，因此 resume 的数据进度仅尽力恢复。
+    # submit_training_dataset/reload_dataset 取返回列表交 add_dataset；浅拷贝列表只改变顺序，不复制每项内部张量。
     def _prepare_dataset(self, skip: int = 0) -> list:
         """Return dataset for the current epoch, optionally shuffled and length-grouped.
 
@@ -326,6 +336,7 @@ class AsyncTrainingController:
         return data
 
     # 设定当前 epoch 后提交重排后的数据；skip 用于恢复到已完成 optimizer 步数对应的近似位置。
+    # training_loop 在评估缓存完成后首次调用；epoch/skip 由首训练 actor 的 global_step 近似推算。
     def submit_training_dataset(self, epoch: int = 0, skip: int = 0) -> int:
         """Submit the stored training dataset to the prompt buffer for inference.
 
@@ -338,6 +349,7 @@ class AsyncTrainingController:
         return self.add_dataset(self._prepare_dataset(skip=skip))
 
     # 递增 epoch 并重新投递保留的数据集，不重新从磁盘 tokenize。
+    # training_loop 在 epoch 边界或长期缺料判定后调用；复用已存数据，不执行 load_dataset 的磁盘读取。
     def reload_dataset(self) -> int:
         """Re-add the stored dataset to the prompt buffer (epoch reload)."""
         assert self._stored_dataset is not None, "No stored dataset to reload"
@@ -348,6 +360,7 @@ class AsyncTrainingController:
 
     # 将验证集截到 DP 数量的整数倍，确保每次评估分发时各数据副本都有样本。
     # 例如 10 条、DP=4，只保留 8 条；这是本实现的组批取舍，并非验证集本身只有 8 条。
+    # train_entry 加载后将返回数传给 setup_eval；这里只保留可整分的样本，submit_eval_chunk 才把输入插入队列。
     def load_eval_dataset(self, args) -> int:
         """Load eval dataset on the controller and store it. Returns size (0 if none)."""
         raw_dataset = self._load_dataset_split(args, "eval")
@@ -365,6 +378,7 @@ class AsyncTrainingController:
         return count
 
     # 返回已载入训练集长度；尚未载入时显式报错，不能用零冒充正常空集。
+    # training_loop 未获显式 dataset_size 时查询；未加载时异常能及时暴露装配顺序错误。
     def get_dataset_size(self) -> int:
         if self._stored_dataset is None:
             raise RuntimeError(
@@ -374,10 +388,12 @@ class AsyncTrainingController:
         return len(self._stored_dataset)
 
     # 返回截断后的验证集大小，未配置验证数据时返回零供上层关闭评估。
+    # training_loop 未获显式 eval_dataset_size 时查询；零意味着本轮关闭评估，不需要创建空评估 batch。
     def get_eval_dataset_size(self) -> int:
         return len(self._stored_eval_dataset) if self._stored_eval_dataset is not None else 0
 
     # 从已 tokenized 的训练数据统计草稿词表映射；纯文本延迟分词模式没有 input_ids，不能直接统计。
+    # train_entry 在训练集已加载后调用，再经 RayTrainGroup.set_vocab_buffers 分发 d2t/t2d 到所有 draft。
     def compute_vocab_mapping(self, target_vocab_size: int, draft_vocab_size: int) -> tuple:
         """Generate vocab mapping on the controller using the stored dataset.
 
@@ -402,6 +418,7 @@ class AsyncTrainingController:
     # ─────────────────────────────────────────────────────────────
 
     # 从待推理队列头部取走最多 num_prompts 条；取走后由推理管理器负责它们的后续处理。
+    # AsyncInferenceManager._refill_buffer 调用；不等待数量凑齐，返回可用前缀供管理器自己的缓冲合批。
     def get_prompts(self, num_prompts: int) -> list[InferenceInput]:
         """Inference manager gets prompts with data_ids.
 
@@ -420,6 +437,7 @@ class AsyncTrainingController:
 
     # 按 data_id 将结果分流到训练或评估池；训练项按 shape/dtype 估算存储字节。
     # 这里只保存 key 和元数据，不下载张量。返回本次添加训练结果后的池字节，只有评估结果时为零。
+    # manager._forward_results 批量调用，push_inference_sample 是单条适配；返回字节数当前不替代 manager 按条数限流。
     def push_inference_results(self, results: list[InferenceOutput]) -> int:
         """Inference sends back (data_id, mooncake_key) pairs.
 
@@ -467,6 +485,7 @@ class AsyncTrainingController:
         return pool_bytes
 
     # 报告仍在控制器中的输入数；不包含推理管理器本地缓冲和引擎中正在执行的请求。
+    # 这是只读诊断接口；主训练循环通过 get_full_status 同时取 prompt/pool 数据，不用此值单独判断全链路已耗尽。
     def get_prompt_buffer_size(self) -> int:
         """Get current size of prompt buffer."""
         return len(self.prompt_buffer)
@@ -476,12 +495,14 @@ class AsyncTrainingController:
     # ─────────────────────────────────────────────────────────────
 
     # 将队列句柄交给训练组；SP 开启时队列实际按 DP×SP 展开。
+    # setup_async_training_with_engines 取得句柄后交 RayTrainGroup 绑定；返回列表不是复制其中排队的样本。
     def get_train_queues(self) -> list[Queue]:
         """Get the per-DP training queues."""
         return self.train_queues
 
     # 把等待分发的训练和评估条目一起计数，供推理侧限流。
     # 已发到训练队列但尚未删除的张量不在此计数里，因此它不是所有存储对象的总数。
+    # manager 的补货与提交前背压共用；普通训练分发只看 sample_pool，而这里还计入 eval_pool。
     def get_pool_size(self) -> int:
         """Total mooncake-resident samples (training + eval) for backpressure.
 
@@ -494,6 +515,7 @@ class AsyncTrainingController:
             return train_size + len(self.eval_pool)
 
     # 在锁内返回训练结果池的字节账本；评估池和在途/已分发对象不包含在这个值中。
+    # 提供逻辑容量账本的诊断入口；当前 manager._await_pool_capacity 使用条数，未按此值设置字节上限。
     def get_pool_bytes(self) -> int:
         """Get current bytes in sample pool (for Mooncake backpressure)."""
         with self._pool_lock:
@@ -504,6 +526,7 @@ class AsyncTrainingController:
     # ─────────────────────────────────────────────────────────────
 
     # 记录推理 actor 的致命错误，让下一次训练分发抛出异常，而非无限等待新样本。
+    # _dispatch_batch 捕获 RayActorError 后调用；错误一旦写入就由 try_dispatch_batch 持续拒绝训练供料，没有自动清除接口。
     def set_inference_error(self, msg: str) -> None:
         """Called by the inference manager when a fatal error occurs."""
         self._inference_error = msg
@@ -511,6 +534,7 @@ class AsyncTrainingController:
     # 只有结果池足够组成一个完整 dispatch 才取出样本并发到各训练队列。
     # 取出时扣减池字节仅表示控制权交给消费者，并不代表 Mooncake 内存此时已释放。
     # 返回 False 表示暂时缺数据；致命推理错误则抛异常，二者必须区分。
+    # training_loop 每次成功调用只增加一个 queued_batches；对应所有 DP rank 的一个 microbatch，不是一个优化器窗口。
     def try_dispatch_batch(self) -> bool:
         """Try to dispatch one batch to training queues.
 
@@ -570,6 +594,7 @@ class AsyncTrainingController:
         return True
 
     # 从 input_ids 的最后一维读取序列长度；缺少形状时以零参与负载排序。
+    # _partition_results 把它同时作为排序 key 与负载增量；缺 input_ids 形状的项负载为零，仍占一份样本容量。
     @staticmethod
     def _seq_len(result: InferenceOutput) -> int:
         shapes = result.tensor_shapes or {}
@@ -579,6 +604,7 @@ class AsyncTrainingController:
     # 按序列长度从长到短，把样本放到当前总长度最小且未满的 DP rank。
     # 例如长度 [8,7,2,1]、DP=2、每 rank 两条，分为 [8,1] 与 [7,2]，都承担 9 个 token。
     # 同时限制条数，避免某 rank 提前耗尽 batch；不规则数量或每 rank 至多一条时回退轮询。
+    # _dispatch_to_queues 在训练/评估两路共用；返回外层长度固定为 dp_size，内部列表拥有样本引用而非张量拷贝。
     def _partition_results(self, results: list[InferenceOutput]) -> list[list[InferenceOutput]]:
         """Partition InferenceOutputs across DP ranks.
 
@@ -614,6 +640,7 @@ class AsyncTrainingController:
     # 将推理结果包装成 TrainSample；不同 DP rank 收不同分组，同一 DP 的 SP rank 收同一描述。
     # 复制的是基础 key/shape/mask 等元数据，不是在 Python 中复制大张量。
     # 当前 USP 生产侧已切片，消费者按 rank 派生分片 key，并重建对应的 mask/position 信息。
+    # try_dispatch_batch/try_dispatch_eval_batch 在出池后调用；分区仅跨 DP，再按 SP 复制描述到独立队列。
     def _dispatch_to_queues(
         self,
         batch_results: list[InferenceOutput],
@@ -646,6 +673,7 @@ class AsyncTrainingController:
                     queues[dp_rank].put(sample)
 
     # 把单条服务端采集结果复用批量入池路径，保持统计与 train/eval 分流规则一致。
+    # 这是单条兼容入口，当前仓库主 manager 使用 push_inference_results；并未建立单独的在线采集循环。
     def push_inference_sample(self, sample: InferenceOutput) -> int:
         """Add a single inference sample to the training pool.
 
@@ -666,6 +694,7 @@ class AsyncTrainingController:
 
     # 构建评估输入并记录 ID 集合以识别异步回包。
     # 在线 ID 加 eval_ 前缀；offline 必须保留清单中的原始 ID 才能找到磁盘样本。
+    # submit_eval_chunk 调用时同步登记 _eval_data_ids，回包分流依赖这些 ID 在 finalize 之前仍存在。
     def _build_eval_entries(self, dataset: list) -> list[InferenceInput]:
         eval_entries: list[InferenceInput] = []
         for sample in dataset:
@@ -695,6 +724,7 @@ class AsyncTrainingController:
 
     # 将验证集切片插入待推理队列前端；先 reversed 再 extendleft，保持切片内部原有顺序。
     # 小块提交使训练端有机会及时取走结果，避免整个验证集同时占满张量存储。
+    # setup_eval 提交首块，generate_eval_cache 按消费进度续块；offline.materialize 也可复用该元数据供料接口。
     def submit_eval_chunk(self, start: int, end: int) -> int:
         """Submit a slice of the stored eval dataset for inference."""
         assert self._stored_eval_dataset is not None, "No stored eval dataset"
@@ -718,15 +748,18 @@ class AsyncTrainingController:
         return len(chunk)
 
     # 在评估锁内读取等待分发的结果数量，用于判断缓存构建进度。
+    # offline.materialize 用它检查离线保存是否排空；generate_eval_cache 主路径通过 try_dispatch_eval_batch 推进。
     def get_eval_pool_size(self) -> int:
         with self._eval_pool_lock:
             return len(self.eval_pool)
 
     # 返回独立的评估队列句柄，避免验证样本被训练迭代器消费。
+    # controller.setup 给训练组绑定，offline.materialize 则把同样句柄交保存端；队列中的协议都是 TrainSample。
     def get_eval_queues(self) -> list[Queue]:
         return self.eval_queues
 
     # 凑齐一个评估 dispatch 后出池，按同一分区规则发送并累计已分发数；不足则返回 False。
+    # generate_eval_cache 成功后才让训练组 cache_eval_samples，避免消费者在未投递时等待；返回 False 不改累计数。
     def try_dispatch_eval_batch(self) -> bool:
         """Dispatch one eval batch from the pool if enough samples are available."""
         # eval 一次每 DP 一条，再广播给该 DP 的 SP 队列；不同于训练的 per_dp_rank_batch_size。
@@ -747,6 +780,7 @@ class AsyncTrainingController:
 
     # 确认预期样本已到齐且没有完整批次滞留，再清空评估 ID 和计数状态。
     # 这里只清控制器跟踪状态，张量的下载、缓存和释放由消费者/存储层处理。
+    # generate_eval_cache 和 offline.materialize 完成消费后调用；断言失败保留跟踪状态，不能提前清 ID 把晚到评估回包误分成训练。
     def finalize_eval_dispatch(self) -> None:
         """Assert all eval batches were dispatched, then clean up tracking state.
 
@@ -784,6 +818,7 @@ class AsyncTrainingController:
     # ─────────────────────────────────────────────────────────────
 
     # 报告控制器本地排队状态，适合判断数据是否不足；不代表引擎内部的实时请求数。
+    # get_full_status 调用，也供离线流程查询；batches_dispatched 是训练 dispatch 次数，不含评估 dispatch。
     def get_status(self) -> dict:
         """Get current status of controller."""
         return {
@@ -794,6 +829,7 @@ class AsyncTrainingController:
         }
 
     # 同时输出短窗口速率、全程样本数和平均速率；training_speed 统计的是分发速度，不是 GPU 实测速度。
+    # get_full_status 合并该结果给训练日志；elapsed 从 controller 构造起算，包含初始化和评估等待。
     def get_speeds(self) -> dict:
         """Get current throughput speeds in entries/sec."""
         elapsed = time.time() - self._start_time
@@ -812,6 +848,7 @@ class AsyncTrainingController:
         }
 
     # 将队列状态和吞吐统计合并为一次远程返回，减少主循环多次 RPC。
+    # training_loop 用这份综合快照记录进度及辅助耗尽判定；统计调用不会等待推理在途任务全部完成。
     def get_full_status(self) -> dict:
         """Get complete status including speeds."""
         status = self.get_status()
@@ -819,6 +856,7 @@ class AsyncTrainingController:
         return status
 
     # 给每个训练队列放入 None 结束哨兵，通知阻塞读取的消费者停止；不强行杀掉 actor。
+    # 可显式通知训练读者结束；当前 run_training_loop 的清理未调用本接口，正常结束依靠预定窗口数停止读取。
     def shutdown(self) -> None:
         """Signal training workers to stop by sending None to queues."""
         # FIFO 中已有样本仍排在 None 前面，消费者取到哨兵才退出；这不是清空队列或取消远程 GET。

@@ -64,6 +64,7 @@ class DSparkConfig(DFlashConfig):
     model_type = "qwen3_dspark"
 
     # 在 DFlash 配置上增加 Markov 秩、类型和 confidence 开关，决定新增头的尺寸。
+    # AutoDraftModelConfig 选择此配置后，DSparkDraftModel 据其字段决定两个可选 head；父类字段仍控制共享 DFlash 骨干。
     def __init__(
         self,
         markov_rank: int = 256,
@@ -85,6 +86,7 @@ class VanillaMarkov(nn.Module):
     """
 
     # 用 [V,R] embedding 和 R→V 投影分解 token bigram 偏置，参数量从 V² 降到约 2VR。
+    # build_markov_head 只在 rank>0 时创建；V 使用完整 config.vocab_size，因此不能直接与任意裁剪输出头相加。
     def __init__(self, *, vocab_size: int, markov_rank: int):
         super().__init__()
         self.vocab_size = int(vocab_size)
@@ -102,18 +104,22 @@ class VanillaMarkov(nn.Module):
 
     # 将真实前驱 token id 转 long 并查低秩码本，保留任意前导 batch/块维。
     # 方法本身不区分真实/生成 token；teacher forcing 是训练 wrapper 的选择。
+    # compute_step_bias 和 DSparkModel 的 confidence 特征拼接共用；后者直接读取低秩码，不经过词表投影。
     def get_prev_embeddings(self, token_ids: torch.Tensor) -> torch.Tensor:
         return self.markov_w1(token_ids.long())
 
     # 把前驱低秩特征投影到整个输出词表，得到可以直接加到基础 logits 的偏置。
+    # compute_step_bias 将前驱码送入此处；返回末维 V 的未归一化分数，softmax 在加到基础 logits 之后执行。
     def project_bias(self, latent_states: torch.Tensor) -> torch.Tensor:
         return self.markov_w2(latent_states)
 
     # 串联前驱查表与词表投影，计算条件于前一个 token 的 bigram 分数。
+    # apply_block_logits 的组合入口；内部查表/投影都保留梯度，token_ids 的整数选择自身不求导。
     def compute_step_bias(self, token_ids: torch.Tensor) -> torch.Tensor:
         return self.project_bias(self.get_prev_embeddings(token_ids))
 
     # 空预测维直接返回，否则把逐槽前驱偏置加到 [B,N,K,V] 基础 logits。
+    # DSparkModel.forward 使用真实前驱序列调用；不原地改 base_logits，便于其他损失分支继续读取基础输出。
     def apply_block_logits(
         self,
         base_logits: torch.Tensor,
@@ -131,17 +137,20 @@ class AcceptRatePredictor(nn.Module):
     """
 
     # 建立 input_dim→1 带偏置线性头；输入可为 hidden，也可拼接 Markov 前驱特征。
+    # DSparkDraftModel 按是否拼接 Markov 特征选择 input_dim；这是每槽一个标量的头，不直接输出整块接受长度。
     def __init__(self, input_dim: int):
         super().__init__()
         self.proj = nn.Linear(int(input_dim), 1)
 
     # 移除最后的单通道维，返回每预测槽一个 logit；sigmoid 由 BCEWithLogits 在 loss 内处理。
+    # DSparkModel.forward 将结果送 BCEWithLogits；返回 [B,N,K] 与接受率软标签逐槽对齐，不在这里乘 decay 或监督 mask。
     def forward(self, features: torch.Tensor) -> torch.Tensor:
         # 输出 0 表示 sigmoid 后为 0.5；forward 没有阈值、停止规则或动态截断 block 的操作。
         return self.proj(features).squeeze(-1)
 
 
 # rank=0 表示不建 Markov 头，正 rank 当前仅实现 vanilla，其他类型显式报错。
+# DSparkDraftModel 构造时调用；返回 None 会影响 confidence 的输入选择，要求 Markov 特征却没有头的组合由外层拒绝。
 def build_markov_head(config) -> Optional[nn.Module]:
     markov_rank = int(getattr(config, "markov_rank", 0))
     assert markov_rank >= 0, f"markov_rank must be >= 0, got {markov_rank}"
@@ -161,6 +170,7 @@ class DSparkDraftModel(DFlashDraftModel):
     config_class = DSparkConfig
 
     # 创建可选 Markov/confidence 头；若置信度要拼接 Markov 特征，则强制存在 Markov 头并增加输入维度。
+    # DSparkTrainer 或 Auto 工厂使用；继承的 forward 只返回 hidden，Markov/confidence 模块由 DSparkModel 的损失尾部显式调用。
     def __init__(self, config: DSparkConfig):
         super().__init__(config)
 
@@ -188,6 +198,7 @@ class K3DSparkConfig(DSparkConfig):
 
     # 补充 MLA 的压缩秩与 nope/rope/value 维度，统一 rope_scaling/rope_parameters 两种配置入口。
     # legacy rope_scaling 优先；YaRN 缺失项补默认值，并把嵌套 rope_theta 提升到共享构造器读取的属性。
+    # AutoDraftModelConfig 把 K3 架构映射到此配置；归一化后的 RoPE 属性交 K3DSparkMLAAttention 及共享 DeepSeek rotary 构造器。
     def __init__(
         self,
         q_lora_rank: Optional[int] = 1536,
@@ -239,6 +250,7 @@ class K3DSparkConfig(DSparkConfig):
 # Deliberately not @torch.compile'd: like DFlashAttention's inline RoPE, this
 # runs eagerly and is captured by the model-level compile when enabled.
 # 对单个张量用自己的 position_ids 旋转相邻通道对；Q 与 context+draft 的 K 长度不同，不能共用索引。
+# K3DSparkMLAAttention.forward 对 Q、K 分别调用；相邻维成对旋转，V 保持原样，position_ids 最后一维必须匹配对应张量序列长度。
 def _apply_rope_interleaved(x, cos, sin, position_ids, unsqueeze_dim=1):
     """Interleaved-pair RoPE for one tensor, with its own position ids.
 
@@ -268,6 +280,7 @@ class K3DSparkMLAAttention(nn.Module):
 
     # 建立低秩 Q/KV 投影和共享单头 rope 键；不支持输出 gate 时明确报错。
     # 先只缓存最多 32768 个位置，避免百万上下文配置让每层初始化就分配巨量 cos/sin。
+    # K3DSparkDecoderLayer 或 DFlash2DecoderLayer 的 MLA 分支构造；借用 DeepSeek 的 RoPE/scale 方法，但输入是 H 而非 EAGLE 拼接后的 2H。
     def __init__(self, config: K3DSparkConfig):
         super().__init__()
         self.config = config
@@ -318,6 +331,7 @@ class K3DSparkMLAAttention(nn.Module):
 
     # draft 产生 Q，context+draft 一起产生压缩 KV，再把 rope 与 nope 键拼为完整每头 K。
     # V 不旋转；使用 MLA softmax_scale，BlockMask 缺失时退化为无 mask 的双向 SDPA。
+    # DFlash/K3 decoder 传入 draft 和 context 两路；输出只有 draft 行，后续残差/卷积无需为 context 分配更新状态。
     def forward(
         self,
         draft_hidden: torch.Tensor,

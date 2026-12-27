@@ -58,6 +58,7 @@ class Qwen35MTPConfig:
     attention_output_gate: bool
 
     # 从外层或 text_config 提取模型维度和 RoPE 字段，验证 Q 头数整除 KV 头数以支持 GQA 分组。
+    # from_json_file 委托此处提取文本配置；返回冻结 dataclass，build_qwen35_mtp_model 和权重打包器共同依赖其 head 分组尺寸。
     @classmethod
     def from_dict(cls, raw_config: Mapping[str, Any]) -> "Qwen35MTPConfig":
         config = raw_config.get("text_config", raw_config)
@@ -82,6 +83,7 @@ class Qwen35MTPConfig:
         return result
 
     # 读取 JSON 后复用字典解析，保持文件和程序配置的类型转换/约束一致。
+    # 供独立 MTP 构造调用读取 checkpoint config.json；只解析配置，不触发教师权重读取或分布式初始化。
     @classmethod
     def from_json_file(cls, path: Union[str, Path]) -> "Qwen35MTPConfig":
         return cls.from_dict(json.loads(Path(path).read_text()))
@@ -89,6 +91,7 @@ class Qwen35MTPConfig:
 
 # 校验 Megatron 版本与专家数可整除 EP，构造单层原生 MTP+MoE；TP 固定 1，专家分发用 alltoall。
 # 路由只对 top-k logits softmax，对应 Qwen 全 softmax→top-k→重归一化；关闭额外负载平衡 loss。
+# 这是原生 MTP 的独立构造入口，需调用者先建立 groups；返回模型随后交 load_qwen35_mtp_weights，构造成功不等于已装入教师参数。
 def build_qwen35_mtp_model(
     config: Qwen35MTPConfig, groups, *, dtype: torch.dtype = torch.float32
 ) -> MegatronMTPModel:
@@ -181,6 +184,7 @@ def build_qwen35_mtp_model(
 
 # HF 的每头 [query,gate] 行改排为每 KV 组 [本组所有 Q,本组所有 gate,K,V]。
 # 例如 4 个 Q 头/2 个 KV 头，组0拼 Q0,Q1,G0,G1,K0,V0，组1再同样拼，不能简单 cat(q,k,v)。
+# load_qwen35_mtp_weights 的 grouped_qkv 分支调用，tests/test_mtp.py 用小头数核对排列；输入 Q 包含 gate，两者不能按普通 Q/K/V 三段直接拼接。
 def pack_qwen35_qkv(
     q_proj: torch.Tensor,
     k_proj: torch.Tensor,
@@ -219,6 +223,7 @@ def pack_qwen35_qkv(
 
 # 先将全部参数填 NaN，再逐项加载 embedding/head、norm、attention 和本 rank 专家，记录映射报告。
 # 最终检查每个目的参数均已加载且有限、所有相关源键均被消费；其他 EP rank 的专家键可合法跳过。
+# 接收 build_qwen35_mtp_model 的模型并原地覆盖参数；返回导入核对信息，不返回新模型，异常后原对象可能已部分写入。
 @torch.no_grad()
 def load_qwen35_mtp_weights(
     model: MegatronMTPModel, config: Qwen35MTPConfig, checkpoint_dir: Union[str, Path]
@@ -239,6 +244,7 @@ def load_qwen35_mtp_weights(
     handles: dict[str, Any] = {}
 
     # 按索引找到分片并缓存 safe_open handle，重复读同分片多个 key 时复用文件入口。
+    # 内层 load 按源键调用；handles 按分片文件名复用 safe_open，返回 CPU tensor，后续 copy_ 才负责目标设备/dtype 转换。
     def read(key: str) -> torch.Tensor:
         filename = weight_map[key]
         if filename not in handles:
@@ -261,6 +267,7 @@ def load_qwen35_mtp_weights(
 
     # 按 transform 执行恒等、norm+1、gate/up 拼接或 grouped QKV 重排，形状匹配后才 copy。
     # 记录源/目标形状 dtype、所属 rank 和转换后误差，支持核对复杂 checkpoint 导入。
+    # 外层每个参数映射均通过此处；形状校验在 copy_ 之前，entries 在写入之后记录，便于最终检查遗漏目标和未消费源键。
     def load(parameter, keys, transform="identity"):
         tensors = [read(key) for key in keys]
         if transform == "identity":

@@ -17,6 +17,7 @@ from torchspec.inference.engine.mooncake_hidden_states_connector import (
 # 直接构造一份小 scheduler 状态：请求 req 有三个 token，隐藏状态用缓存组编号 1，模型抽取四个层号。
 # 不启动 vLLM scheduler，方法调用仍是实际 connector 逻辑。
 def _scheduler_connector() -> MooncakeHiddenStatesConnector:
+    # 使用 __new__ 绕过 vLLM 构造，只初始化请求结束路径所需字段；没有真实 scheduler 持有这些页。
     connector = MooncakeHiddenStatesConnector.__new__(MooncakeHiddenStatesConnector)
     connector._cache_layer_group_id = 1
     connector._request_token_ids = {"req": [10, 20, 30]}
@@ -33,6 +34,7 @@ def _scheduler_connector() -> MooncakeHiddenStatesConnector:
 
 # 结束时返回延迟释放信号，并保存 token 与物理 block 列表。后续工作者取片段前页不能回收给别的请求。
 def test_request_finished_queues_completed_save_and_delays_blocks():
+    # delay_free 表示 worker 还要从 cache 读数据；它不表示 Mooncake 已写完，后续 get_finished 才返回本轮发送请求集合。
     connector = _scheduler_connector()
     request = SimpleNamespace(request_id="req", prompt_token_ids=[10, 20, 30])
 
@@ -58,6 +60,7 @@ def test_request_finished_all_groups_selects_hidden_state_group():
 
 # 本轮待写项移动进 connector metadata，scheduler 本地待办清空。避免同一份请求被下一轮重复提交。
 def test_build_connector_meta_moves_pending_saves_to_worker():
+    # 把 pending 列表交给 worker 后清 scheduler 的待办字典，但 pending 对象和 token 张量仍由返回 metadata 持有。
     connector = _scheduler_connector()
     pending = _PendingSave("req", torch.tensor([1, 2]), [3])
     connector._pending_saves = {"req": pending}
@@ -77,6 +80,7 @@ def test_save_kv_layer_is_noop_for_latest_vllm_lifecycle():
 
 # CPU cache 模拟 [页, 本地层索引, 页内 token, 宽度]，选本地位置 0、1 写全局层 2、46 的对象，存储 I/O 替换为参数记录。
 def test_publish_pending_saves_pack_pipeline_fragments(monkeypatch):
+    # local position 0/1 对应全局槽 2/46，不能把位置 1 当作全局层 1；这个例子只核对 shape/dtype，没有核对特征逐值。
     connector = MooncakeHiddenStatesConnector.__new__(MooncakeHiddenStatesConnector)
     connector._block_size = 3
     connector._kv_cache = torch.arange(2 * 4 * 3 * 2, dtype=torch.float16).view(2, 4, 3, 2)
@@ -169,6 +173,7 @@ def test_publish_pending_saves_splits_at_host_buffer_capacity(monkeypatch):
 
 
 def test_cache_layer_fragments_preserve_token_order_across_blocks():
+    # 散段指针仍引用原 cache，不复制数据；消费者完成读取前调用者必须保持页内容与注册内存有效。
     cache = torch.empty((5, 4, 3, 2), dtype=torch.bfloat16)
 
     ptrs, sizes = _cache_layer_fragments(
@@ -285,6 +290,7 @@ def test_build_connector_meta_includes_layer_manifest_for_tp():
 
 
 def test_get_finished_checks_errors_without_drain_before_pipeline_barrier(monkeypatch):
+    # check_async_errors 不等待仍运行 Future，barrier 只同步各 stage 到达；返回 finished 不应被理解为所有对象此刻可见，读端须等待键齐全。
     connector = MooncakeHiddenStatesConnector.__new__(MooncakeHiddenStatesConnector)
     connector._pp_size = 2
     connector._mooncake_store = MagicMock()

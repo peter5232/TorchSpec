@@ -133,6 +133,7 @@ def _batch(B=2, S=24, H=64, V=128, num_target_layers=2, all_masked=False, seed=0
 
 
 class TestDSparkConfig(unittest.TestCase):
+    # 设Markov秩32并构造真实DSparkConfig，检查扩展字段保留且仍继承DFlash；这是分派顺序风险的结构检查，不运行TrainerActor。
     def test_subclasses_dflash_and_attrs(self):
         cfg = _make_dspark_config(markov_rank=32)
         self.assertIsInstance(cfg, DFlashConfig)  # ordering hazard: check DSpark first
@@ -189,6 +190,7 @@ class TestDSparkConfig(unittest.TestCase):
         # confidence input = hidden + markov_rank when fused
         self.assertEqual(m.confidence_head.proj.in_features, 64 + 16)
 
+    # 显式rank0、关闭confidence及其Markov输入依赖；两个head应为None，验证无头配置不会分配闲置参数。
     def test_no_heads(self):
         cfg = _make_dspark_config(
             markov_rank=0, enable_confidence_head=False, confidence_head_with_markov=False
@@ -288,6 +290,7 @@ class TestDSparkForward(unittest.TestCase):
 
 # Markov 将 [2,3,4] 前驱 ID 查成秩 8，再投到词表 50 并逐元素加 [2,3,4,50] logits；confidence 一次线性出每槽一个标量。
 class TestHeadMath(unittest.TestCase):
+    # 用[2,3,4]前驱查秩8码本再投50词，与生产apply_block_logits逐值比较；保护偏置按槽加到base而非替换base。
     def test_vanilla_markov_is_bigram_bias(self):
         torch.manual_seed(0)
         mk = VanillaMarkov(vocab_size=50, markov_rank=8)
@@ -297,6 +300,7 @@ class TestHeadMath(unittest.TestCase):
         expected = base + mk.markov_w2(mk.markov_w1(prev))
         self.assertTrue(torch.allclose(out, expected, atol=1e-6))
 
+    # 20维特征映到单logit并squeeze末维；比较真实Linear参考，确认不提前sigmoid影响后续BCEWithLogits。
     def test_confidence_head_is_linear(self):
         torch.manual_seed(0)
         head = AcceptRatePredictor(20)
@@ -311,12 +315,14 @@ class TestHeadMath(unittest.TestCase):
 class TestDSparkTargetHiddenStates(unittest.TestCase):
     """The predicate the trainer reads to decide whether to load the verifier norm."""
 
+    # L1设0但confidence存在且系数1，predicate仍应True；其软接受率标签需要教师分布。
     def test_confidence_head_alone_still_reads_the_target_distribution(self):
         m = _make_dspark_model(
             l1_loss_alpha=0.0, confidence_head_alpha=1.0, enable_confidence_head=True
         )
         self.assertTrue(m.uses_target_hidden_states)
 
+    # 关闭confidence、保留L1=0.9，仍需末层教师hidden；隔离两项目标对输入依赖的独立性。
     def test_l1_alone_reads_the_target_distribution(self):
         m = _make_dspark_model(
             l1_loss_alpha=0.9,
@@ -326,6 +332,7 @@ class TestDSparkTargetHiddenStates(unittest.TestCase):
         )
         self.assertTrue(m.uses_target_hidden_states)
 
+    # 两个分布相关项都关闭，predicate应False；硬标签CE及Markov前驱无需教师末层状态。
     def test_ce_only_does_not(self):
         m = _make_dspark_model(
             l1_loss_alpha=0.0,
@@ -335,6 +342,7 @@ class TestDSparkTargetHiddenStates(unittest.TestCase):
         )
         self.assertFalse(m.uses_target_hidden_states)
 
+    # 系数仍为1但参数模型没有confidence头，L1也关闭；不能仅凭配置系数就强制读取教师状态。
     def test_a_weighted_confidence_head_the_draft_does_not_have_does_not(self):
         m = _make_dspark_model(
             l1_loss_alpha=0.0,
@@ -344,6 +352,7 @@ class TestDSparkTargetHiddenStates(unittest.TestCase):
         )
         self.assertFalse(m.uses_target_hidden_states)
 
+    # 不止检查predicate，还把batch中的末层hidden设None跑真实CPU forward；有限loss证明纯CE路径确实不解引用它。
     def test_a_ce_only_model_runs_without_last_hidden_states(self):
         m = _make_dspark_model(
             l1_loss_alpha=0.0,
@@ -402,6 +411,7 @@ def _make_k3_config(H=64, V=128, **over):
     return K3DSparkConfig(**base)
 
 
+# K3配置生成两层MLA草稿，冻结embedding后沿同一DSparkModel三项目标包装；用来验证注意力变体不改变损失接口。
 def _make_k3_model(block_size=4, num_anchors=6, **cfg_kw):
     config = _make_k3_config(**cfg_kw)
     draft = K3DSparkModel(config).to(dtype=torch.float32)
@@ -419,6 +429,7 @@ def _make_k3_model(block_size=4, num_anchors=6, **cfg_kw):
 
 # 规范化会补齐 YaRN 缺省项；显式 rope_scaling 优先于 rope_parameters，两字段在所测 Transformers 版本共享字典对象。
 class TestK3DSparkConfig(unittest.TestCase):
+    # 输入嵌套theta50000和旧顶层10000，检查构造后取嵌套值且新旧字段共享规范字典，服务往返所需信息不丢失。
     def test_rope_parameters_normalized_into_rope_scaling(self):
         cfg = _make_k3_config()
         self.assertEqual(cfg.model_type, "k3_dspark")
@@ -432,11 +443,13 @@ class TestK3DSparkConfig(unittest.TestCase):
         self.assertIs(cfg.rope_scaling, cfg.rope_parameters)
         self.assertEqual(cfg.rope_parameters, K3_ROPE_PARAMETERS)
 
+    # 在默认rope_parameters factor32之外显式给legacy factor2；检查优先级明确为rope_scaling，避免不同版本读到不同频率。
     def test_explicit_rope_scaling_wins(self):
         scaling = {"rope_type": "yarn", "factor": 2.0, "original_max_position_embeddings": 64}
         cfg = _make_k3_config(rope_scaling=scaling)
         self.assertEqual(cfg.rope_scaling["factor"], 2.0)
 
+    # 只给YaRN类型、factor和原始长度，检查beta_fast32及mscale_all_dim0补齐；不是把缺省误留为None。
     def test_yarn_defaults_filled_for_partial_block(self):
         cfg = _make_k3_config(
             rope_parameters={
@@ -495,6 +508,7 @@ class TestK3DSparkModel(unittest.TestCase):
         attn = K3DSparkModel(_make_k3_config()).layers[0].self_attn
         self.assertEqual(attn.rotary_emb.base, 50000.0)
 
+        # 构造只改变base的独立YaRN模块作数值对照；生产inv_freq应等于50000版本并区别于10000版本。
         def reference(base):
             return LlamaYarnRotaryEmbedding(
                 8,
@@ -537,6 +551,7 @@ class TestK3DSparkModel(unittest.TestCase):
 
 # 对照 Qwen3DSparkModel、DSparkDraftModel 两种 architecture 别名与 K3DSparkModel；DSparkConfig 继承 DFlashConfig，因此训练分派顺序有意义。
 class TestDispatch(unittest.TestCase):
+    # architecture使用公开别名Qwen3DSparkModel，真实Auto配置应得到DSparkConfig；同时证明它也满足DFlashConfig的isinstance。
     def test_json_resolves_to_dspark_config(self):
         cfg = AutoDraftModelConfig.from_dict(
             {
@@ -555,6 +570,7 @@ class TestDispatch(unittest.TestCase):
         # test DSparkConfig first (trainer_actor / train_entry rely on this).
         self.assertIsInstance(cfg, DFlashConfig)
 
+    # architecture改为训练类名DSparkDraftModel，并实际构造参数模型；两个别名必须汇合到同一骨干实现。
     def test_draft_class_name_resolves_to_dspark_config(self):
         cfg = AutoDraftModelConfig.from_dict(
             {
@@ -575,6 +591,7 @@ class TestDispatch(unittest.TestCase):
         model = AutoEagle3DraftModel.from_config(cfg, torch_dtype=torch.float32)
         self.assertIsInstance(model, DSparkDraftModel)
 
+    # 给MLA维度与嵌套YaRN配置，经Auto解析后仍是DSpark子类且theta50000保留，保证K3可沿DSpark训练分派。
     def test_k3_json_resolves_to_k3_config(self):
         cfg = AutoDraftModelConfig.from_dict(
             {

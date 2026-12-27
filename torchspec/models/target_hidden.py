@@ -47,6 +47,7 @@ class FinalNormBoundary:
 
 # 注册 norm 和最后 block 的 hook，执行一次 no_grad forward，并在 finally 中移除所有 hook。
 # 逐项验证 norm 输入等于末层输出、重算 norm 一致、返回状态是 post-norm；恒等 norm 无法观测边界则报错。
+# tests/test_target_hidden.py 用此独立诊断入口核对边界；它不会替换 HFTargetModel 的采集流程，返回的两侧状态供调用者选择正确监督源。
 @torch.no_grad()
 def capture_final_norm_boundary(decoder: nn.Module, **forward_kwargs) -> FinalNormBoundary:
     """Run ``decoder`` and return the input and output of ``decoder.norm``.
@@ -61,11 +62,13 @@ def capture_final_norm_boundary(decoder: nn.Module, **forward_kwargs) -> FinalNo
     captured: dict[str, torch.Tensor] = {}
 
     # 同时捕获 norm 的输入与输出引用，确保比较的是同一次 forward 的两侧张量。
+    # 由 decoder.norm 的 forward hook 调用，写入本次调用局部字典；保留引用是为了比较真实边界，detach 在最终返回时执行。
     def norm_hook(module, args, output):
         captured["pre_norm"] = args[0]
         captured["post_norm"] = output
 
     # 兼容 block 返回 tuple 或 Tensor，取其隐藏态与 final norm 输入逐位比较。
+    # 只注册到最后 decoder block；tuple 解包沿用 block 首项为 hidden 的契约，字典最终用于验证它是否就是 norm 输入。
     def block_hook(module, args, output):
         captured["block"] = output[0] if isinstance(output, tuple) else output
 

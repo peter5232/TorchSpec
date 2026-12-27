@@ -23,6 +23,7 @@ def _multimodal_config(hidden_size: int = 8, vocab_size: int = 16):
     return SimpleNamespace(text_config=text_config, model_type="fake_multimodal")
 
 
+# 故意让原生架构提取失败，迫使 _create_norm_module 走配置驱动 RMSNorm；异常只模拟远程架构依赖，不替代归一化计算。
 def _unbuildable_architecture(_self=None):
     raise ValueError("invalid remote module name")
 
@@ -129,29 +130,35 @@ class _RecordingDist:
 
     ReduceOp = SimpleNamespace(MIN="min")
 
+    # 保存模拟 rank、对端失败开关和空调用记录；各测试独立实例，避免前一个测试的通信记录污染本次断言。
     def __init__(self, rank: int, peer_failed: bool = False):
         self._rank = rank
         self._peer_failed = peer_failed
         self.calls: list[str] = []
 
+    # 让 load_synced_target_lm_head 进入 rank0 读权重或 follower 建结构分支；不初始化真实进程组。
     def get_rank(self) -> int:
         return self._rank
 
+    # 记录成功标志规约，peer_failed 时清零输入模拟 MIN 收到失败；不模拟一般 tensor 求和或真实网络行为。
     def all_reduce(self, tensor, op=None) -> None:
         self.calls.append("all_reduce")
         if self._peer_failed:
             tensor.zero_()
 
+    # 只记录参数广播请求，不修改参数值；因此相关测试证明调用顺序和参数数量，不证明跨进程数值同步。
     def broadcast(self, tensor, src: int = 0) -> None:
         self.calls.append("broadcast")
 
 
+# 只替换 target_utils 模块使用的 dist，返回记录器供断言；其他模块仍保留原 torch.distributed。
 def _patch_dist(monkeypatch, rank: int, peer_failed: bool = False) -> _RecordingDist:
     fake_dist = _RecordingDist(rank=rank, peer_failed=peer_failed)
     monkeypatch.setattr(target_utils, "dist", fake_dist)
     return fake_dist
 
 
+# 阻断 follower 的 AutoConfig 外部读取，用固定文本嵌套配置建真实 TargetLMHead；测试无需存在实际模型目录。
 def _patch_follower_config(monkeypatch) -> None:
     monkeypatch.setattr(
         target_utils,
@@ -164,6 +171,7 @@ def _patch_follower_config(monkeypatch) -> None:
 def test_rank_zero_load_failure_is_agreed_before_the_parameter_broadcast(monkeypatch):
     fake_dist = _patch_dist(monkeypatch, rank=0)
 
+    # rank0 加载替身直接抛 norm 错误；外层必须先发布失败标志再重抛，测试不涉及真实文件缺失异常的格式。
     def _fail(**kwargs):
         raise RuntimeError("Failed to load verifier norm key 'model.norm.weight'")
 

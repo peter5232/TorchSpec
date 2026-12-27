@@ -74,6 +74,7 @@ class LazyTarget:
 class Eagle3Model(nn.Module):
     # 记录展开深度、注意力后端与 KL/LK 目标，按 USP 初始化序列并行通信组。
     # 词表是否裁剪由 draft/target 的词表尺寸决定，后面选预计算概率或延迟投影。
+    # 由 Eagle3Trainer.init_model 建立训练包装层；draft 参数仍在子模块中注册，length 控制同一参数层展开次数。
     def __init__(
         self,
         draft_model,
@@ -107,6 +108,7 @@ class Eagle3Model(nn.Module):
 
     # 取当前 depth 对应的教师词表覆盖质量 S，并展平成 [B*T]。
     # 手工构造且未带 coverage 的目标按 S=1 处理；真实裁剪目标必须带 S 才能还原 p。
+    # 仅 _calculate_loss 的预计算 LK 分支读取此值；展平顺序必须与 tp_flat/valid_idx 一致，缺省全一只代表未给覆盖信息。
     @staticmethod
     def _coverage_flat(
         target: PrecomputedTarget,
@@ -127,6 +129,7 @@ class Eagle3Model(nn.Module):
 
     # 先在 no_grad 下测本分片 alpha_sum/count，再对整个 SP 组求和。
     # 用全序列平均接受率决定本深度的 lambda；局部 shard 平均会让各 rank 优化不同目标。
+    # _calculate_loss 在非空 USP shard 调此探测；空 shard 走对应零统计规约，两支共同维持每深度一次通信的顺序。
     def _usp_reduced_mean_alpha(
         self,
         alpha_probe_fn,
@@ -156,6 +159,7 @@ class Eagle3Model(nn.Module):
     # 只 gather mask 非零的行，再做 RMSNorm、输出投影及指定损失，返回可累加的和与计数。
     # 预计算目标沿序列切 idx:idx+T；LazyTarget 在有效行上才生成大词表 logits，节约显存。
     # 空分片仍参与 LK 的 collective，并用参数乘零保持 FSDP 梯度同步，不可直接返回 Python 0。
+    # dense forward 和 AnchoredEagle3Model.forward 共用这里；后者先 gather 目标再传 idx=0，所以这里不能自行增加锚点坐标。
     def _calculate_loss(
         self,
         hidden_states: torch.Tensor,
@@ -280,6 +284,7 @@ class Eagle3Model(nn.Module):
     # 把 [B,T,K*H_target] 投影为 draft 隐藏态，重复 length 次同一层的预测与反馈。
     # 第 idx 轮监督 target[:,idx:idx+T]；每轮结束左移 token 和 mask，但隐藏态保持各链的行号。
     # USP 只计算主分片，额外尾部供后续 shift 使用；返回每深度 loss/准确率/count/alpha 列表。
+    # Eagle3Trainer._forward 已将 token/末层教师状态左移一格；本层接收的辅助 hidden 未左移，不能再次统一移动全部输入。
     def forward(
         self,
         input_ids: torch.Tensor,
@@ -502,6 +507,7 @@ class Eagle3Model(nn.Module):
 # t2d 在这里是全词表布尔选择器；先只对有效行分块求全词表 argmax 与覆盖质量。
 # 最终目标在 draft 子词表内 softmax 归一化，另保存 coverage=exp(logZ_subset-logZ_full)。
 # 若教师最大概率 token 不在 draft 词表则 position_mask=0；右侧补 length 个零用于多深度切片。
+# 由 Eagle3Trainer._forward 的裁剪分支构造，再交 _calculate_loss 或锚点 _gather_target；head 行次序与 draft.t2d 的布尔选择顺序一致。
 @torch.no_grad()
 def compute_target_p_padded(
     target_hidden_states: torch.Tensor,
@@ -574,6 +580,7 @@ def compute_target_p_padded(
 
 # 保留 [B,T+length,H] 教师隐藏态和 detach 后的输出权重，不提前分配 [B,T,V]。
 # 这里只 detach 权重，调用方仍须保证教师隐藏态来自冻结/no_grad 的生成过程。
+# 由 Eagle3Trainer._forward 的全词表分支调用；返回容器交给 fused loss，补零只提供安全切片，真实监督范围仍由 mask 决定。
 def compute_lazy_target_padded(
     target_hidden_states: torch.Tensor,
     target_lm_head_weight: torch.Tensor,

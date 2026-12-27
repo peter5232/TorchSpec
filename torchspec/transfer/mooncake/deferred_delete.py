@@ -73,6 +73,8 @@ class DeferredDeleteManager:
             max_queue_size: Maximum pending deletions
             retry_interval: Wait time between retries (seconds)
         """
+        # 本类目前不在 Eagle store 的 force-delete 路径中实例化；使用它的调用方需持有 manager，
+        # 并在底层 store 关闭前 stop，避免工作线程对已关闭连接执行 remove。
         self.store = store
         self.ttl_seconds = ttl_seconds
         self.ttl_buffer_seconds = ttl_buffer_seconds
@@ -122,6 +124,8 @@ class DeferredDeleteManager:
         Returns:
             True if enqueued successfully, False if queue is full
         """
+        # keys 列表直接存入 DeleteTask，没有复制；调用方入队后不应原地修改此列表，
+        # 否则后台删掉的集合可能与 base_key 所代表的样本不再一致。
         task = DeleteTask(
             keys=keys,
             base_key=base_key,
@@ -142,6 +146,8 @@ class DeferredDeleteManager:
     # 每轮先看重试，再从新队列取任务；空队列正常轮询，意外异常记录后短暂退避。
     def _worker_loop(self):
         """Background worker that processes deletions."""
+        # 只有这一个线程消费 delete_queue；处理一项时的 TTL sleep 会延迟后续新任务和重试，
+        # check_interval 并不是每个任务一定能按时执行的保证。
         logger.info("Worker thread started")
 
         while not self._stop_event.is_set():
@@ -165,6 +171,8 @@ class DeferredDeleteManager:
     # 从入队时刻算起等待 TTL 加缓冲时间，再执行删除；这不是查询对象创建时间，而是保守的额外等待。
     def _process_task(self, task: DeleteTask):
         """Process a single deletion task."""
+        # 等待采用 time.sleep 而非 stop_event.wait，stop 不会中断当前 TTL 等待；
+        # 入队时间是本进程观测值，不是 Mooncake 服务端的租约起点。
         current_time = time.time()
         elapsed = current_time - task.enqueue_time
         wait_time = self.ttl_seconds + self.ttl_buffer_seconds
@@ -186,6 +194,8 @@ class DeferredDeleteManager:
     # 检查每项距离上次尝试的时间，只重试达到间隔者，未到期的留待后续轮询。
     def _process_retry_queue(self):
         """Process tasks in the retry queue."""
+        # 这里遍历的 retry_queue 也会被 _attempt_delete 在失败时 append。Python 列表迭代
+        # 可能继续看到新追加项；当前时间是轮次开始时快照，追加项通常进入 still_waiting 留到下轮。
         if not self.retry_queue:
             return
 
@@ -204,6 +214,8 @@ class DeferredDeleteManager:
     # 逐键删除并把已不存在当成功；只把失败键保留到下次任务，达到最大尝试数后记录放弃。
     def _attempt_delete(self, task: DeleteTask):
         """Attempt to delete keys for a task."""
+        # 例如 [hs,ids,lhs] 中只有 ids 失败，下一次尝试的 keys 仅含 ids；
+        # succeeded/failed 都按整项任务累计，不能用这些计数推导已回收张量或字节总数。
         task.attempts += 1
         task.last_attempt_time = time.time()
 
@@ -293,17 +305,22 @@ class DeferredDeleteManager:
     # 持锁复制统计字典，调用者不会拿到可直接修改内部计数的对象。
     def get_stats(self) -> Dict[str, int]:
         """Get deletion statistics."""
+        # 复制在 stats_lock 内完成，读者得到同一临界区的计数快照；队列长度另行读取，不能要求两者原子一致。
         with self.stats_lock:
             return self.stats.copy()
 
     # 将新任务队列和重试列表长度相加，提供近似待回收积压量，不是尚未删除的对象字节数。
     def get_queue_size(self) -> int:
         """Get current queue size."""
+        # 正在 _process_task 中睡眠或 remove 的任务已经从主队列取走，不计入这里；
+        # 因此返回 0 不足以证明所有对象都已删除。
         return self.delete_queue.qsize() + len(self.retry_queue)
 
     # 设置退出信号并最多等待十秒线程结束，记录最终统计；这不是保证清空所有剩余删除任务的 drain。
     def stop(self):
         """Stop the worker thread."""
+        # join 最多等十秒；如果当前 TTL 等待或网络调用更久，返回时线程仍可能继续工作，
+        # 且没有把 delete_queue/retry_queue 中未处理项目逐一清理的逻辑。
         logger.info("Stopping worker thread...")
         self._stop_event.set()
         self._worker_thread.join(timeout=10.0)
@@ -322,5 +339,7 @@ class DeferredDeleteManager:
     # 析构时仅在后台线程存在且仍运行时请求停止，处理可能的部分初始化状态。
     def __del__(self):
         """Cleanup on deletion."""
+        # 线程 target 是绑定方法，会持有 self；不能依靠丢掉最后一个业务引用来及时触发本析构，
+        # 调用方需要显式 stop 才有确定的退出时点。
         if hasattr(self, "_worker_thread") and self._worker_thread.is_alive():
             self.stop()

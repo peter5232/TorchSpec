@@ -34,11 +34,13 @@ class DFlash2Trainer(DFlashTrainer):
     _extra_loss_component_keys = ["selector_loss"]
 
     # 继承基础 block 训练参数，再记录 candidate selector 辅助损失的系数。
+    # TrainerActor 按 DFlash2Config 选择本类；父类先建公共状态，再读取 selector 系数供 wrapper hook 使用。
     def __init__(self, args: Namespace):
         super().__init__(args)
         self.selector_loss_alpha = getattr(args, "dflash2_selector_loss_alpha", 1.0)
 
     # 严格核对 block_size 和目标层数在训练参数与网络配置间一致，避免张量布局隐式错配。
+    # 继承的 DFlashTrainer.init_model 在权重构造上下文中调用；任一配置不匹配时，在加载/广播权重前失败。
     def _build_draft_model(self, config):
         if config.block_size != self.block_size:
             raise ValueError(
@@ -54,6 +56,8 @@ class DFlash2Trainer(DFlashTrainer):
         return DFlash2DraftModel(config)
 
     # 将共用损失配置及 selector_loss_alpha 传给 DFlash2Model，额外指标由父类统一池化。
+    # 由父类 init_model 调用，返回训练目标模块而非裸网络；selector_loss 的分子分母经父类
+    # _reduce_loss_components 归约，新增目标不需要复制前反向与 checkpoint 生命周期。
     def _build_training_wrapper(self, draft_model):
         return DFlash2Model(
             draft_model=draft_model,

@@ -60,6 +60,7 @@ ALL_MODES = ["closure", "simple", "dynamic", "seqlen", "seqlen_po2"]
 
 
 # 清空模型 mask、block-sparse 和 FlashAttention Python 编译缓存，让不同 mode 尽量不继承已构建结果。
+# bench_mode切换策略前调用，清生产模块的mask缓存与FA编译cache；只覆盖显式列举对象，不是清空整个驱动JIT缓存。
 def _clear_compile_caches():
     """Clear all flash_attn compile caches + mask_mod caches."""
     from torchspec.models.draft import llama3_eagle as mod
@@ -83,6 +84,8 @@ def _clear_compile_caches():
 
 
 # 调用自定义 attention autograd 并对输出求和反向；函数体没有 synchronize，同步由测量调用者负责。
+# bench_mode在编译预热与稳定计时都调用同一路径；sum给每个输出元素单位上游梯度。
+# 只有q requires_grad=True，k/v不要求梯度，因此测量不能直接代表同时训练Q/K/V三路投影的完整反向。
 def run_fwd_bwd(q, k, v, mask_mod_cute, mask_mod_flex, softmax_scale, max_seq_len, aux_tensors):
     """Run forward + backward and synchronize."""
     out = _EagleMaskedFlashAttnFunc.apply(
@@ -98,6 +101,8 @@ def run_fwd_bwd(q, k, v, mask_mod_cute, mask_mod_flex, softmax_scale, max_seq_le
 
 
 # 先枚举 snap 后的唯一长度做首次执行，再对每个请求长度预热并用 CUDA event 计时；返回首次阶段总时间和平均延迟。
+# main逐策略调用；先对snap后的唯一长度各跑一次，记录包含首次执行/编译的墙钟时间，再按原ql标签记录CUDA事件时间。
+# 例如两种ql映射到同一sq会共享桶，实际计算仍是sq而非ql；aux_tensors给动态mask传长度等运行时信息。
 def bench_mode(
     mode: str,
     q_lens: list[int],
@@ -184,6 +189,8 @@ def bench_mode(
 
 
 # 逐 mode 运行并选择 closure 或首项为基准；编译列是基准/当前的加速比，延迟列是当前/基准的耗时比。
+# CLI逗号列表决定实际比较集合；汇总中编译speedup=基线/当前，而每长度列打印当前/基线，两个比值方向相反。
+# 最后重置为seqlen_po2仅在正常结束执行，异常路径不保证恢复全局mask模式。
 def main():
     parser = argparse.ArgumentParser(description="Benchmark EAGLE3 mask_mod modes")
     parser.add_argument(

@@ -12,6 +12,7 @@ import pytest
 
 def _make_args(**overrides):
     """Build a minimal args Namespace for _init_sgl_engines."""
+    # 参数模拟单副本 GPU 数与节点可用 GPU 数，nnodes 表示副本跨节点数，不是训练进程 world size。
     defaults = dict(
         target_model_path="/fake/model",
         inference_num_gpus=8,
@@ -36,6 +37,7 @@ def _make_pg(num_bundles):
     Returns (pg_obj, reordered_bundle_indices, reordered_gpu_ids) where
     indices and gpu_ids are simple identity lists.
     """
+    # 返回连续的虚拟 GPU 编号供工厂算 base_gpu_id；无 Ray placement group 或真实设备预留。
     pg_obj = MagicMock(name="pg_obj")
     indices = list(range(num_bundles))
     gpu_ids = list(range(num_bundles))
@@ -51,15 +53,18 @@ def _build_mock_ray_infrastructure():
       - engines: list collecting every actor created via .remote()
       - init_calls: list of (engine, kwargs) for every engine.init.remote() call
     """
+    # 所有 actor/remote 都是同步替身，只能检查拓扑组装；当前生产代码还要求 ray.get 返回预分配端口，这里的默认 None 不满足该新契约。
     engines = []
     init_calls = []
 
     def make_engine(**constructor_kwargs):
+        # 每创建一次 actor 产生独立 mock，保存 init 入参，便于区分 replica 内 node_rank 和不同 replica。
         engine = MagicMock(name=f"engine_{len(engines)}")
         engine._constructor_kwargs = constructor_kwargs
 
         # .init.remote() → record call, return a sentinel ObjectRef
         def _init_remote(**kw):
+            # 记录提交参数后立即返回引用替身；没有执行初始化，也不能证明跨节点 rendezvous 成功。
             ref = MagicMock(name=f"init_ref_{len(init_calls)}")
             init_calls.append((engine, kw))
             return ref
@@ -80,6 +85,7 @@ def _build_mock_ray_infrastructure():
     mock_sgl_ray_actor.options.return_value.remote.side_effect = make_engine
 
     def mock_ray_remote(cls):
+        # 模拟 ray.remote(...)(类) 返回 actor 工厂，避免真实启动子进程。
         return mock_sgl_ray_actor
 
     return engines, init_calls, mock_ray_remote
@@ -96,6 +102,7 @@ class TestSglEngineTopology:
     """Test engine count, replica count, and node_rank assignment."""
 
     def _call(self, args, pg, mooncake_config=None, ray_get_side_effect=None):
+        # 补丁隔离 Ray 和环境，但工厂本身真实执行；若端口替身返回 None，测试可能在 topology 断言前就失败。
         engines, init_calls, mock_ray_remote = _build_mock_ray_infrastructure()
 
         with (
@@ -116,6 +123,7 @@ class TestSglEngineTopology:
 
     def test_single_node_4_engines(self):
         """8 GPUs, 2 GPUs/engine → 4 engines, all returned."""
+        # 8 卡每副本 2 卡应产生 4 个 actor，均为单节点 node_rank=0，并全部作为可提交请求的 head 返回。
         args = _make_args(inference_num_gpus=8, inference_num_gpus_per_engine=2)
         pg = _make_pg(8)
 
@@ -129,6 +137,7 @@ class TestSglEngineTopology:
 
     def test_single_node_1_engine(self):
         """8 GPUs, 8 GPUs/engine → 1 engine."""
+        # 8 卡全分给一个副本，只返回一个 actor/head；这里检查工厂的数量计算，不启动真实 Ray。
         args = _make_args(inference_num_gpus=8, inference_num_gpus_per_engine=8)
         pg = _make_pg(8)
 
@@ -139,6 +148,7 @@ class TestSglEngineTopology:
 
     def test_single_node_gpu_ids(self):
         """base_gpu_id should be bundle_offset = i * gpus_per_engine."""
+        # 四个 2 卡副本从 0、2、4、6 起分配，base_gpu_id 对应 bundle 起点而非副本序号。
         args = _make_args(inference_num_gpus=8, inference_num_gpus_per_engine=2)
         pg = _make_pg(8)
 
@@ -171,6 +181,7 @@ class TestSglEngineTopology:
         pg = _make_pg(24)
 
         def ray_get_side_effect(refs, **kw):
+            # 成对引用表示旧式 IP/端口协商，返回固定 10.0.0.1:12345；其他引用返回 None，未模拟新增服务端口分配。
             if isinstance(refs, list) and len(refs) == 2:
                 return ("10.0.0.1", 12345)
             return None
@@ -190,6 +201,7 @@ class TestSglEngineTopology:
     # 由 head 的虚拟 IP 与端口拼出地址，同一副本所有 actor 必须收到相同值；下面另测单副本的显式覆盖。
     def test_multi_node_dist_init_addr_negotiated(self):
         """Multi-node auto-negotiation calls get_node_ip + find_free_port on head engine."""
+        # dist_init_addr 的协商端口与每 actor 的服务预分配端口用途不同；当前生产会额外找服务端口，因此一次 find_free_port 的旧断言不覆盖新契约。
         args = _make_args(
             inference_num_gpus=24,
             inference_num_gpus_per_node=8,
@@ -198,6 +210,7 @@ class TestSglEngineTopology:
         pg = _make_pg(24)
 
         def ray_get_side_effect(refs, **kw):
+            # 成对引用表示旧式 IP/端口协商，返回固定 10.0.0.1:12345；其他引用返回 None，未模拟新增服务端口分配。
             if isinstance(refs, list) and len(refs) == 2:
                 return ("10.0.0.1", 12345)
             return None
@@ -214,6 +227,7 @@ class TestSglEngineTopology:
 
     def test_multi_node_configured_addr_override(self):
         """When sglang_dist_init_addr is set and single replica, use it directly."""
+        # 指定集群 rendezvous 地址仍需给 actor 分配服务端口；旧的 find_free_port 未调用断言不能代表当前初始化行为。
         args = _make_args(
             inference_num_gpus=24,
             inference_num_gpus_per_node=8,
@@ -247,6 +261,7 @@ class TestSglEngineTopology:
         call_count = [0]
 
         def ray_get_side_effect(refs, **kw):
+            # 每次成对引用增加计数，给不同副本不同 IP/端口；非成对引用返回 None，无法满足新增的单个端口引用读取。
             if isinstance(refs, list) and len(refs) == 2:
                 call_count[0] += 1
                 return (f"10.0.{call_count[0]}.1", 10000 + call_count[0])
@@ -278,6 +293,7 @@ class TestSglEngineTopology:
         call_count = [0]
 
         def ray_get_side_effect(refs, **kw):
+            # 每次成对引用增加计数，给不同副本不同 IP/端口；非成对引用返回 None，无法满足新增的单个端口引用读取。
             if isinstance(refs, list) and len(refs) == 2:
                 call_count[0] += 1
                 return (f"10.0.{call_count[0]}.1", 10000 + call_count[0])
@@ -301,6 +317,7 @@ class TestSglEngineTopology:
 
     def test_multi_node_multi_replica_configured_addr_ignored(self):
         """With multiple replicas, configured addr is ignored (auto-negotiate each)."""
+        # 48 卡、每节点 8 卡、每副本 3 节点产生两个 head 0/3，分别查询地址，不能让两个 replica 共用固定 rendezvous。
         args = _make_args(
             inference_num_gpus=48,
             inference_num_gpus_per_node=8,
@@ -312,6 +329,7 @@ class TestSglEngineTopology:
         call_count = [0]
 
         def ray_get_side_effect(refs, **kw):
+            # 每次成对引用增加计数，给不同副本不同 IP/端口；非成对引用返回 None，无法满足新增的单个端口引用读取。
             if isinstance(refs, list) and len(refs) == 2:
                 call_count[0] += 1
                 return (f"10.0.{call_count[0]}.1", 10000 + call_count[0])
@@ -335,6 +353,7 @@ class TestSglEngineTpSizeValidation:
     """Test tp_size and pp_size assertions in SglEngine.init()."""
 
     def _make_engine(self, num_gpus_per_engine=8, node_rank=0, **args_overrides):
+        # 构造真实纯 Python SglEngine 对象以测配置验证，网络和模型启动留到 _init_engine 补丁隔离。
         from torchspec.inference.engine.sgl_engine import SglEngine
 
         args = _make_args(**args_overrides)
@@ -348,6 +367,7 @@ class TestSglEngineTpSizeValidation:
 
     def _init_engine(self, engine):
         """Call engine.init() with all heavy deps mocked out."""
+        # 当前 helper 未传生产 _init_engine 要求的 pre_allocated_port；合法 TP 用例可能先因端口缺失失败，不能把它解释为 TP 校验错误。
         mock_sgl = MagicMock()
         mock_sgl.Engine.return_value = MagicMock(model_config=MagicMock(hidden_size=4096))
         with (
@@ -364,6 +384,7 @@ class TestSglEngineTpSizeValidation:
 
     def test_pp_size_must_be_1(self):
         """pp_size != 1 should raise AssertionError."""
+        # SGL 当前路径只允许 PP=1，PP=2 应在调用底层 Engine 前被断言拒绝。
         engine = self._make_engine(sglang_pp_size=2)
 
         with pytest.raises(AssertionError, match="pp_size must be 1"):
@@ -371,6 +392,7 @@ class TestSglEngineTpSizeValidation:
 
     def test_tp_size_correct_single_node(self):
         """sglang_tp_size=8, nnodes=1, gpus_per_engine=8 → OK, tp_size=8 passed to sgl.Engine."""
+        # 单节点 8 卡要求传给 SGL 的 tp_size=8、nnodes=1；当前 helper 缺预分配端口，可能先在端口断言处失败。
         engine = self._make_engine(
             num_gpus_per_engine=8,
             sglang_tp_size=8,
@@ -396,6 +418,7 @@ class TestSglEngineTpSizeValidation:
 
     def test_tp_size_wrong_single_node(self):
         """sglang_tp_size=4 with gpus_per_engine=8 → AssertionError."""
+        # 声明 TP=4 却给单副本 8 卡，配置应拒绝以免资源数与通信组大小不一致。
         engine = self._make_engine(
             num_gpus_per_engine=8,
             sglang_tp_size=4,
@@ -406,6 +429,7 @@ class TestSglEngineTpSizeValidation:
 
     def test_tp_size_wrong_multi_node(self):
         """sglang_tp_size=8 with nnodes=3, gpus_per_engine=8 → should be 24."""
+        # 每节点 8 卡跨 3 节点应是全局 TP=24，传 8 不能误解为合法的每节点 TP，错误需带 8 与 24。
         engine = self._make_engine(
             num_gpus_per_engine=8,
             sglang_tp_size=8,

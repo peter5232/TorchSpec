@@ -16,17 +16,20 @@ from torchspec.transfer.mooncake.utils import (
 # 模拟可执行文件路径选择的优先级：显式构建目录、系统 PATH、仓库缺省输出路径。
 # 路径解析不会运行该二进制。
 class TestResolveMooncakeMasterBin:
+    # 显式MOONCAKE_BUILD_DIR应优先构造二进制路径，调用真实resolver但不检查文件存在或运行服务。
     def test_uses_mooncake_build_dir_env(self, monkeypatch):
         monkeypatch.setenv("MOONCAKE_BUILD_DIR", "/custom/build")
         result = resolve_mooncake_master_bin()
         assert result == "/custom/build/mooncake-store/src/mooncake_master"
 
+    # 移除环境覆盖后伪which给系统路径，要求原样返回，验证PATH优先于仓库默认构建目录。
     def test_uses_system_path_if_available(self, monkeypatch):
         monkeypatch.delenv("MOONCAKE_BUILD_DIR", raising=False)
         with mock.patch("shutil.which", return_value="/usr/bin/mooncake_master"):
             result = resolve_mooncake_master_bin()
         assert result == "/usr/bin/mooncake_master"
 
+    # 环境与PATH均无结果时检查仓库构建路径后缀；断言未证明该文件可执行或已编译。
     def test_falls_back_to_default_path(self, monkeypatch):
         monkeypatch.delenv("MOONCAKE_BUILD_DIR", raising=False)
         with mock.patch("shutil.which", return_value=None):
@@ -38,6 +41,7 @@ class TestResolveMooncakeMasterBin:
 class TestMooncakeMaster:
     """Tests for the MooncakeMaster class (tested as plain class, no Ray)."""
 
+    # 伪Popen保持存活，真实start组装RPC/HTTP端口与host参数，返回节点IP地址；不建立实际socket。
     def test_start_launches_subprocess(self):
         actor = MooncakeMaster()
         mock_process = mock.MagicMock()
@@ -68,6 +72,7 @@ class TestMooncakeMaster:
         assert info["master_addr"] == "10.0.0.1:50051"
         assert info["metadata_port"] == 8090
 
+    # 路径存在性为False，真实start须抛FileNotFoundError，防止到子进程创建阶段才含糊失败。
     def test_start_raises_on_missing_binary(self):
         actor = MooncakeMaster()
         with (
@@ -84,6 +89,7 @@ class TestMooncakeMaster:
                 pass
 
     # 模拟启动后子进程即退出，要求报显式启动失败；打开 Popen 不等于服务 readiness。
+    # Popen.poll返回1模拟立即退出，start必须报failed to start；创建进程句柄本身不代表服务成功。
     def test_start_raises_on_process_failure(self):
         actor = MooncakeMaster()
         mock_process = mock.MagicMock()
@@ -108,6 +114,7 @@ class TestMooncakeMaster:
                 assert "failed to start" in str(e)
 
     # 用 Popen.poll 的结果代表进程状态；死进程和根本未启动都返回 False。这不是 HTTP 探活探针。
+    # 注入poll=None的进程对象，health_check返回True；结尾清_process避免析构误向伪PID发信号。
     def test_health_check_returns_true_when_running(self):
         actor = MooncakeMaster()
         mock_process = mock.MagicMock()
@@ -117,6 +124,7 @@ class TestMooncakeMaster:
         assert actor.health_check() is True
         actor._process = None  # prevent __del__ from calling os.killpg
 
+    # poll=1代表已经退出，真实检查应False，不依赖HTTP连通或元数据响应。
     def test_health_check_returns_false_when_dead(self):
         actor = MooncakeMaster()
         mock_process = mock.MagicMock()
@@ -124,15 +132,18 @@ class TestMooncakeMaster:
         actor._process = mock_process
         assert actor.health_check() is False
 
+    # 新对象没有_process时False，保护启动前状态查询不访问空句柄。
     def test_health_check_returns_false_when_no_process(self):
         actor = MooncakeMaster()
         assert actor.health_check() is False
 
+    # 预填地址/端口字典后检查原值可读；此处只验证已保存状态，不重新探测节点或进程。
     def test_get_info_returns_stored_info(self):
         actor = MooncakeMaster()
         actor._info = {"master_addr": "10.0.0.1:50051", "metadata_port": 8090}
         assert actor.get_info() == {"master_addr": "10.0.0.1:50051", "metadata_port": 8090}
 
+    # 真实析构用伪killpg/wait，要求向进程组发信号且等待5秒参数；不杀实际进程。
     def test_del_terminates_process(self):
         actor = MooncakeMaster()
         mock_process = mock.MagicMock()
@@ -145,6 +156,7 @@ class TestMooncakeMaster:
         mock_process.wait.assert_called_once_with(timeout=5)
 
     # 模拟 TERM 等待超时后给进程组更强的终止信号，这条用例检验两次调用次数，没有实际杀进程。
+    # wait注入TimeoutExpired，要求发第二次信号升级终止；仅检查调用次数，未直接核对两次signal常量。
     def test_del_kills_on_timeout(self):
         actor = MooncakeMaster()
         mock_process = mock.MagicMock()
@@ -159,6 +171,7 @@ class TestMooncakeMaster:
 
 # 替换 Ray actor 创建与引用解析，验证启动成功写回地址、元数据端口和 actor 句柄，供 worker 初始化与后续清理。
 class TestLaunchMooncakeMaster:
+    # 拼出remote装饰→options→remote链返回指定actor，隔离Ray资源分配而让launcher真实配置回写执行。
     def _make_mock_ray_remote(self, mock_actor):
         """Create a mock for ray.remote that yields mock_actor at the end of the chain.
 
@@ -173,6 +186,7 @@ class TestLaunchMooncakeMaster:
         mock_remote_actor_cls.options.return_value.remote.return_value = mock_actor
         return mock_decorator, mock_remote_actor_cls
 
+    # 伪start回包节点地址，检查零CPU资源、环境传递及args保存actor句柄，供后续cleanup使用。
     def test_creates_named_actor_and_writes_back_to_args(self):
         args = Namespace(
             mooncake_master_server_address="localhost:50051",
@@ -213,6 +227,7 @@ class TestLaunchMooncakeMaster:
         assert args._mooncake_master_actor is mock_actor
 
     # 没有完整地址配置时用替身提供节点 IP 和选取的端口。只验证参数回填，不实际监听端口。
+    # 空args配伪IP/两空闲端口，launcher用start回包回填地址，测试不占用端口或验证探测竞态。
     def test_auto_resolves_addr_and_port(self):
         args = Namespace()
 
@@ -249,6 +264,7 @@ class TestLaunchMooncakeMaster:
         assert args.mooncake_metadata_port == 8500
 
     # 启动前解析不到可用二进制，或 actor 中的 start 异常时，封装返回 None。两例保留不同失败入口。
+    # 缺二进制时launcher选择非致命None，与MooncakeMaster.start直接抛错的低层契约区分。
     def test_returns_none_when_binary_not_found(self):
         args = Namespace(mooncake_master_server_address="localhost:50051")
 
@@ -266,6 +282,7 @@ class TestLaunchMooncakeMaster:
             result = launch_mooncake_master(args)
             assert result is None
 
+    # ray.get注入启动异常，真实launcher捕获后返回None；不将失败actor句柄冒充可用服务。
     def test_returns_none_on_start_failure(self):
         args = Namespace(
             mooncake_master_server_address="localhost:50051",
@@ -300,6 +317,7 @@ class TestLaunchMooncakeMaster:
 class TestMooncakeMasterIntegration:
     """Integration tests using a real subprocess (dummy script)."""
 
+    # 临时shell循环替代二进制，实际Popen/health/shutdown覆盖进程生命周期；脚本不监听Mooncake端口，本次注释工作未执行它。
     def test_launches_real_subprocess(self):
         """Test that the actor class can launch and manage a real subprocess."""
         with tempfile.NamedTemporaryFile(mode="w", suffix=".sh", delete=False) as f:

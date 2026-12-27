@@ -49,6 +49,7 @@ class DFlashConfig(PretrainedConfig):
     model_type = "dflash"
 
     # 保存残差/FFN/头数、教师捕获层数与宽度、MASK token 和 RoPE 参数，供骨干分配参数形状。
+    # AutoDraftModelConfig 及 DSpark/DFlash2 子配置进入此处；这些字段决定参数尺寸与捕获层数，本构造器不读取教师权重。
     def __init__(
         self,
         hidden_size: int = 4096,
@@ -89,12 +90,14 @@ class DFlashConfig(PretrainedConfig):
 
 class DFlashRMSNorm(nn.Module):
     # 为最后一维建立可训练缩放 gamma，eps 防止均方为零时除零。
+    # 用于 DFlash 上下文融合、decoder、QK norm 和 final norm；hidden_size 可以是 head_dim 或 residual 宽度，不能一概理解成模型 H。
     def __init__(self, hidden_size: int, eps: float = 1e-6):
         super().__init__()
         self.weight = nn.Parameter(torch.ones(hidden_size))
         self.variance_epsilon = eps
 
     # 在 float32 中求最后一维均方并乘 rsqrt，再回原 dtype 与 gamma 相乘；不减均值。
+    # 各调用点仅沿末维归一化；保留前导 [B,S] 或 [B,S,heads] 维，每行输出可继续进入投影或残差子层。
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         input_dtype = hidden_states.dtype
         hidden_states = hidden_states.to(torch.float32)
@@ -105,6 +108,7 @@ class DFlashRMSNorm(nn.Module):
 
 class DFlashRotaryEmbedding(nn.Module):
     # 按 base 的幂构建每对通道的逆频率，预建 max_position+20 的 cos/sin 缓冲，避免轻微越界频繁重建。
+    # DFlashAttention 构造时建立频率表；buffer 不进入 state_dict，重建来自配置而非 checkpoint 参数。
     def __init__(self, dim: int, max_position_embeddings: int = 32768, base: float = 10000.0):
         super().__init__()
         self.dim = dim
@@ -116,6 +120,7 @@ class DFlashRotaryEmbedding(nn.Module):
         self._set_cos_sin_cache(max_position_embeddings + 20, self.inv_freq.device, torch.float32)
 
     # 位置与逆频率外积后复制成两半通道布局，缓存 [1,1,S,D] 的 cos/sin；不写入 state_dict。
+    # 由构造器和 forward 越界扩容调用；重注册缓存更新 max_seq_len_cached，返回值为空，后续 forward 从实例 buffer 取切片。
     def _set_cos_sin_cache(self, seq_len: int, device: torch.device, dtype: torch.dtype):
         self.max_seq_len_cached = seq_len
         t = torch.arange(self.max_seq_len_cached, device=device, dtype=self.inv_freq.dtype)
@@ -127,6 +132,7 @@ class DFlashRotaryEmbedding(nn.Module):
         self.register_buffer("sin_cached", emb.sin()[None, None, :, :].to(dtype), persistent=False)
 
     # 请求长度超过缓存时在 x 的设备/dtype 重建，否则仅切片并转换 dtype。
+    # DFlashAttention 用 context+draft 的物理总长度申请表，再按各自 position_ids 索引；x 只提供 dtype/device，不参与角度计算。
     def forward(self, x: torch.Tensor, seq_len: int = None) -> Tuple[torch.Tensor, torch.Tensor]:
         if seq_len and seq_len > self.max_seq_len_cached:
             self._set_cos_sin_cache(seq_len=seq_len, device=x.device, dtype=x.dtype)
@@ -137,6 +143,7 @@ class DFlashRotaryEmbedding(nn.Module):
 
 
 # 对两个通道半区做 [-后半,前半]，与 cos/sin 相乘后实现 NeoX/Llama 风格旋转。
+# DFlashAttention 的独立 Q/K 旋转和 _apply_rotary_pos_emb 共用；返回 [-后半,前半]，与 MLA 的相邻通道对旋转布局不同。
 def _rotate_half(x: torch.Tensor) -> torch.Tensor:
     x1 = x[..., : x.shape[-1] // 2]
     x2 = x[..., x.shape[-1] // 2 :]
@@ -146,6 +153,7 @@ def _rotate_half(x: torch.Tensor) -> torch.Tensor:
 # NOTE: Not called in DFlashAttention.forward() (RoPE is applied inline there),
 # but kept as a standard utility matching SpecForge's apply_rotary_pos_emb.
 # 用 position_ids 查 cos/sin 并广播 head 维，对 Q/K 同位置旋转；DFlash forward 实际分别内联处理两组位置。
+# 保留的成对旋转工具要求 Q/K 共用 position_ids；当前 DFlashAttention 因两侧长度不同，在 forward 中分别索引旋转。
 def _apply_rotary_pos_emb(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -163,6 +171,7 @@ def _apply_rotary_pos_emb(
 
 
 # 将 [B,Hkv,S,D] 按组扩展到 Hq 个头；n_rep=1 直接返回，供无 mask 的 SDPA fallback 使用。
+# DFlashAttention 无 BlockMask 的 SDPA fallback 调用；head 复制关系是每个 KV 头连续重复 n_rep 次，保持 GQA 分组顺序。
 def _repeat_kv(hidden_states: torch.Tensor, n_rep: int) -> torch.Tensor:
     if n_rep == 1:
         return hidden_states
@@ -186,6 +195,7 @@ class DFlashAttention(nn.Module):
     """
 
     # 构造共享的 K/V 投影、draft 专用 Q 投影和输出投影，以及逐头 Q/K RMSNorm 与 RoPE。
+    # DFlashDecoderLayer 通过 attention_class 构建；Q/K 有每头 norm，V 无 norm，输出投影按 heads*head_dim 还原 residual 宽度。
     def __init__(self, config: PretrainedConfig):
         super().__init__()
         self.hidden_size = config.hidden_size
@@ -214,6 +224,7 @@ class DFlashAttention(nn.Module):
 
     # Q 只取 draft，K/V 由 context 和 draft 使用同一投影后按序列拼接；K 归一化后再旋转。
     # Q 使用 draft 原始坐标，K 使用 context+draft 坐标；有 BlockMask 时走 Flex GQA，缺失时是无掩码双向 SDPA。
+    # decoder 将归一化后的 draft 和已融合 context 传入；只返回 draft 行 [B,N*K,H]，不会把上下文行也更新后返回。
     def forward(
         self,
         draft_hidden: torch.Tensor,
@@ -316,6 +327,7 @@ class DFlashAttention(nn.Module):
 
 class DFlashMLP(nn.Module):
     # 分配 H→I 的 gate/up 和 I→H 的 down，无偏置，FFN 中间宽度与注意力头宽度独立。
+    # DFlashDecoderLayer 构造一次并跨批复用；三层无 bias 投影以 intermediate_size 暂时扩宽，不改变输出 residual 尺寸。
     def __init__(self, config: PretrainedConfig):
         super().__init__()
         self.hidden_size = config.hidden_size
@@ -325,6 +337,7 @@ class DFlashMLP(nn.Module):
         self.down_proj = nn.Linear(self.intermediate_size, self.hidden_size, bias=False)
 
     # 执行 SwiGLU：down(silu(gate(x))*up(x))，逐 token 变换而不混合序列位置。
+    # DFlashDecoderLayer 与 DFlash2DecoderLayer 的 MLP 子层调用；返回与输入相同前导维，残差相加在调用方完成。
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
 
@@ -336,6 +349,7 @@ class DFlashDecoderLayer(nn.Module):
     attention_class = DFlashAttention
 
     # 创建可替换的 attention_class 与 MLP，并在两个残差子层前各配置 RMSNorm。
+    # DFlashDraftModel 根据 decoder_layer_class 构造层列表；K3 子类替换 attention_class，继承相同 norm/MLP 残差结构。
     def __init__(self, config: PretrainedConfig):
         super().__init__()
         self.self_attn = self.attention_class(config)
@@ -344,6 +358,7 @@ class DFlashDecoderLayer(nn.Module):
         self.post_attention_layernorm = DFlashRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
     # 对 draft 做 pre-norm attention+残差，再做 pre-norm MLP+残差；context 保持外部融合后的特征。
+    # DFlashDraftModel 逐层传入同一 context_feature；context 不经过本层 residual 更新，仅 draft_hidden 传向下一层。
     def forward(
         self,
         draft_hidden: torch.Tensor,
@@ -376,6 +391,7 @@ class DFlashDecoderLayer(nn.Module):
 
 # 在教师第 1 层到倒数第 3 层间等距取样；只取一层时选中层。
 # 例如教师 36 层、取 5 路得到 [1,9,17,25,33]；参数 num_target_layers 表示捕获数量而非教师总深度。
+# DFlashDraftModel 与 DFlash2Config 在未显式选层时调用；返回的是教师 block 索引，调用方捕获顺序决定 context_proj 的拼接顺序。
 def build_target_layer_ids(num_target_layers: int, num_hidden_layers: int) -> List[int]:
     """Compute uniformly spaced layer IDs from the target model.
 
@@ -419,6 +435,7 @@ class DFlashDraftModel(PreTrainedModel):
 
     # 创建 K*H_target→H 的上下文投影、可选逐路 norm、N 个 decoder 及 final norm。
     # embedding 先分配参数，加载教师权重和冻结是独立步骤，不由构造函数自动完成。
+    # DFlashTrainer/AutoEagle3DraftModel 构造参数骨干，wrapper 另管采样和 loss；这里不创建教师 LM head，输出仍是隐藏态。
     def __init__(self, config: PretrainedConfig):
         super().__init__(config)
         self.config = config
@@ -465,6 +482,7 @@ class DFlashDraftModel(PreTrainedModel):
         self.final_norm = DFlashRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
     # 可先分别归一化每一路 [B,S,H_target]，沿最后维拼接、转投影 dtype，再做 context_proj+context_norm。
+    # DFlashModel._draft_backbone 在采样前调用；输入列表须已经按 target_layer_ids 选好，本函数并不按这些编号从全层列表再次索引。
     def extract_context_feature(self, all_hidden_states: List[torch.Tensor]) -> torch.Tensor:
         """Extract and project context features from target hidden states.
 
@@ -487,6 +505,7 @@ class DFlashDraftModel(PreTrainedModel):
 
     # 使用外部 noise_embedding 或查表，逐层应用对应 BlockMask，最后返回 final_norm(draft_hidden)。
     # 注意下面历史 docstring 的 pre-norm 描述与实际 return 不同：调用方拿到的是 post-norm 状态。
+    # _draft_backbone 传入 noise_embedding 与逐层 mask；继承此流程的 K3/DSpark 只替换组件，最终统一输出 final_norm 后特征。
     def forward(
         self,
         draft_input_ids: Optional[torch.Tensor],
@@ -535,11 +554,13 @@ class DFlashDraftModel(PreTrainedModel):
         return self.final_norm(draft_hidden)
 
     # 关闭共享词嵌入参数梯度；其余上下文融合和 decoder 参数保持可训练。
+    # DFlashTrainer 加载教师 embedding 后冻结；权重仍在 state_dict 中，服务导出是否省略由独立导出函数决定。
     def freeze_embedding(self) -> None:
         self.embed_tokens.weight.requires_grad = False
 
     # 从本地索引分片/单文件读取指定 embedding；远程路径先下载到缓存再递归走本地逻辑。
     # copy_ 保持模型参数身份，便于后续分片包装器和优化器引用同一对象。
+    # DFlashTrainer 初始化调用；直接 copy_ 保留 Parameter 对象，多个 index 文件时只取第一项，不能套用 Eagle3 单张量读取器的歧义拒绝规则。
     @torch.no_grad()
     def load_embedding(
         self, model_path: str, embedding_key: str = "model.embed_tokens.weight"

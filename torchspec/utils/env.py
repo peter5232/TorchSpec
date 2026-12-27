@@ -49,6 +49,8 @@ _RAY_NOSET_VISIBLE_DEVICES_KEYS = [
 
 # 合并默认环境、禁止 Ray 重写设备可见性的标志和当前进程白名单，显式环境值最后覆盖默认值。
 # 返回字典供 runtime_env 使用；本函数本身不修改当前 os.environ。
+# 推理factory和训练Ray actor创建时把字典放入runtime_env.env_vars；启动后修改driver环境不会自动同步到已存在actor。
+# 例如进程显式VLLM_USE_V2_MODEL_RUNNER=0会覆盖默认1；只有白名单键能覆盖，任意TORCHSPEC前缀并不会自动转发。
 def get_torchspec_env_vars() -> dict[str, str]:
     """Return common environment variables for all Ray actors.
 

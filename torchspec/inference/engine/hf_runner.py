@@ -68,6 +68,8 @@ class HFRunner:
                            If provided, uses this store directly.
                            If None and config.mooncake_config is set, initializes store during setup().
         """
+        # HFEngine.init 通过 from_pretrained 构造这里；注入 store 与配置里待创建 store 是两种来源，
+        # 但 shutdown 统一关闭当前引用，调用方需避免多个 runner 共享同一客户端后分别关闭。
         self.config = config
         self.mooncake_store = mooncake_store
         self.target_model: Optional[HFTargetModel] = None
@@ -86,6 +88,8 @@ class HFRunner:
         Returns:
             Initialized EagleMooncakeStore instance.
         """
+        # setup 使用当前 CUDA 设备而非配置中的远端 rank；先完成 setup 才赋给 self，
+        # 若 setup 抛错，runner 还没接管这个局部 store 的引用。
         if mooncake_config is None:
             mooncake_config = self.config.mooncake_config
 
@@ -133,6 +137,8 @@ class HFRunner:
         Returns:
             Initialized HFRunner instance.
         """
+        # HFEngine 将远程配置收口到此处；torch_dtype=None 与未识别的 dtype 都保留初值 BF16，
+        # 不是自动沿用模型文件 dtype。额外 kwargs 当前仅被签名接收，不影响加载。
         dtype_str = "bfloat16"
         if torch_dtype == torch.float16:
             dtype_str = "float16"
@@ -155,11 +161,15 @@ class HFRunner:
     # 替换后续样本使用的存储实例；此方法本身不初始化或关闭被替换的客户端。
     def set_mooncake_store(self, mooncake_store) -> None:
         """Set or update the mooncake store for tensor storage."""
+        # 此注入入口不调用 flush；替换前的在途写入仍由原 store 管理，
+        # 调用方应保存旧引用并完成其收尾，不能期望赋值自动转移后台 Future。
         self.mooncake_store = mooncake_store
 
     # 通过初始化标志避免重复加载；先准备模型，再按配置补建存储，最后宣告就绪。
     def setup(self) -> None:
         """Initialize target model and mooncake store."""
+        # from_pretrained、generate 首次调用及 __enter__ 都经过这个入口；
+        # 只有模型和可选存储都成功才置位，所以模型已加载但存储失败时下一次 setup 会重新进模型加载。
         if self._initialized:
             return
 
@@ -170,12 +180,16 @@ class HFRunner:
     # 只有配置了 Mooncake 且没有外部提供 store 时才建立连接，保留调用方注入的实例。
     def _init_mooncake_store_if_configured(self) -> None:
         """Initialize mooncake store if config is provided but store doesn't exist."""
+        # setup 调用此函数时目标模型已准备好；没有 Mooncake 配置是明确的本地张量返回路径，
+        # 不在这里强制启动 master 或补造默认连接。
         if self.mooncake_store is None and self.config.mooncake_config is not None:
             self.init_mooncake_store()
 
     # 已初始化分布式时使用进程组 rank，否则读取 LOCAL_RANK，最后退到单进程 rank 0。
     def _get_tp_rank(self) -> int:
         """Get tensor parallel rank from distributed context or environment."""
+        # 这里 dist.get_rank() 未传 group，取的是默认进程组 rank，不保证等于某个 TP 子组的 rank；
+        # 当前主要用于存储初始化/关闭日志，不能据函数名推断它已建立 TP 并行。
         if dist.is_initialized():
             return dist.get_rank()
         local_rank = os.environ.get("LOCAL_RANK")
@@ -186,11 +200,15 @@ class HFRunner:
     # 按本类 rank 解析规则判断是否为通信主 rank；这不是额外建立的并行进程组。
     def _is_main_rank(self) -> bool:
         """Check if this is the main rank (rank 0) for communication."""
+        # 这是对 _get_tp_rank 的布尔封装；当前 generate/put 并未以此过滤非零 rank，
+        # 因此不要把本辅助函数的存在当作只由主 rank 发布样本的实现依据。
         return self._get_tp_rank() == 0
 
     # 将配置中的精度字符串转成 torch.dtype，加载 HFTargetModel 并设置辅助层捕获点。
     def _setup_target_model(self) -> None:
         """Initialize HFTargetModel."""
+        # setup 唯一在这里创建 HFTargetModel；from_pretrained 的 max_seq_length 和
+        # trust_remote_code 没有在这次调用透传，数据长度和加载信任策略须以目标模型实际实现为准。
         dtype_map = {
             "bfloat16": torch.bfloat16,
             "float16": torch.float16,
@@ -209,6 +227,8 @@ class HFRunner:
     # 同时更新配置和已加载目标模型，让后续前向使用同一组捕获层。
     def set_aux_hidden_states_layers(self, layers: Optional[list[int]]) -> None:
         """Update the auxiliary hidden states layers to capture."""
+        # 未 setup 时只保存配置，已 setup 时重新配置目标模型 hook；
+        # 不是从已生成的 hidden 张量里重新切列，后续前向结果才采用新层集合。
         self.config.aux_hidden_states_layers = layers
         if self.target_model is not None:
             self.target_model.set_aux_hidden_states_layers(layers)
@@ -234,6 +254,8 @@ class HFRunner:
             Otherwise:
                 List of dicts with "tensors" key containing tensor data.
         """
+        # InferenceManager 经 HFEngine 到此处；_run_inference 先返回所有样本结果，随后才逐个 put，
+        # 因此批内 GPU 输出会同时存活一段时间，并不是前向一条立即释放一条的流式流水线。
         assert input_ids_list is not None, "input_ids_list must not be None"
         assert packed_loss_mask_list is not None, "packed_loss_mask_list must not be None"
 
@@ -296,6 +318,8 @@ class HFRunner:
         Returns:
             List of dicts, one per sample, each containing tensors at original length.
         """
+        # 返回列表保持输入顺序且不截断；本入口不会根据 packed_loss_mask 跳过 teacher 计算，
+        # mask 只限制后续训练 loss，而每个已知 token 的上下文仍需参与因果前向。
         input_ids = [ids.unsqueeze(0) if ids.dim() == 1 else ids for ids in input_ids]
 
         results = []
@@ -329,6 +353,8 @@ class HFRunner:
         """Clean up resources including mooncake store."""
         # 即使 store 是构造时注入的现有实例，也会在这里 close；没有“借用不拥有”的独立分支。
         # 释放本地连接并不遍历删除之前写出的 UUID 对象，样本回收属于消费端生命周期。
+        # 释放模型引用不会主动销毁进程组，也不调用 torch.cuda.empty_cache；
+        # 已经返回给本地调用方的张量仍可持有独立存储，shutdown 不会撤销它们。
         if self.mooncake_store is not None and hasattr(self.mooncake_store, "close"):
             self.mooncake_store.close()
             tp_rank = self._get_tp_rank()
@@ -343,11 +369,14 @@ class HFRunner:
     # 进入上下文时确保模型和存储已准备好，并返回当前 runner。
     def __enter__(self):
         """Context manager entry."""
+        # with HFRunner(...) as runner 的绑定值就是 self；setup 的异常会在进入 with 体之前传播，
+        # Python 此时不会调用本对象的 __exit__。
         self.setup()
         return self
 
     # 离开上下文总是回收资源；返回 False 表示不吞掉上下文中的原始异常。
     def __exit__(self, exc_type, exc_val, exc_tb):
         """Context manager exit."""
+        # 调用 shutdown 若自己抛错会覆盖 with 体的异常传播；只有正常返回 False 才明确不吞原异常。
         self.shutdown()
         return False

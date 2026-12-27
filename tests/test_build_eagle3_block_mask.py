@@ -49,6 +49,7 @@ SHAPES = [(256, 256), (256, 768), (256, 1280), (1024, 4096)]
 class TestBuildEagle3BlockMask(unittest.TestCase):
     """Analytical builder must produce a mask equivalent to create_block_mask."""
 
+    # 单轮与多轮对齐形状分别物化参考/解析对象的元素谓词；证明可见关系相同，稀疏索引是否匹配另由forward和块集合测试覆盖。
     def test_dense_mask_matches_reference(self):
         for Q, KV in SHAPES:
             with self.subTest(Q=Q, KV=KV):
@@ -76,6 +77,7 @@ class TestBuildEagle3BlockMask(unittest.TestCase):
         torch.manual_seed(42)
         B, H, D, Q, KV = 1, 4, 64, 256, 768
 
+        # 对传入BlockMask运行真实Flex并求输出和梯度；外层重设同seed保证两次Q/K/V相同，差别只来自mask构造方法。
         def grads(mask):
             q = torch.randn(B, H, Q, D, device=DEVICE, dtype=torch.float32, requires_grad=True)
             k = torch.randn(B, H, KV, D, device=DEVICE, dtype=torch.float32, requires_grad=True)
@@ -113,6 +115,7 @@ class TestBuildEagle3BlockMask(unittest.TestCase):
         mem_mb = (torch.cuda.max_memory_allocated() - before) / 1024**2
         self.assertLess(mem_mb, 10.0, f"used {mem_mb:.1f} MB")
 
+    # 100/300破坏块对齐，256/384则块对齐但不是完整轮；分别保护解析公式的两项独立前提。
     def test_assertions_on_invalid_shapes(self):
         # not divisible by BLOCK_SIZE
         with self.assertRaises(AssertionError):
@@ -215,6 +218,7 @@ class TestBuildEagle3BlockMask(unittest.TestCase):
 class TestEagle3BlockMaskDispatcher(unittest.TestCase):
     """Dispatcher picks analytical when shapes align, otherwise falls back."""
 
+    # 256长度的单/三轮缓存经公共入口和解析入口各建一次；比较四类索引保证对齐场景使用相同几何结果。
     def test_analytical_path_when_aligned(self):
         for Q, KV in [(256, 256), (256, 768)]:
             with self.subTest(Q=Q, KV=KV):
@@ -225,6 +229,7 @@ class TestEagle3BlockMaskDispatcher(unittest.TestCase):
                 self.assertTrue(torch.equal(disp.full_kv_indices, ana.full_kv_indices))
                 self.assertTrue(torch.equal(disp.full_q_indices, ana.full_q_indices))
 
+    # Q512/KV2048配256×128矩形tile，检查公共入口保留元组方向且索引等于解析参考，防止把Q/KV块宽颠倒。
     def test_dispatcher_with_non_square_block_size(self):
         """Tuple BLOCK_SIZE (e.g. FA4 Blackwell 256x128) routes through analytical path."""
         Q, KV, BS = 512, 2048, (256, 128)
@@ -234,6 +239,7 @@ class TestEagle3BlockMaskDispatcher(unittest.TestCase):
         self.assertTrue(torch.equal(disp.kv_indices, ana.kv_indices))
         self.assertTrue(torch.equal(disp.full_kv_indices, ana.full_kv_indices))
 
+    # 64/64落在小单块，256/384为不完整轮；两种fallback都应保持 canonical causal+suffix 的逐元素结果。
     def test_fallback_path_matches_reference_mask_mod(self):
         """Fallback shapes (Q<BLOCK_SIZE, or KV%Q!=0) must produce the canonical mask."""
         for Q, KV in [(64, 64), (256, 384)]:
@@ -242,6 +248,7 @@ class TestEagle3BlockMaskDispatcher(unittest.TestCase):
                 expected = dense_from_mod(Q, KV, generate_eagle3_mask(Q, KV))
                 self.assertTrue(torch.equal(dense_from_mod(Q, KV, bm), expected))
 
+    # 同一组BF16 Q/K/V分别用公共缓存入口和通用builder跑Flex；数值比较检验dispatcher产物可被真实kernel正确消费。
     def test_dispatcher_forward_matches_reference(self):
         torch.manual_seed(0)
         B, H, D = 1, 4, 64
@@ -261,6 +268,7 @@ class TestEagle3BlockMaskDispatcher(unittest.TestCase):
 class TestCompiledTensorBuilder(unittest.TestCase):
     """build_eagle3_block_mask routes through torch.compile -- verify behaviour."""
 
+    # 直接调用纯tensor函数作eager参考，外层生产builder走编译包装；八项逐值核对覆盖前/反向及FULL/PARTIAL元数据。
     def test_compiled_output_matches_eager(self):
         for Q, KV in [(256, 256), (256, 768), (1024, 4096)]:
             with self.subTest(Q=Q, KV=KV):

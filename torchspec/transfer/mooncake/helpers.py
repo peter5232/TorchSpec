@@ -27,6 +27,8 @@ from torchspec.utils.logging import logger
 # 以 1024 为进位格式化字节数，负值保留原始 B 表示；只影响日志展示，不参与内存分配。
 def _format_bytes(size: int) -> str:
     """Format bytes in a human-readable form."""
+    # Eagle store 的同步写失败信息用此函数展示配置；例如 1536 显示 1.5KB，
+    # 舍入只用于人读，不应把格式化结果转回来参与 offset 或网络长度计算。
     if size < 0:
         return f"{size}B"
     units = ["B", "KB", "MB", "GB", "TB"]
@@ -57,6 +59,8 @@ def calculate_eagle3_buffer_size(
 
     Note: target/logits are computed locally, not transferred.
     """
+    # MooncakeConfig 用同一公式估算 host/gpu buffer；batch_size 表示同时打包的样本量，
+    # 并非 host pool 块数。增加 pool_size 会额外成倍占用 pinned 内存，不包含在本返回值。
     bfloat16_size = 2
     int64_size = 8
 

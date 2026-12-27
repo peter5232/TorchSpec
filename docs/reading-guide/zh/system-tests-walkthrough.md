@@ -91,3 +91,16 @@ vLLM 单元测试则检查请求保持身份、文本路径返回 token IDs、�
 micro batch 若为 0，派发可能不产生训练样本，后续 rank 卡住时看到的却是 collective 超时。因此配置测试匹配前置 `ValueError` 的字段名，不复现真实挂起。梯度累积步数、学习率、最大梯度范数与推理 batch 也分别校验 0 和负数输入。另一组真实写读临时 YAML，检查 CLI 覆盖的是最终要保存的配置，Hub 数据集 ID 不被当作本地路径，显式选择保存时才写快照。环境测试只读 Ray actor 的环境字典，检查缺省启用 vLLM V2 与显式关闭值的转发。 [配置校验](../../../tests/test_training_config_validation.py) · [配置快照](../../../tests/test_save_config.py) · [环境转发](../../../tests/test_env.py)
 
 测试包的 [初始化](../../../tests/__init__.py) 没有运行准备逻辑。小张量测试共享的 [norm_tensor](../../../tests/utils.py) 按设备、dtype 和 shape 构造可求导的截断正态随机张量，调用方可以另设种子。各类 CUDA、tokenizer、Ray 和原生客户端依赖决定了怎样运行这些文件，实际执行记录见 [验证](verification.md)。
+
+
+## 逐函数复核补充：现有测试与实现边界
+
+根目录 [conftest.py](../../../conftest.py) 只有在导入 torch 抛出 ImportError 时才安装重依赖替身。它并非逐个探测所有依赖；代理属性返回 MagicMock，不提供真实 Tensor 语义。原生库加载失败或进程 abort 也不会被这个 ImportError 分支兜底，因此不能把“能收集测试”当作真实数值验证。
+
+本轮对照还发现几处既有协议偏差，已在测试和源码就近说明，未改执行逻辑：
+
+- vLLM connector 的 PP=1 也返回逐层 manifest，而 PP 等价脚本仍有 PP=1 不带 manifest 的断言。另一个 vLLM 集成测试直接按总 key 读取，未消费当前逐层协议；需先核对读取路径，不能仅凭测试名称认为已覆盖当前实现。
+- SGL 工厂部分替身未提供当前初始化流程预分配端口需要的返回值。这是 fixture 与实现的衔接问题，不是已经运行并证明多节点端口管理失败。
+- OfflineSavingActor 按逐层 manifest 的存在拒绝输入；当前 vLLM PP=1 也产生该 manifest，所以错误信息建议的 pp_size=1 并不足以绕过此限制。
+
+这些结论来自源码和测试的静态对照；本轮没有运行真实引擎、Mooncake 服务或模型权重。

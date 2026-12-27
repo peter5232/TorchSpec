@@ -17,6 +17,7 @@ from torchspec.inference.engine.mooncake_hidden_states_connector import (
 class TestSlotMappingFromBlockIds:
     # 页号 5、页长 4，起点为 20；逐元素比较 int64 索引，保护页号乘页宽的换算。
     def test_single_block(self):
+        # 逻辑第 0 个 token 不在 cache 起点：页 5、页宽 4 对应物理槽 20，后续抽取据此索引。
         result = _slot_mapping_from_block_ids(
             block_ids=[5],
             page_size=4,
@@ -28,6 +29,7 @@ class TestSlotMappingFromBlockIds:
 
     # 页 2 与页 7 在物理上隔开，逻辑序列却连续。期望 [6, 7, 8, 21, 22, 23] 抓住把第二页误当作相邻页的错误。
     def test_multiple_blocks(self):
+        # 输出顺序沿请求的 block_ids，而不是将物理页排序；第二页 7 从槽 21 接续逻辑 token 3。
         result = _slot_mapping_from_block_ids(
             block_ids=[2, 7],
             page_size=3,
@@ -39,6 +41,7 @@ class TestSlotMappingFromBlockIds:
 
     # 需要 5 个 token 但预留了 8 个 slot，结果只取前 5，避免把最后页的未使用位置当成真实 token。
     def test_partial_last_block(self):
+        # 请求长度 5 只消费第二页的首槽；页容量 8 不等于可发布 token 数 5。
         result = _slot_mapping_from_block_ids(
             block_ids=[0, 1],
             page_size=4,
@@ -50,6 +53,7 @@ class TestSlotMappingFromBlockIds:
 
     # 页号 10 在 3 前，期望索引先大后小。按页号排序会打乱原序列。
     def test_non_contiguous_blocks(self):
+        # 页 10 后接页 3 是合法逻辑顺序，槽号可以从 21 降到 6；禁止按槽地址排序。
         result = _slot_mapping_from_block_ids(
             block_ids=[10, 3],
             page_size=2,
@@ -61,6 +65,7 @@ class TestSlotMappingFromBlockIds:
 
     @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
     def test_gpu_device(self):
+        # 只有这一例要求 CUDA；它检查映射结果驻留设备，不检验 cache 注册或 GPU Direct 传输。
         result = _slot_mapping_from_block_ids(
             block_ids=[1, 2],
             page_size=3,
@@ -75,6 +80,7 @@ class TestSlotMappingFromBlockIds:
     def test_chunked_prefill_partial_skip(self):
         """With fewer blocks than needed, num_slots < num_tokens — the
         chunked prefill guard in save_kv_layer should skip this request."""
+        # 这里只比较可覆盖槽数与总 token 数，没有调用发布函数；当前 _pending_save_tensors 对覆盖不足会报错，不能从本例推出会静默跳过。
         block_ids = [0, 1]
         page_size = 16
         num_tokens = 200
@@ -148,6 +154,7 @@ class TestExtractFromKvCache:
 
     def test_with_block_ids_mapping(self):
         """End-to-end: block_ids -> slot_mapping -> extract."""
+        # 组合实际映射与实际高级索引：页宽 4、页序 [3,7] 的第 5 个 token 来自物理页 7 的页内位置 0。
         num_pages, page_size, num_heads, head_size = 10, 4, 2, 8
         kv_cache = torch.randn(num_pages, num_heads, page_size, head_size)
 

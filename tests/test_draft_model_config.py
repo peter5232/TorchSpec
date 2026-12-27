@@ -33,6 +33,7 @@ def test_generate_draft_model_config_preserves_rope_fields(monkeypatch):
     target_config = SimpleNamespace(text_config=text_config)
 
     class DummyTokenizer:
+        # 模拟 tokenizer 的32000词长度以满足配置生成入口；只替代外部 tokenizer I/O，RoPE 字段处理仍运行生产逻辑。
         def __len__(self):
             return 32000
 
@@ -73,6 +74,7 @@ def test_generate_draft_model_config_copies_rope_scaling(monkeypatch):
     target_config = SimpleNamespace(text_config=text_config)
 
     class DummyTokenizer:
+        # 返回与目标配置相同词表大小，排除扩词表差异；此测试的唯一扰动是生成后修改原 rope 字典。
         def __len__(self):
             return 32000
 
@@ -113,6 +115,7 @@ def test_generate_draft_model_config_fills_yarn_defaults(monkeypatch):
     target_config = SimpleNamespace(text_config=text_config)
 
     class DummyTokenizer:
+        # 给生成器稳定词表长度，使断言聚焦缺省 YaRN 参数补齐；不执行真实分词。
         def __len__(self):
             return 32000
 

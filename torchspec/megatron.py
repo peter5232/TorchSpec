@@ -42,6 +42,8 @@ if TYPE_CHECKING:
 
 
 # 严格比较当前 Megatron-Core 版本与 expected，不匹配即报错，避免依赖内部接口版本漂移。
+# Qwen3.5 MTP 构建依赖模块时调用；精确匹配版本是为了固定 Megatron 内部层/分组协议。
+# 这只是读取并比较版本，不安装依赖、不检查 GPU 型号，也不保证当前 distributed 已初始化。
 def require_megatron_version(expected: str) -> None:
     from megatron.core.package_info import __version__
 
@@ -51,6 +53,8 @@ def require_megatron_version(expected: str) -> None:
 
 # 要求 torch.distributed 已初始化且 EP 整除 world，固定 TP=PP=1 建立 Megatron 组和 CUDA RNG。
 # 已有组时核对 EP 大小；最终验证 dense DP 大小等于 EP×expert-DP，这是后续梯度除数的前提。
+# 提供给采用 Megatron EP 的训练集成调用；前置条件是所有 rank 已建立 torch.distributed 默认组。
+# expert_parallel_size 应为正值；当前表达式没有单独拦截零值，零会在求模处报错。
 def initialize_model_parallel(
     *, expert_parallel_size: int, seed: int = 1234
 ) -> "ProcessGroupCollection":
@@ -98,12 +102,16 @@ def initialize_model_parallel(
 # 以 Megatron 的 allreduce=False 标记判断专家分片；没有该标记的参数视为复制参数。
 # 分类依据是参数所有权，不是名字中是否有 expert：shared expert/router 等复制参数仍走 dp。
 # 这个函数不切分权重；普通 Eagle4MoE 的打包专家也不会仅因名称而自动获得 EP 分片语义。
+# synchronize_gradients 与 clip_grad_norm_ 共用分类规则，保证同步范围与范数计数使用同一参数所有权。
+# 判断是 is False 而非一般假值测试，普通 Parameter 缺此标记时按复制参数处理。
 def is_expert_parameter(parameter: torch.nn.Parameter) -> bool:
     return getattr(parameter, "allreduce", True) is False
 
 
 # dense 参数在 dense DP 组 SUM，专家参数仅在 expert-DP 副本组 SUM，二者都除 dense DP 大小。
 # EP 内输入 batch 相同且 token 已路由给专家，不能再把专家梯度按另一套分母重复平均。
+# 由集成训练流程在 backward 后、裁剪和更新前使用；不做 zero_grad，也不包含 optimizer.step。
+# 归约是逐参数原地操作，rank 必须以相同顺序到达对应 collective；某个 rank 独自调用会等待其他参与者。
 def synchronize_gradients(module: torch.nn.Module, groups: "ProcessGroupCollection") -> None:
     """Average gradients across data-parallel replicas, following Megatron DDP.
 
@@ -132,6 +140,8 @@ def synchronize_gradients(module: torch.nn.Module, groups: "ProcessGroupCollecti
 
 # 分别统计复制参数和专家参数平方和，仅专家部分跨 EP 求和，使每个专家分片被计一次。
 # 返回裁剪前 L2 norm，并用 min(max_norm/(norm+eps),1) 原地缩放所有梯度；调用需至少存在一个梯度。
+# 在同步后的梯度上做一次全模型尺度裁剪，返回未裁剪 norm 供日志记录；不是逐参数分别裁剪。
+# 空梯度列表会在 grads[0] 失败，NaN/Inf 也未在这里特殊修复；调用者应确保反向确实产出有效梯度。
 def clip_grad_norm_(
     module: torch.nn.Module, max_norm: float, groups: "ProcessGroupCollection"
 ) -> torch.Tensor:

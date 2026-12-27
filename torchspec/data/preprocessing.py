@@ -74,6 +74,8 @@ def _normalize_conversation(conversation: Conversation) -> Conversation:
     Handles ShareGPT format (from/value) and converts to standard format (role/content).
     Extended fields such as tool_calls, name, and tool_call_id are preserved.
     """
+    # dataset pass1和preprocess_conversations均调用；标准消息返回原对象，
+    # 因此紧随其后的flatten_multimodal_content会改动原消息content，并非只改一个隔离副本。
     if not conversation:
         return conversation
 
@@ -149,6 +151,8 @@ def preprocess_conversations(
             - formatted_text: List of formatted text strings (only if return_formatted_text=True).
     """
 
+    # dataset._tokenize_single调用时只传一条消息列表；旧build_eagle3_dataset则整批传入。
+    # 过滤发生在追加全部结果列之前，确保input_ids、mask、formatted_text等列表始终同序等长。
     if use_packed_loss_mask:
         results = {"input_ids": [], "packed_loss_mask": []}
     else:
@@ -249,6 +253,8 @@ def build_eagle3_dataset(
     Returns:
         The processed HF dataset.
     """
+    # 旧HF Dataset.map允许每批过滤后条数变化，因此remove_columns去掉原列，
+    # 否则原列仍有原批次行数，会与新的input_ids/mask列长度不匹配。
     if chat_template is None:
         raise ValueError("chat_template must be provided for all dataset types")
 
@@ -264,6 +270,8 @@ def build_eagle3_dataset(
 
     # 按是否已经格式化选择 text 或 conversations 列；额外列转成逐样本 kwargs 传给预处理。
     def preprocess_function(examples):
+        # 闭包按is_preformatted选择已渲染text或conversations；原始路径pop掉id，
+        # 其余列按逐样本列表传给preprocess_conversations，不把样本ID当作聊天模板选项。
         if is_preformatted:
             if "text" not in examples:
                 raise ValueError(
@@ -333,6 +341,8 @@ def build_eagle3_dataset(
 # modified from https://github.com/NickL77/BaldEagle/blob/master/train/modules/data/data.py
 # 递归收集给定后缀文件，默认 .ckpt；当前不排序，调用者不能依赖文件系统遍历顺序复现实验。
 def list_local_files(path, suffixes=None):
+    # build_offline_eagle3_dataset调用；这里先收集所有文件路径再按后缀过滤，
+    # 不会检查文件内容或判断其是否真符合旧checkpoint格式。
     if suffixes is None:
         suffixes = [".ckpt"]
     datapaths = []
@@ -348,6 +358,8 @@ def list_local_files(path, suffixes=None):
 class OfflineEagle3Dataset(torch.utils.data.Dataset):
     # 保存文件列表、可选样本变换和最大序列长度；构造时不一次加载所有特征。
     def __init__(self, datapath, transform=None, max_len=2048):
+        # datapath是路径列表而非根目录；本对象直接保留该列表引用，
+        # 外部若原地增删它，__len__和后续索引结果也随之改变。
         self.datapaths = datapath
         self.transform = transform
         self._epoch = 0
@@ -357,6 +369,8 @@ class OfflineEagle3Dataset(torch.utils.data.Dataset):
     # 末位 loss_mask 置零，因为移位后的末尾是补零项而没有真实未来目标；该逻辑属于旧格式约定。
     @staticmethod
     def process_data(data, max_len, transform=None):
+        # 这是旧ckpt协议，data.hidden_states用作target而aux_hidden_states用作训练hidden；
+        # 新版OfflineDataset原样保存四字段，不能把已左移的新记录再次送这里，否则token目标会重复错移。
         new_data = {}
         # Squeeze due to our data generation script adding a batch dimension
         hidden_states = data["aux_hidden_states"].squeeze(0)[:max_len][None, :]
@@ -379,14 +393,19 @@ class OfflineEagle3Dataset(torch.utils.data.Dataset):
 
     # 返回文件列表长度，每个文件视作一个样本。
     def __len__(self):
+        # 每次查询当前列表长度，坏文件也计入；读取错误时的第0项回退只影响内容，不改变索引空间。
         return len(self.datapaths)
 
     # 按索引 torch.load 旧特征文件；该旧接口使用 weights_only=False。
     def _open_file(self, index):
+        # __getitem__负责异常回退，本函数只负责单次加载；没有map_location，
+        # 文件中保存的设备会影响恢复设备，不能按新版CPU mmap读取器的行为理解它。
         return torch.load(self.datapaths[index], weights_only=False)
 
     # 读样本失败时记录错误并退回第一个文件，再执行形状转换；因此读错不会自动减少数据集长度。
     def __getitem__(self, index):
+        # try只覆盖_open_file，process_data中的字段/形状错误不会回退；
+        # 第0个文件也坏时第二次_open_file的异常直接传播，不会循环重试。
         try:
             data = self._open_file(index)
         except Exception as e:
@@ -396,6 +415,8 @@ class OfflineEagle3Dataset(torch.utils.data.Dataset):
 
     # 只记录 epoch 值；此类本身不会据此自动打乱文件列表。
     def set_epoch(self, epoch):
+        # DataLoader/Sampler可调用此接口，但_epoch未参与__getitem__或process_data；
+        # 实际shuffle仍应由sampler或调用方负责。
         self._epoch = epoch
 
 
@@ -404,6 +425,8 @@ def build_offline_eagle3_dataset(
     hidden_states_path: str,
     max_len: int = 2048,
 ) -> torch.utils.data.Dataset:
+    # 公开的旧兼容入口只扫描默认.ckpt，不会找到新版samples/*.pt；
+    # 新版回放需要OfflineDataset与OfflineReplayEngine，而非这个文件列表构建器。
     return OfflineEagle3Dataset(
         list_local_files(hidden_states_path),
         max_len=max_len,
@@ -417,7 +440,11 @@ def _count_token_frequencies(prompts: list) -> Counter:
 
     # Numba 编译的紧凑计数循环：只在监督位置增加对应 ID 的桶，避免逐 token Python 对象操作。
     @numba.njit(cache=True)
+    # controller.compute_vocab_mapping调用generate_vocab_mapping后进入这里；
+    # 代码先拼接全语料再分配max_token_id+1个桶，要求非空、CPU、合法非负ID及等长mask。
     def _histogram(ids, mask, counts):
+        # ids位置i与mask位置i严格对应，不做next-token移位；
+        # 这里只统计输入语料已经标记的监督token，改变mask偏移会直接改变选出的草稿词表。
         for i in range(len(ids)):
             if mask[i] == 1:
                 counts[ids[i]] += 1
@@ -471,6 +498,8 @@ def generate_vocab_mapping(
     Returns:
         (d2t, t2d) tensor tuple for vocab pruning.
     """
+    # 返回d2t/t2d供训练头裁剪与离线vocab_mapping.pt保存；
+    # 频率只决定选择集合，不决定最终列顺序，列顺序由process_token_dict_to_mappings按目标ID排序。
     token_dict = _count_token_frequencies(prompts)
     print(f"Found {len(token_dict)} unique tokens from {sum(token_dict.values())} total tokens")
 
@@ -503,6 +532,8 @@ def process_token_dict_to_mappings(
             - d2t: A tensor mapping draft token ids to target token ids.
             - t2d: A tensor mapping target token ids to draft token ids.
     """
+    # 此函数会原地给传入Counter补零频项；调用方若复用Counter，后续len已含这些补项。
+    # 例如选中[2,5,9]，draft列1的目标ID为1+d2t[1]=5，target logits则用t2d布尔列选择。
     if len(token_dict) < draft_vocab_size:
         existing_tokens = set(token_dict.keys())
         missing_tokens = set(range(draft_vocab_size)) - existing_tokens

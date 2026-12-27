@@ -64,6 +64,7 @@ from torchspec.training.checkpoint import ModelState  # noqa: E402
 
 
 # 按 DCP 元数据先分配完整 CPU 张量，再用 no_dist 模式读取分片，不需要原训练的多 GPU 拓扑。
+# _load_flat识别.metadata后调用；复用HF导出工具的reader/planner在单进程CPU组装张量，不恢复optimizer或训练步。
 def _load_dcp_flat(model_dir: str) -> dict:
     sd: dict = {}
     dcp.state_dict_loader._load_state_dict(
@@ -76,6 +77,8 @@ def _load_dcp_flat(model_dir: str) -> dict:
 
 
 # 存在的本地路径直接使用，否则视作 Hub 仓库 ID 下载 safetensors 和 JSON；路径拼错也可能触发网络解析。
+# _load_flat首先区分现存本地路径与Hub仓库ID；路径拼错但不存在时也会进入snapshot_download，而非立即报本地文件错误。
+# 仅允许safetensors/json下载，返回缓存目录供下一阶段检测格式，网络副作用发生在这里。
 def _resolve_input(input_path: str) -> str:
     """Return a local path for input_path, downloading it from the Hugging Face Hub
     if it is a repo id rather than an existing local path."""
@@ -88,6 +91,8 @@ def _resolve_input(input_path: str) -> str:
 
 
 # 支持单文件、标准 model.safetensors 和带索引的分片目录；每个唯一 shard 只读一次再合并权重字典。
+# 格式探测按单个显式文件→目录单文件→分片索引排序；相同目录同时存在单文件和index时优先前者。
+# 分片按索引列出的唯一文件全量读取并update字典，并非按weight_map逐键筛选，后片同名键可覆盖先片。
 def _load_safetensors(path: str):
     """Load a single-file or sharded (index.json) safetensors checkpoint. Returns
     (state_dict, source) or None if no safetensors are found at path."""
@@ -113,6 +118,8 @@ def _load_safetensors(path: str):
 
 
 # 依次识别当前/子目录 DCP、tracker 指向的最新迭代、safetensors；返回权重和来源描述供诊断。
+# main把原始来源交给它统一成(raw_state,来源说明)；先DCP，再tracker指向的DCP，最后safetensors，避免调用者处理不同布局。
+# tracker是iteration数字，不代表实际训练进度元数据完整；目标仅作为warm-start权重来源。
 def _load_flat(input_path: str):
     """Return (flat_state_dict, source_description). Accepts a HF Hub repo id, a
     local HF / safetensors dir or file, or a TorchSpec torch-DCP dir."""
@@ -138,6 +145,8 @@ def _load_flat(input_path: str):
 
 # 剥离 draft_model 包装前缀，跳过词表映射，只在别名落到真实模型键时替换名称。
 # 不转置或重排权重数值；名字匹配之后的 shape 兼容性仍由 load_state_dict 检查。
+# main构建目标模型键集合后调用；先去draft_model包装前缀，再按keymap逆向匹配服务键，不修改张量本身。
+# t2d/d2t被跳过，未知键仍保留给main统计ignored；因此转换不能自动继承已裁词表的ID排列。
 def _remap_to_model(raw: dict, model_keys: set) -> dict:
     """Strip any wrapper/draft prefix and remap sglang export names toward the
     target model's keys, applying an alias only when it lands on a real model key
@@ -163,6 +172,9 @@ def _remap_to_model(raw: dict, model_keys: set) -> dict:
 
 
 # 按目标配置实例化 draft，把可匹配权重按指定精度载入；匹配少于一半拒绝输出，再写迭代 1 的 DCP 与 tracker。
+# CLI先建单rank Gloo供DCP保存，依据目标config随机构造模型，再装入匹配权重、审计缺键并写iter_0000001/model与tracker。
+# strict=False允许缺键初始化，但同名shape不符仍会抛错；至少一半键匹配门槛按键数而非参数量计算。
+# 输出仅初始化模型，需continual_training使用；没有optimizer/scheduler/RNG续训状态。destroy只在正常尾部执行。
 def main():
     ap = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
@@ -218,6 +230,8 @@ def main():
     # 只给模型加上 draft_model 子模块层级，使保存键空间与训练侧 ModelState 期望一致。
     class Wrapper(nn.Module):
         # 注册 draft 为真实 nn.Module 子模块，state_dict 因此自动带 draft_model 前缀。
+        # ModelState.state_dict需要draft_model命名空间，薄wrapper把新模型放到同样路径，便于训练checkpoint加载器复用。
+        # 它不执行额外forward，也不复制模型权重；保存时只改变键的外层组织。
         def __init__(self, draft_model):
             super().__init__()
             self.draft_model = draft_model

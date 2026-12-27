@@ -83,6 +83,8 @@ def _sanitize_mooncake_key(key: str) -> str:
     MUST stay in sync with ``_sanitize_mooncake_key`` in
     ``patches/trtllm/<ver>/trtllm.patch``.
     """
+    # generate 对前缀与公开 request_id 拼接后调用；替换是有损的，
+    # 例如 a.b 与 a/b 都成 a_b，本函数负责格式一致性，不能提供任意字符串之间的唯一性。
     sanitized = re.sub(r"[^a-zA-Z0-9_-]", "_", key)
     if sanitized and sanitized[0].isdigit():
         sanitized = "k" + sanitized
@@ -108,6 +110,8 @@ class TrtllmEngine(InferenceEngine, RayActor):
         node_rank: int = 0,
         engine_group: int = 0,
     ):
+        # factory 为 TP=1 与 TP>1 设置不同 GPU 可见性策略；此时仅存基址，
+        # 不要在构造阶段提前导入 tensorrt_llm，否则可能在 MPI 设备映射确定前触发 CUDA 初始化。
         self.args = args
         self.rank = rank
         self.base_gpu_id = base_gpu_id
@@ -133,6 +137,8 @@ class TrtllmEngine(InferenceEngine, RayActor):
         # TRT-LLM manages cross-worker init internally over MPI; dist_init_addr /
         # pre_allocated_port are accepted for interface parity with the other
         # engines but unused for single-node TP.
+        # _hidden_size 与辅助层在 LLM 构造前确定；创建引擎失败时这些字段也可能已有值，
+        # 工厂以 init 的 ObjectRef 结果判断成功，而非轮询形状字段。
         del dist_init_addr, pre_allocated_port
 
         nnodes = getattr(self.args, "trtllm_nnodes", 1)
@@ -210,6 +216,8 @@ class TrtllmEngine(InferenceEngine, RayActor):
         """
         # Always set the flag; the patch only stores when a Mooncake store is
         # actually reachable, so a missing master simply logs and skips.
+        # 无配置时只警告并返回，未清除进程中可能遗留的 MOONCAKE 环境变量；
+        # 本地补丁实际是否连接存储还取决于继承环境，不能将该分支当成强制关闭存储。
         os.environ[_TORCHSPEC_MOONCAKE_ENV] = "1"
 
         if mooncake_config is None:
@@ -249,6 +257,8 @@ class TrtllmEngine(InferenceEngine, RayActor):
         sglang).  The final post-norm state is requested separately via the
         ``-1`` entry added in ``_init_engine``.
         """
+        # 例如 L=8、输入 [-1,1,3,9] 得到 [1,3]；-1 不作为普通辅助层保留，
+        # final post-norm 槽由 _init_engine 统一加入。这里不排序或去重，列表顺序仍来自配置。
         from transformers import AutoConfig
 
         cfg = AutoConfig.from_pretrained(
@@ -275,6 +285,8 @@ class TrtllmEngine(InferenceEngine, RayActor):
         # Imported here (not at module scope) so that importing this module
         # without a CUDA driver -- e.g. on an HF/vLLM/SGLang-only host -- does
         # not trigger tensorrt_llm's libcuda load and break the engine package.
+        # SaveHiddenStates 的输出目录只是必填配置占位；只有已安装 Mooncake 补丁且环境开关有效时，
+        # 实际张量才走远端存储，否则本 actor 重建的键不代表那里一定存在字节。
         from tensorrt_llm import LLM
         from tensorrt_llm.llmapi import KvCacheConfig, SaveHiddenStatesDecodingConfig
 
@@ -362,6 +374,8 @@ class TrtllmEngine(InferenceEngine, RayActor):
 
     # 接受 [S] 或单样本 [1, S] 并返回 [S]；拒绝把真正的多样本矩阵误当一条请求。
     def _normalize_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
+        # generate 随后 .tolist 转成后端请求，squeeze 这里只创建视图；
+        # 输入 [2,S] 表示两条样本，必须由上层拆列表，不能在本函数展平成一条序列。
         if input_ids.dim() == 2 and input_ids.shape[0] == 1:
             return input_ids.squeeze(0)
         if input_ids.dim() == 1:
@@ -386,6 +400,8 @@ class TrtllmEngine(InferenceEngine, RayActor):
         here we reconstruct each key from ``RequestOutput.request_id`` (which
         equals the internal ``py_request_id`` the patch keyed on).
         """
+        # 返回结果仍按输出位置 i 绑定 data_ids[i]，不是按 request_id 反查业务 ID；
+        # mask_map 对重复业务 ID 会覆盖旧项，因此上游样本标识应保持唯一。
         if self._engine is None:
             raise RuntimeError("TrtllmEngine not initialized. Call init() first.")
 
@@ -469,10 +485,13 @@ class TrtllmEngine(InferenceEngine, RayActor):
 
     # 以 LLM 对象存在作为轻量就绪信号，未执行实际推理。
     def health_check(self, timeout: float = 5.0) -> bool:
+        # 检查不带 RPC 或超时等待；失败后的补丁存储状态不可从 _engine 非空推断。
         return self._engine is not None
 
     # 尝试关闭后端；即使抛异常也清空引用、收集 Python 垃圾并释放未使用的 CUDA 缓存。
     def shutdown(self) -> None:
+        # finally 保证本 actor 放弃 LLM 引用；empty_cache 只释放 PyTorch 未使用缓存，
+        # 不是确认 MPI 后代进程全部退出的独立证据。
         if self._engine is not None:
             try:
                 self._engine.shutdown()
@@ -487,6 +506,8 @@ class TrtllmEngine(InferenceEngine, RayActor):
 
     # 报告位置和模型维度，方便检查启动完成与元数据配置。
     def get_status(self) -> dict:
+        # 调用者拿到的是小字典，H 保留关闭前的已知值，
+        # 不以 hidden_size 是否存在表达当前 GPU 资源存活。
         return {
             "rank": self.rank,
             "initialized": self._engine is not None,
@@ -496,6 +517,8 @@ class TrtllmEngine(InferenceEngine, RayActor):
 
     # 先读顶层 hidden_size，再读 text_config；两处都没有时明确报错而不猜测维度。
     def _get_hidden_size_from_engine(self) -> int:
+        # init 在构建 LLM 之前调用，故这里依赖配置文件而非运行时模型结构；
+        # 嵌套 text_config 只在顶层 H 缺失时使用，与 _resolve_aux_layer_ids 总是转 text_config 的顺序不同。
         from transformers import AutoConfig
 
         config = AutoConfig.from_pretrained(
@@ -521,6 +544,8 @@ class TrtllmEngine(InferenceEngine, RayActor):
         ``hidden_states`` and the final post-norm state (``H``) as
         ``last_hidden_states`` — matching the sglang engine's layout.
         """
+        # 例 S=6、K=3、H=8 时 aux=[6,24]、ids=[6]、可选 last=[6,8]；
+        # 这里的 K 是列表长度，_init_engine 则用 set 捕获，重复层配置会造成字节数与声明不一致。
         if self._hidden_size is None:
             raise ValueError(
                 f"TrtllmEngine rank {self.rank}: hidden_size not initialized. Call init() first."
@@ -539,6 +564,8 @@ class TrtllmEngine(InferenceEngine, RayActor):
 
     # 对外声明补丁存储的 BF16 隐状态和 long token，并遵循最后隐状态开关。
     def _get_tensor_dtypes(self) -> dict:
+        # generate 与 shapes 一起返回该字典；_store_last_hidden_states 同时控制字段是否存在，
+        # 即使后端捕获 final 槽也不意味着消费者必须请求 _lhs，最终取决于写入开关。
         dtypes = {
             "hidden_states": HIDDEN_STATES_STORAGE_DTYPE,
             "input_ids": torch.long,

@@ -58,6 +58,7 @@ _tokenizer_cache: dict = {}
 
 # 从注册表枚举同时有 header 和 turn 结束标记的模板。缺少参考模型、tokenizer 加载失败或 parser 输出全零时仍会跳过。
 # 因此参数化覆盖范围取决于本地缓存、授权与外部模型可用性。
+# pytest参数化枚举真实模板注册表，只选择有header和end协议的模板；不保证每个模板都有可下载参考tokenizer。
 def _testable_templates():
     """Templates that support dynamic loss mask (need both header and end token)."""
     for name in TEMPLATE_REGISTRY.get_all_template_names():
@@ -67,6 +68,7 @@ def _testable_templates():
 
 
 # 按模型名缓存实际 tokenizer 以复用下载与配置。此处不是手写分词替身，可能加载仓库的自定义 tokenizer。
+# 从参考模型映射加载真实分词器并按模型缓存；缺模型或下载失败skip，网络/授权会影响实际覆盖。
 def _get_tokenizer(template_name):
     model_path = REFERENCE_MODELS.get(template_name)
     if model_path is None:
@@ -88,6 +90,7 @@ def _get_tokenizer(template_name):
 
 # 完整 header 和去末尾换行的 header 分开编码，把词元数差记为跳过量，模拟生产匹配器。
 # 例如匹配剥去换行的 header 后，跳过模板自带的换行再开始给正文计 loss。
+# 重新实现生产header去尾换行的准备步骤用于交叉对照；skip来自token数差，不是字符串字符数差。
 def _get_header_ids_and_skip(tokenizer, template):
     """Replicate get_assistant_token_ids() logic for the test."""
     full_ids = tokenizer.encode(template.assistant_header, add_special_tokens=False)
@@ -98,6 +101,7 @@ def _get_header_ids_and_skip(tokenizer, template):
     return stripped_ids, end_ids, skip_after
 
 
+# 比较归一化parser mask与动态mask，返回首个偏差或公共前缀后的长度边界，只服务失败诊断。
 def _first_diff(a, b):
     for i, (x, y) in enumerate(zip(a, b)):
         if x != y:
@@ -108,6 +112,7 @@ def _first_diff(a, b):
 
 
 # parser 将模板轮末标记计入原掩码，而动态 token 扫描排除它。统一比较口径后才逐 token 对齐。
+# 复制parser mask再清每段结束符token，统一两种实现的监督口径；不修改原mask列表。
 def _strip_end_tokens_from_mask(mask_list, ids_list, end_ids):
     """Zero out end-of-turn token positions in a mask.
 
@@ -128,6 +133,7 @@ def _strip_end_tokens_from_mask(mask_list, ids_list, end_ids):
     return result
 
 
+# 真实parser格式化/解析与tokenizer编码先核对ID，再与动态扫描逐位比较；监督非空检查防止全0伪通过。
 def _cross_validate(template_name, messages, last_turn_only=False):
     """Core cross-validation: parser ground truth vs dynamic mask."""
     template = TEMPLATE_REGISTRY.get(template_name)
@@ -189,6 +195,7 @@ def _cross_validate(template_name, messages, last_turn_only=False):
 # ── Parametrized tests ───────────────────────────────────────────────
 
 
+# 已知BPE合并问题名单中的模板被显式xfail；当前集合为空，不隐式跳过所有难例。
 def _maybe_xfail(template_name):
     if template_name in _END_TOKEN_BPE_XFAIL:
         pytest.xfail(
@@ -197,6 +204,7 @@ def _maybe_xfail(template_name):
         )
 
 
+# 所有可测试模板跑相同两轮问答，经共享交叉校验检查真实token序列和去end后的监督位置。
 @pytest.mark.parametrize("template_name", list(_testable_templates()))
 def test_multi_turn(template_name):
     """Dynamic mask matches parser on a standard multi-turn conversation."""
@@ -204,6 +212,7 @@ def test_multi_turn(template_name):
     _cross_validate(template_name, MESSAGES_MULTI_TURN)
 
 
+# 相同两轮输入开启末轮模式，要求parser与动态实现都只保留最后答案，网络缺依赖仍可能skip。
 @pytest.mark.parametrize("template_name", list(_testable_templates()))
 def test_multi_turn_last_turn_only(template_name):
     """Dynamic mask matches parser with last_turn_only=True."""
@@ -212,6 +221,7 @@ def test_multi_turn_last_turn_only(template_name):
 
 
 # 正文开头有换行，可能与 header 尾部换行形成不同 BPE 分词，单独覆盖这条边界。
+# 答案以双换行开头，专测header边界的BPE合并；逐token比对比监督总数更能发现一位偏移。
 @pytest.mark.parametrize("template_name", list(_testable_templates()))
 def test_leading_newlines(template_name):
     """Dynamic mask matches parser when content starts with newlines (BPE merge edge case)."""

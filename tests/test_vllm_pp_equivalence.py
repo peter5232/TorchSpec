@@ -72,6 +72,7 @@ def resolve_aux_layer_ids(model_path: str) -> tuple[list[int], int, int]:
     range is ``[0, num_hidden_layers]`` and ``num_hidden_layers`` is the
     pre-``norm`` slot used for ``last_hidden_states``.
     """
+    # 36 层对应 [2,18,33,36]；这是脚本复制的选择规则，不能防止以后与 VllmEngine.init 演进产生偏差。
     cfg = AutoConfig.from_pretrained(model_path, trust_remote_code=True)
     cfg = getattr(cfg, "text_config", cfg)
     num_layers = cfg.num_hidden_layers
@@ -85,6 +86,7 @@ def resolve_aux_layer_ids(model_path: str) -> tuple[list[int], int, int]:
 # 输入槽 0 例外归 stage 0。后面要求至少两个 stage 有捕获任务。
 def describe_ownership(aux_ids: list[int], num_layers: int, pp_size: int) -> dict[int, list[int]]:
     """Map pipeline rank -> aux ids it owns, using vLLM's own partitioning."""
+    # 例如边界 end=46 时槽 46 归前一 stage，槽 47 归后一 stage；边界使用左开右闭是因为槽表示该层执行后的特征。
     from vllm.distributed.utils import get_pp_indices
 
     ownership: dict[int, list[int]] = {}
@@ -101,6 +103,7 @@ def describe_ownership(aux_ids: list[int], num_layers: int, pp_size: int) -> dic
 # 两个实验仅改变 pipeline 段数，其他引擎参数固定，关闭 CUDA graph 和前缀缓存以减少其他路径变化。
 # 打开 extract_hidden_states 模式与真实 connector，GPU 总数随 TP×PP 变化。
 def build_engine(model_path: str, tp_size: int, pp_size: int, aux_ids: list[int], max_len: int):
+    # 保持 TP 固定再改变 PP 会改变总卡数，比较目标是导出张量一致性，不是固定资源下的性能。
     from vllm import LLM
 
     return LLM(
@@ -138,6 +141,7 @@ def build_engine(model_path: str, tp_size: int, pp_size: int, aux_ids: list[int]
 # 复制 CPU 快照避免后续请求复用接收区导致已经保存的张量被覆盖。
 def read_sample(dataset, kv_params: dict) -> dict[str, torch.Tensor]:
     """Reassemble one request through the production consumer path."""
+    # 生产 dataset 根据 manifest 按层读取后拼成 [T,3H] 和 [T,H]；显式 CPU copy 切断与可复用接收缓冲区的共享存储。
     from torchspec.training.data_fetcher import TrainSample
 
     metadata = None
@@ -162,6 +166,7 @@ def read_sample(dataset, kv_params: dict) -> dict[str, torch.Tensor]:
 
 
 def produce(args, aux_ids: list[int]) -> dict[str, dict[str, torch.Tensor]]:
+    # 当前 connector 在 PP=1 也返回 pp_layer_manifest，下面 has_manifest==(pp>1) 的历史断言会拒绝这一合法新协议。
     from vllm import SamplingParams
 
     from torchspec.training.data_fetcher import MooncakeDataset
@@ -226,6 +231,7 @@ def compare(
     rel_l2_tol: float,
     cos_tol: float,
 ) -> bool:
+    # 逐元素完全相等是默认门槛；允许容差时还必须同形状且同时过相对 L2 与余弦，max_abs 仅诊断不作门槛。
     ok = True
     for name in sorted(baseline):
         if name not in candidate:
@@ -269,6 +275,7 @@ def compare(
 
 
 def main() -> None:
+    # compare 阶段仍在分支前读取 AutoConfig；因此只比较本地转储也并非完全无模型配置依赖。
     parser = argparse.ArgumentParser()
     parser.add_argument("--model", default="Qwen/Qwen3-8B")
     parser.add_argument("--tp", type=int, default=1)

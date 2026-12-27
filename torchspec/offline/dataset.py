@@ -38,6 +38,8 @@ class OfflineDataset:
         last_hidden_states_prenorm: bool | None = None,
         overwrite: bool = False,
     ) -> None:
+        # materialize用create写元信息，saving actor及replay engine分别重新打开并建立索引；
+        # 各实例读取的是构造时manifest快照，一个实例append不会自动更新其他实例的内存_rows。
         self.root = Path(root).expanduser().resolve()
         if overwrite and self.root.exists():
             shutil.rmtree(self.root)
@@ -106,19 +108,27 @@ class OfflineDataset:
 
     # 返回指定 split 的列表副本，调用者重排列表不改变内部顺序；行字典仍是浅共享。
     def rows(self, split: str) -> list[dict[str, str]]:
+        # controller构造离线输入和replay engine建立ID映射都用它；
+        # 返回行仍共享字典，修改row.file/data_id可影响原索引，调用者应把它视作只读描述符。
         return list(self._rows[split])
 
     # 生成 split 内 ID 集合，供去重或恢复处理进度。
     def ids(self, split: str) -> set[str]:
+        # 返回集合适合去重，丢弃manifest顺序；当前materialize没有用它跳过已完成的teacher计算，
+        # 实际续写去重发生在append，不能把提供此接口等同于已实现计算断点续跑。
         return {row["data_id"] for row in self._rows[split]}
 
     # 返回清单条数，不扫描张量文件，也不重新校验磁盘内容。
     def count(self, split: str) -> int:
+        # saving_actor.counts用它汇报持久化索引条数；
+        # 其他进程刚追加的记录不会自动计入，只有本对象append或重新打开才更新快照。
         return len(self._rows[split])
 
     # 按 ID/清单项使用 CPU mmap 读取张量字典，验证 ID 及必要的输入/辅助特征。
     # mmap 减少立即读取全部文件的压力，实际访问页面时仍可能发生磁盘 I/O。
     def load(self, row_or_id: dict[str, str] | str) -> dict[str, Any]:
+        # replay按ID查得内部行后调用；若外部直接传任意row字典，此处不重复构造时的路径范围校验，
+        # 因此应使用本数据集返回的可信行，而非把任意file字段当作经过验证的manifest项。
         row = self._by_id[str(row_or_id)] if isinstance(row_or_id, str) else row_or_id
         path = self.root / row["file"]
         # 清单只提供路径/长度，dtype 与真实 shape 来自 .pt 张量本身。
@@ -148,6 +158,8 @@ class OfflineDataset:
         packed_loss_mask: str | None,
         metadata: dict[str, Any] | None = None,
     ) -> bool:
+        # OfflineSavingActor单写者同步调用；磁盘文件命名只由data_id决定，
+        # 同split重复ID会保留旧样本，即使本次teacher、mask或metadata已不同也不会替换内容。
         if split not in self._rows:
             raise ValueError(f"Unknown offline split: {split!r}")
         data_id = str(data_id)
@@ -212,6 +224,8 @@ class OfflineDataset:
 # 用数据记录的 pre/post norm 语义覆盖运行参数；缺少该字段立即失败，避免 teacher 概率算错。
 def configure_offline_args(dataset: OfflineDataset, args) -> None:
     """Use the representation detail recorded with the tensors."""
+    # train_entry及OfflineReplayEngine.init依据磁盘语义调用；
+    # 只要求字段非None再bool转换，字符串"false"也为True，格式生产者应写真正JSON布尔值。
     value = dataset.metadata.get("last_hidden_states_prenorm")
     if value is None:
         raise ValueError("Offline dataset does not declare last_hidden_states_prenorm")

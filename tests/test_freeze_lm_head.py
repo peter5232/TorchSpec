@@ -52,12 +52,14 @@ _EAGLE3 = {
 }
 
 
+# 为本地教师权重和 resume 目录创建隔离存储，addCleanup 保证异常断言后也清理，不触碰已有 checkpoint。
 def _tmpdir(test: unittest.TestCase) -> Path:
     directory = tempfile.TemporaryDirectory()
     test.addCleanup(directory.cleanup)
     return Path(directory.name)
 
 
+# 固定seed构造64宽/128词真实草稿，仅通过 overrides 改裁剪等配置；冻结测试因此针对实际参数注册和 autograd。
 def _build(**overrides):
     torch.manual_seed(0)
     config = AutoDraftModelConfig.from_dict({**_EAGLE3, **overrides})
@@ -81,6 +83,7 @@ def _publish_target(directory: Path, hidden_size: int = 64, vocab_size: int = 12
 
 # H=64、V=128 时冻结 head 让可训练集合精确减少 8192 个参数；attention、fc、norm 仍可训练。
 class TestFreezeLmHead(unittest.TestCase):
+    # 调用生产 freeze_lm_head 后只 head 的 requires_grad 关闭；Q、fc、norm 的正断言防止误冻结整个模型。
     def test_freeze_only_detaches_the_head(self):
         model = _build()
         model.freeze_lm_head()
@@ -90,12 +93,14 @@ class TestFreezeLmHead(unittest.TestCase):
         self.assertTrue(model.fc.weight.requires_grad)
         self.assertTrue(model.norm.weight.requires_grad)
 
+    # 先冻结 embedding，再数 head 冻结前后的可训练元素；差值应恰等于 head.numel，隔离输入表的影响。
     def test_frozen_head_leaves_the_trainable_set(self):
         """``BF16Optimizer`` keeps an fp32 master copy per trainable param, so the head's
         optimizer state disappears with it -- the head is the largest draft tensor."""
         model = _build()
         model.freeze_embedding()
 
+        # 每次动态读取 requires_grad 的真实参数集合；不能缓存第一次计数，否则看不到 freeze_lm_head 的状态变化。
         def trainable():
             return sum(p.numel() for p in model.parameters() if p.requires_grad)
 
@@ -144,6 +149,7 @@ def _head_inputs(model, device="cpu"):
 class TestFrozenHeadGradients(unittest.TestCase):
     """The flag assertions above check declarations; these check autograd and the optimizer."""
 
+    # 真实 project_hidden_states→compute_logits→平方 loss 反传；head 无梯度且 fc/norm 有梯度，排除整条 loss 被 no_grad 截断。
     def test_backward_leaves_no_gradient_on_the_head(self):
         model = _build()
         model.freeze_embedding()
@@ -157,6 +163,7 @@ class TestFrozenHeadGradients(unittest.TestCase):
         self.assertIsNotNone(model.norm.weight.grad)
         self.assertIsNotNone(model.fc.weight.grad)
 
+    # 不调用冻结的正对照，复用同一 logits 平方目标；head 确有梯度证明前一个无梯度结果源于冻结行为。
     def test_unfrozen_head_does_receive_a_gradient(self):
         model = _build()
 
@@ -205,14 +212,17 @@ class TestResolveResumeModelDir(unittest.TestCase):
         (root / "latest_checkpointed_iteration.txt").write_text(f"{step}\n")
         return root
 
+    # load_path=None 直接交路径解析器；期望 None，不应凭默认目录认定已有恢复权重。
     def test_unset_path(self):
         self.assertIsNone(resolve_resume_model_dir(SimpleNamespace(load_path=None)))
 
+    # 临时目录下拼一个不存在的 typo；解析应返回 None，避免因为配置字符串非空就跳过教师 head 初始化。
     def test_nonexistent_path(self):
         args = SimpleNamespace(load_path=str(_tmpdir(self) / "typo"), ckpt_step=None)
 
         self.assertIsNone(resolve_resume_model_dir(args))
 
+    # 目录存在但无 latest tracker 且未给 step；不能推断恢复位置，返回 None。
     def test_directory_without_a_tracker(self):
         root = _tmpdir(self) / "run"
         root.mkdir()
@@ -221,6 +231,7 @@ class TestResolveResumeModelDir(unittest.TestCase):
             resolve_resume_model_dir(SimpleNamespace(load_path=str(root), ckpt_step=None))
         )
 
+    # tracker 和 iteration 目录存在但 model 子目录缺失；必须识别不完整恢复入口，而非只检查 tracker 可读。
     def test_tracker_pointing_at_a_step_with_no_model_dir(self):
         root = self._checkpoint(with_model=False)
 
@@ -228,6 +239,7 @@ class TestResolveResumeModelDir(unittest.TestCase):
             resolve_resume_model_dir(SimpleNamespace(load_path=str(root), ckpt_step=None))
         )
 
+    # step10 的 model 目录与 tracker 都存在；精确核对七位补零路径，此处不读取目录内权重。
     def test_complete_checkpoint_resolves(self):
         root = self._checkpoint(step=10)
 
@@ -247,6 +259,7 @@ class TestResolveResumeModelDir(unittest.TestCase):
 
 # 默认关闭冻结；在结构化配置设置 True 后，应保留到 trainer 消费的扁平参数。
 class TestFreezeLmHeadConfig(unittest.TestCase):
+    # OmegaConf 结构化配置默认关闭，再设 True 经 config_to_flat_args；保护 trainer 真正拿到用户冻结选择。
     def test_flag_defaults_off_and_reaches_the_flat_args(self):
         config = OmegaConf.structured(Config)
         self.assertFalse(config.model.freeze_lm_head)

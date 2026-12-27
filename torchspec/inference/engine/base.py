@@ -87,6 +87,8 @@ class InferenceEngine(ABC):
 
         Subclasses must set ``self._mooncake_config`` in their ``__init__``.
         """
+        # 返回的是本实例保留的配置；Ray 调用时会复制序列化，本地调用则得到同一对象。
+        # 它不查询子进程导出的环境变量，所以配置字段与运行中后端状态不会在此自动重新同步。
         return getattr(self, "_mooncake_config", None)
 
     # 约定轻量健康查询接口；具体实现多只检查初始化状态，不能等同一次真实模型前向测试。

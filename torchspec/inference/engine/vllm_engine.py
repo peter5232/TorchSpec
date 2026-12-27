@@ -103,6 +103,8 @@ class VllmEngine(InferenceEngine, RayActor):
         node_rank: int = 0,
         engine_group: int = 0,
     ):
+        # factory 会把 head 与 follower 都创建成本类；_engine 与 _headless_executor
+        # 分别表示两个互斥的本地角色，不能要求所有已初始化 actor 都有 LLM 对象。
         self.args = args
         self.rank = rank
         self.base_gpu_id = base_gpu_id
@@ -125,6 +127,8 @@ class VllmEngine(InferenceEngine, RayActor):
         num_gpus_per_node: int,
         pp_size: int,
     ) -> tuple[int, int]:
+        # init 用返回 TP/PP 构造整个副本；这里仅检查整除，不检查参数为正，
+        # 零 PP 会在取模报错，正数约束仍需配置层保证。
         world_size = nnodes * num_gpus_per_node
         if world_size % pp_size != 0:
             raise ValueError(f"vLLM world_size={world_size} must be divisible by pp_size={pp_size}")
@@ -137,6 +141,8 @@ class VllmEngine(InferenceEngine, RayActor):
         dist_init_addr: str | None = None,
         pre_allocated_port: int | None = None,
     ) -> None:
+        # 工厂先启动全部节点再等待各 init，避免头节点构造 LLM 时等不到 follower；
+        # aux 层号是全模型坐标，不能按当前 PP rank 减去 start_layer 后传给 connector。
         if self.base_gpu_id is not None:
             self.local_gpu_id = self.setup_gpu(self.base_gpu_id)
             logger.info(
@@ -281,6 +287,8 @@ class VllmEngine(InferenceEngine, RayActor):
         # Pin vLLM's mp workers to the correct physical GPUs.  Without this,
         # all engines on a node see every GPU and their workers collide on
         # devices 0..tp_size-1.
+        # 这里仅配置 connector 类的模块路径；真正的调度端与 worker 端 connector 由 vLLM
+        # 分别构造，当前 Ray actor 并不共享它们的 _pending_saves 或 _mooncake_store 对象。
         if self.base_gpu_id is not None:
             gpu_ids = [str(self.base_gpu_id + i) for i in range(self.num_gpus_per_engine)]
             os.environ["CUDA_VISIBLE_DEVICES"] = ",".join(gpu_ids)
@@ -410,6 +418,8 @@ class VllmEngine(InferenceEngine, RayActor):
         ``_PER_STAGE_AUX_CAPTURE_ARCHITECTURES`` do that; the rest silently drop
         theirs, so a run would train on fragments that no stage ever wrote.
         """
+        # init 在加载权重前以外层 architectures 校验；列表里的每一个架构都必须支持，
+        # 不是只要其中一个命中即可。该白名单依赖仓库补丁契约，不能保证任意 vLLM 安装都已包含补丁。
         if pp_size <= 1:
             return
 
@@ -444,6 +454,8 @@ class VllmEngine(InferenceEngine, RayActor):
         second EngineCore on each follower and makes it issue control-plane
         collective RPCs without the leader message queue.
         """
+        # 仅 follower 走此入口；先将嵌套字典转成 vLLM 配置对象，再创建 headless 配置，
+        # 使执行器复用与 head 相同的捕获/通信选项但不额外建立请求调度前端。
         from vllm import EngineArgs
         from vllm.config import CompilationConfig
         from vllm.config.kv_transfer import KVTransferConfig
@@ -492,6 +504,8 @@ class VllmEngine(InferenceEngine, RayActor):
         which creates temporary GPU tensors that vLLM's profiler doesn't
         account for.
         """
+        # 当前 connector 已在 get_finished gather，英文说明中的 save_kv_layer 是旧调用位置；
+        # 该估算仍按 gather 临时数据留余量，即使注册分页直发可免 gather，也不会自动回收这部分预算。
         base = self._VLLM_DEFAULT_GPU_MEMORY_UTILIZATION
         max_len = engine_kwargs.get("max_model_len")
         if max_len is None:
@@ -546,6 +560,8 @@ class VllmEngine(InferenceEngine, RayActor):
         ``MooncakeHiddenStatesConnector``.  Metadata comes back in
         ``output.kv_transfer_params``.
         """
+        # InferenceManager 经此 RPC 接收元数据；return_logits/return_last_hidden_states
+        # 未改变捕获配置，实际 final 槽在 init 时已加入，逐层发布完成则由 worker connector 协调。
         if self._engine is None:
             raise RuntimeError("VllmEngine not initialized. Call init() first.")
 
@@ -656,6 +672,8 @@ class VllmEngine(InferenceEngine, RayActor):
 
     # 统一单样本 [1, S] 和 [S]，其他维度明确拒绝，避免列表转换后丢失样本边界。
     def _normalize_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
+        # _build_prompts 对每个请求分别调用；返回的 squeeze 视图仅改变本地形状，
+        # 后续 tolist 才把 token 转成后端可序列化的 CPU Python 整数列表。
         if input_ids.dim() == 2 and input_ids.shape[0] == 1:
             return input_ids.squeeze(0)
         if input_ids.dim() == 1:
@@ -666,6 +684,8 @@ class VllmEngine(InferenceEngine, RayActor):
     @staticmethod
     def _resolve_media(items: list, fetch_fn) -> list:
         """Resolve URL strings to loaded objects via *fetch_fn*, drop None entries."""
+        # _to_vllm_multi_modal_data 把 fetch_image/fetch_video 传入；这里只对字符串调用它，
+        # 已经加载的图像或视频不再二次获取。fetch 抛出的业务异常直接向上，不被转换成空媒体。
         resolved = []
         for item in items:
             if item is None:
@@ -689,6 +709,8 @@ class VllmEngine(InferenceEngine, RayActor):
         ``LLM.generate()`` receives the data types it expects.
         None entries (from incomplete media blocks) are filtered out.
         """
+        # 例如 images=[None,图甲] 会变成 image=图甲；两个有效图保留列表。
+        # 字段从复数转单数属于 vLLM 请求格式，不能顺便改变同一请求里媒体与占位符的次序。
         if not mm_input:
             return None
         mm_data: dict = {}
@@ -720,6 +742,8 @@ class VllmEngine(InferenceEngine, RayActor):
         batch_size: int,
     ) -> list:
         """Assemble per-request vLLM prompt dicts, attaching multimodal data when present."""
+        # generate 已保证文本/token 二选一；本函数依赖该前置条件逐位置 i 组装，
+        # 不会用 data_id 做 join，所以输入列表长度与 batch_size 需来自同一批次。
         if multimodal_inputs is not None and len(multimodal_inputs) != batch_size:
             raise ValueError(
                 f"multimodal_inputs length {len(multimodal_inputs)} "
@@ -747,10 +771,14 @@ class VllmEngine(InferenceEngine, RayActor):
     def health_check(self, timeout: float = 5.0) -> bool:
         # A follower node owns a headless executor instead of an LLM front end,
         # so it is live without ``_engine``.
+        # follower 的监视线程退出或 worker 异常不会自动把 executor 引用清空，
+        # 因此 True 是对象就绪信号而非对存活子进程的实时统计。
         return self._engine is not None or self._headless_executor is not None
 
     # 先关闭 follower，再按可用版本接口关闭前端；最终释放引用和 CUDA 空闲缓存，错误只记录日志。
     def shutdown(self) -> None:
+        # controller 的结束流程调用；版本兼容分支只选第一个存在的关闭接口，
+        # 不依次重复 shutdown 同一底层 EngineCore，以免已经释放的资源被二次操作。
         self._shutdown_headless_executor()
 
         if self._engine is not None:
@@ -782,6 +810,8 @@ class VllmEngine(InferenceEngine, RayActor):
         ``MultiprocExecutor``, its monitor thread and every child worker
         process outlive the actor and keep holding GPU memory.
         """
+        # executor 先关闭，再 join monitor，给监视循环观察子进程退出的机会；
+        # 线程句柄被清空不等于 join 超时后的线程已强制停止。
         if self._headless_executor is None:
             return
 
@@ -807,6 +837,8 @@ class VllmEngine(InferenceEngine, RayActor):
 
     # 返回前端初始化标志及模型维度；注意 initialized 只看 _engine，与兼容 follower 的 health_check 判据不同。
     def get_status(self) -> dict:
+        # 此处与 health_check 的判据有意按代码记录：follower 可 health=True 但 initialized=False；
+        # 监控消费者不能把这两个字段视为完全等价。
         return {
             "rank": self.rank,
             "initialized": self._engine is not None,
@@ -816,6 +848,8 @@ class VllmEngine(InferenceEngine, RayActor):
 
     # 从目标模型配置的顶层或嵌套文本配置读取 H；缺失时失败，不能构造错误字节长度。
     def _get_hidden_size_from_engine(self) -> int:
+        # 头节点 init 经此读取 H，follower 使用先前加载的 text_config；
+        # 本辅助函数没有访问 LLM 的 GPU 张量，取配置失败仍会使 init 整体失败。
         from transformers import AutoConfig
 
         config = AutoConfig.from_pretrained(

@@ -33,6 +33,8 @@ from torchspec.transfer.mooncake.utils import (
 # 只对三个延迟公开的类执行实际导入；未知名称抛 AttributeError，让正常 Python 属性检查语义保持不变。
 def __getattr__(name):
     # Lazy imports to avoid circular dependency with config.mooncake_config
+    # 这是模块属性协议：from torchspec.transfer.mooncake import EagleMooncakeStore 会触发此处；
+    # 返回类本身而非实例，实际连接和分配仍等到调用者 setup。结果未写回模块 globals。
     if name == "MooncakeConfig":
         from torchspec.config.mooncake_config import MooncakeConfig
 

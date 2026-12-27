@@ -77,6 +77,7 @@ _VERSION_FILE = os.path.join(os.path.dirname(__file__), "..", "version.txt")
 
 
 # 读取仓库版本文本作为导出元数据，文件不可读时使用 unknown，不阻止权重转换。
+# 两条保存分支将结果同时写入safetensors元数据和config；找不到文件用unknown表明来源未知，而非拒绝导出。
 def _get_torchspec_version() -> str:
     try:
         with open(_VERSION_FILE) as f:
@@ -91,11 +92,14 @@ def _get_torchspec_version() -> str:
 # 读取历史 DCP 元数据时兼容不可用的旧类路径；不是任意不可信 pickle 的安全加载器。
 class _UnpicklerWrapper(pickle.Unpickler):
     # 对 megatron/glm 开头的模块返回占位类，其余仍走普通 pickle 类解析，保留必要的标准元数据类型。
+    # DCP的read_metadata经此兼容反序列化旧类引用；只对指定模块前缀返回占位类，其他类沿标准pickle解析。
+    # 这里恢复的是元数据形状/布局信息，不构建Megatron模型或转换其计算结构。
     @override
     def find_class(self, mod_name, name):
         # 旧框架类的无行为占位，作用是允许解释检查点元数据而无需安装对应框架。
         class DummyClass:
             # 接受任意历史构造参数但不执行逻辑，实际张量内容由 DCP storage reader 读取。
+            # 仅承接旧metadata类构造参数，不模拟原类功能；下游只使用DCP需要的元数据字段，不能把它当原模型实例。
             def __init__(self, *args, **kwargs):
                 pass
 
@@ -107,6 +111,8 @@ class _UnpicklerWrapper(pickle.Unpickler):
 # 替换 DCP 元数据反序列化，并补齐不同 PyTorch 版本间可能缺失的存储/规划字段。
 class _WrappedStorageReader(dist_cp.FileSystemReader):
     # 读取 .metadata 后设置本次 load_id；没有 planner_data 时补空字典，交给后续 planner 分配张量。
+    # _load_fsdp_state_dict与反向导入工具都使用此reader；补齐旧格式缺失字段后交给DCP planner定位分片。
+    # load_id是本次读取会话身份，不是训练iteration，也不改变张量内容。
     @override
     def read_metadata(self):
         path = self.fs.concat_path(self.path, ".metadata")
@@ -123,6 +129,8 @@ class _WrappedStorageReader(dist_cp.FileSystemReader):
 # 无需先构造模型 state_dict，按检查点元数据建立目标容器；跳过 optimizer 降低不必要的主机内存占用。
 class _EmptyStateDictLoadPlanner(dist_cp.default_planner.DefaultLoadPlanner):
     # 每个 TensorStorageMetadata 按原 shape/dtype 分配完整 CPU 张量，再交父类制定分片加载计划。
+    # DCP加载器在读字节前调用；没有预建完整模型时，根据metadata.size/dtype分配CPU目标张量。
+    # 跳过键中含optimizer的记录减少无用加载，但筛选依赖键名；该函数不做模型架构校验。
     @override
     def set_up_planner(
         self,
@@ -146,6 +154,8 @@ class _EmptyStateDictLoadPlanner(dist_cp.default_planner.DefaultLoadPlanner):
 
 
 # 按共享前缀映射改成服务端键名，之后拆分 latent experts；重命名与专家权重结构转换是两个步骤。
+# _prepare_export_tensors在模型未提供专用serving导出接口时调用；前缀只改首个匹配，再拆分MoE潜在专家布局。
+# 键名转换与tensor重排是两层责任，不能仅看新key存在就断定服务权重几何正确。
 def _remap_weight_keys(tensors: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
     remapped = {}
     for k, v in tensors.items():
@@ -167,6 +177,8 @@ _MODEL_TYPE_REMAP = {
 
 
 # 深拷贝配置后处理 Kimi 的 vLLM 层索引、DFlash2 服务配置和模型类型别名，不修改调用方原字典。
+# 保存两种分支都调用，对JSON深拷贝做服务兼容修正，避免修改仍被模型构造使用的raw_config。
+# Kimi层号+1仅在export_for_vllm生效，DFlash2另有自身转换函数，不能对所有模型统一加1。
 def _fixup_export_config(raw_config: dict, export_for_vllm: bool = False) -> dict:
     """Apply model-type-specific fixups to the exported config."""
     config = json.loads(json.dumps(raw_config))
@@ -193,12 +205,15 @@ def _fixup_export_config(raw_config: dict, export_for_vllm: bool = False) -> dic
 
 
 # 如果输入目录下存在 model 子目录就进入它，否则把输入本身当 DCP 目录。
+# CLI接受iter目录或model目录；只有子目录确实存在才下钻，不读取latest tracker或寻找最高iteration。
 def _detect_model_dir(input_dir: str) -> str:
     model_dir = os.path.join(input_dir, "model")
     return model_dir if os.path.isdir(model_dir) else input_dir
 
 
 # 从 teacher 配置生成 draft 配置，关闭 embedding 绑定并补齐 draft 词表大小，再写到指定位置。
+# _resolve_config_path在无config时回退生成并写到input_dir/config.json；此步骤会修改输入目录，不是纯查询。
+# 形参trust_remote_code当前没有传入生成器，实际行为由generate_draft_model_config内部决定。
 def _generate_config_from_target(
     target_model_path: str, output_path: str, trust_remote_code: bool = False
 ) -> str:
@@ -222,6 +237,8 @@ def _generate_config_from_target(
 
 
 # 优先显式配置，其次输入目录 config.json，再尝试从 target 自动生成；缺少全部来源则报错。
+# CLI先于DCP读取调用；显式--config最高优先，其次输入目录现有config，最后由目标模型推导。
+# 返回显式路径时不立即检查文件存在，真正打开失败将在下游发生。
 def _resolve_config_path(
     input_dir: str,
     config_arg: Optional[str],
@@ -242,6 +259,8 @@ def _resolve_config_path(
 
 
 # 用自定义 reader/planner 在单进程 CPU 上合并 DCP 分片；no_dist 不等于无需足够主机内存。
+# 转换主流程调用，reader负责元数据兼容，planner负责空state的张量分配，DCP负责聚合磁盘分片。
+# no_dist=True避免要求训练时相同world size；输出仍是训练包装的扁平键，下一步才提取draft。
 def _load_fsdp_state_dict(input_dir: str) -> dict[str, torch.Tensor]:
     state_dict: dict[str, torch.Tensor] = {}
     dist_cp.state_dict_loader._load_state_dict(
@@ -254,6 +273,8 @@ def _load_fsdp_state_dict(input_dir: str) -> dict[str, torch.Tensor]:
 
 
 # 只保留含 draft_model. 的张量并去包装前缀，排除 t2d/d2t；非 draft tensor 记数供检查。
+# _convert_fsdp_to_hf用它过滤DCP中的draft参数；多个包装层以最后一个draft_model.之后的键为准。
+# 丢弃t2d/d2t意味着原映射不会随checkpoint直接保留；裁剪模型的导出限制必须结合后续分支阅读。
 def _extract_model_weights(
     state_dict: dict[str, torch.Tensor],
 ) -> dict[str, torch.Tensor]:
@@ -283,6 +304,7 @@ def _extract_model_weights(
 
 
 # 优先调用模型自带的服务权重导出方法，否则使用通用前缀映射和专家拆分；不同架构可能需要不同权重布局。
+# 把已加载模型交给其state_dict_for_serving优先导出；专用接口拥有模型特有的键布局处理，通用前缀映射只是回退。
 def _prepare_export_tensors(hf_model) -> dict[str, torch.Tensor]:
     tensors = hf_model.state_dict()
     if hasattr(hf_model, "state_dict_for_serving"):
@@ -293,6 +315,8 @@ def _prepare_export_tensors(hf_model) -> dict[str, torch.Tensor]:
 
 
 # 保存完整词表权重和修正后的 config，记录真实 dtype 与代码版本，不新建词表映射。
+# 主转换在全词表分支调用，先保存张量再写config，标记实际tensor dtype；没有原子目录替换。
+# 若后续config写失败，输出可能只有权重文件，不能由目录存在判定完整导出成功。
 def _save_without_vocab_pruning(
     hf_model, output_dir: str, raw_config: dict, vocab_size: int, export_for_vllm: bool = False
 ) -> None:
@@ -321,6 +345,8 @@ def _save_without_vocab_pruning(
 
 # 意图保存 t2d/d2t 并按 d2t 选择完整 lm_head 的行，拒绝因子化头和已裁剪头被重新裁剪。
 # 当前调用 _prepare_export_tensors 多传一个参数，与其定义不一致；这是既有路径限制，此注释不改变行为。
+# 主流程由数据频率得到d2t/t2d后调用；已有注释指出当前调用签名与d2t行索引的实现问题，以下逻辑不是通过运行验证的保证。
+# 预期边界是稠密全词表head才能裁行，factorized或已裁head不重裁；这避免用新token排序错配旧权重。
 def _save_with_vocab_pruning(
     hf_model,
     output_dir: str,
@@ -400,6 +426,8 @@ def _save_with_vocab_pruning(
 
 
 # 只统计 loss mask 为 1 的 token，优先使用展开 mask，其次解码 packed mask，否则统计所有位置。
+# 分析词表覆盖与后处理裁剪都调用；把有效监督token展平后用Numba直方图，统计的是出现次数，不是teacher概率质量。
+# 数组大小按最大观察ID+1，而非config.vocab_size；空prompts/空token会在concatenate或max处失败。
 def _count_token_frequencies(prompts: list[dict]) -> Counter:
     """Count token frequencies from tokenized prompts using packed_loss_mask."""
     import numba
@@ -408,6 +436,8 @@ def _count_token_frequencies(prompts: list[dict]) -> Counter:
     from torchspec.data.utils import unpack_loss_mask
 
     # Numba 循环对每个有效监督位置累加 token 计数；同一 token 多次出现按次数计，不是只计存在与否。
+    # 外层将CPU数组交给此内核，原位累加counts以避免每token创建Python对象；只统计mask恰好为1的项。
+    # 例如ids=[2,2,5],mask=[1,0,1]只给2和5各加1，prompt中重复的2不计入。
     @numba.njit(cache=True)
     def _histogram(ids, mask, counts):
         for i in range(len(ids)):
@@ -442,6 +472,8 @@ def _count_token_frequencies(prompts: list[dict]) -> Counter:
 
 
 # 构造与训练加载器兼容的参数并复用其分词缓存，统计的长度和模板应与实际训练一致。
+# 主转换/词表分析借用训练数据预处理，确保聊天模板和loss mask与训练同源；返回的是处理后的样本列表。
+# train_with_decode=False使已有回答参与统计，不会在转换过程中请求teacher生成新回答。
 def _load_tokenized_prompts(
     dataset_path: str,
     tokenizer: str,
@@ -465,6 +497,8 @@ def _load_tokenized_prompts(
 
 
 # 把频次降序累加，报告前 N 个 token 覆盖的监督位置比例；覆盖率不是 speculative decoding 接受率。
+# CLI analyze分支只打印累计频率曲线，不改checkpoint；top-N覆盖99%表示数据里99%监督token出现次数落在集合内。
+# 它不是所有上下文中teacher概率质量的99%，也不是投机解码接受率保证。
 def _analyze_vocab_coverage(
     token_dict: Counter,
     vocab_size: int,
@@ -511,6 +545,9 @@ def _analyze_vocab_coverage(
 
 # 加载模型与 DCP、匹配 draft 权重、可选替换 teacher embedding 和精度，再选择全词表或裁剪导出。
 # weighted_low_rank 还生成逐 token 频次数组；DFlash2 的 selector 依赖完整 token ID，拒绝词表裁剪。
+# 这是CLI导出的主调用链：读config/DCP→提draft→按checkpoint dtype装载→可选补embedding/转换dtype→保存或算词表映射。
+# DFlash2缺键检查较严格，其他架构只warning，故“导出完成”不自动证明所有权重都来自输入checkpoint。
+# weighted_low_rank频率文件可能在后续校验报错前已经写出；输出目录同样不具备事务性。
 def _convert_fsdp_to_hf(
     config_path: str,
     input_dir: str,
@@ -675,6 +712,9 @@ def _convert_fsdp_to_hf(
 
 
 # 声明输入输出、服务后端格式、精度、词表分析/裁剪及数据分词参数；这里只解析，不加载权重。
+# CLI只把命令行转结构化参数，不做模型/数据加载；额外必需字段由_validate_args及转换分支补查。
+# analyze_vocab与prune_vocab没有互斥检查，同时为真时分析分支优先并退出，不继续导出。
+# --vllm决定服务配置约定，--dtype决定最终权重精度，与原训练checkpoint使用的dtype是不同选择。
 def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Convert FSDP checkpoint to HuggingFace format with optional vocabulary pruning"
@@ -796,6 +836,8 @@ def _parse_args() -> argparse.Namespace:
 
 
 # 分析/裁剪必须提供数据、tokenizer、模板，裁剪另需目标大小；模板名必须已注册。
+# 主入口在读取输入前调用，先核对分析/裁剪依赖的dataset/tokenizer/template，再确认模板已注册。
+# 该检查不验证GPU、权重shape或数据内容；例如draft_vocab_size非零即可过此处，合法范围仍由后续处理决定。
 def _validate_args(args: argparse.Namespace) -> None:
     if args.analyze_vocab or args.prune_vocab:
         if not args.dataset_path:

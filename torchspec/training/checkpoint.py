@@ -45,15 +45,18 @@ class ModelState(Stateful):
     """Wrapper for model state only."""
 
     # 保存被 FSDP/replicate 包装的模型引用，作为 DCP Stateful 接口的适配器。
+    # load/save 临时创建此适配器交给 DCP；保留模型引用，不在构造阶段读取或复制参数。
     def __init__(self, model):
         self.model = model
 
     # 通过分布式 get_state_dict 导出模型状态，而非假设每个 rank 都持有完整普通 tensor。
+    # 由 DCP 保存/加载规划调用；外层固定 model 键，内部由 get_state_dict 处理分布式参数布局。
     def state_dict(self):
         model_state_dict, _ = get_state_dict(self.model, optimizers=[])
         return {"model": model_state_dict}
 
     # 将 model 字段交给 set_state_dict 恢复模型分布式布局，不触及优化器。
+    # 由 dcp.load 回调，将 model 子字典写回原实例；缺失外层键直接报错，不返回新模型。
     def load_state_dict(self, state_dict):
         set_state_dict(
             self.model, optimizers=[], model_state_dict=state_dict["model"], optim_state_dict=None
@@ -61,6 +64,7 @@ class ModelState(Stateful):
 
 
 # 按 named_parameters 中可训练参数的顺序生成名字，与 BF16Optimizer 的 master 列表一一对应。
+# OptimizerState 保存和恢复都调用它，名称列表必须与 BF16Optimizer 构造时的 requires_grad 筛选顺序一致。
 def _fp32_param_names(optimizer) -> list[str]:
     """Names for a ``BF16Optimizer``'s fp32 master copies, in ``fp32_params`` order."""
     return [name for name, param in optimizer.model.named_parameters() if param.requires_grad]
@@ -70,6 +74,8 @@ class OptimizerState(Stateful):
     """Wrapper for optimizer + fp32 master params."""
 
     # 保存模型/优化器引用，并判断是否使用带独立 FP32 master 的封装，以选择对应序列化方式。
+    # load/save 及 continual-training 的 master 恢复流程共用；协议识别依据是同步 master 的能力，
+    # 不是根据参数 dtype 猜测，避免把普通优化器与 BF16 master 封装混淆。
     def __init__(self, model, optimizer):
         self.model = model
         self.optimizer = optimizer
@@ -77,6 +83,7 @@ class OptimizerState(Stateful):
 
     # BF16 路径额外按参数名保存 master，避免冻结策略改变时仅靠列表位置误配。
     # 普通优化器则由分布式 get_state_dict 提取优化器状态。
+    # DCP 通过 Stateful 回调取得内容；命名的 master 项保存真实 FP32 权重，Adam moments 不含这份副本。
     def state_dict(self):
         # 模型 state_dict 只含前向使用的参数；Adam state_dict 主要含 moments/step/参数组，
         # 不会替独立 FP32 master 保存参数值，所以这里需要第三份按名字索引的权重。
@@ -97,6 +104,8 @@ class OptimizerState(Stateful):
 
     # 先恢复优化器，再按名字把 master 拷回；若当前可训练参数在快照中缺失则报错。
     # 参数冻结集合不同的模型不能被当作完全相同的优化器续训，可改走 continual training。
+    # dcp.load 调用本方法时模型已存在；校验的是当前所有可训练名称都有保存值，不要求旧字典没有额外名称。
+    # 错误可能发生在 Adam 状态已装入之后，调用者不能把失败后的对象当成完全未修改。
     def load_state_dict(self, state_dict):
         if self._is_bf16_optimizer:
             # 顺序很重要：底层 Adam 的加载先执行，随后才检查 master 名字完整性。
@@ -133,19 +142,23 @@ class LRSchedulerState(Stateful):
     """Wrapper for LR scheduler state only."""
 
     # 持有调度器引用，使 DCP 能独立保存学习率计数及配置状态。
+    # load/save 将 Trainer.lr_scheduler 交给此适配器；没有新建曲线或提前推进 step。
     def __init__(self, lr_scheduler):
         self.lr_scheduler = lr_scheduler
 
     # 把 scheduler.state_dict 放在固定 lr_scheduler 字段中，与模型/优化器目录分离。
+    # DCP 保存使用固定 lr_scheduler 外层键，以免调度器内部字段与模型/优化器目录结构混在一起。
     def state_dict(self):
         return {"lr_scheduler": self.lr_scheduler.state_dict()}
 
     # 将保存的调度状态交还原 scheduler，恢复它的计数和曲线参数。
+    # DCP 恢复回调只交给原 scheduler；恢复后步数和曲线配置沿用其 state_dict 的语义，不再执行一次 step。
     def load_state_dict(self, state_dict):
         self.lr_scheduler.load_state_dict(state_dict["lr_scheduler"])
 
 
 # 读取 JSON 元数据；缺失或 JSON 损坏返回空字典，使兼容路径可用目录步号恢复。
+# checkpoint.load 与 controller.eval 共用；只吞 JSON 解码错误，权限或其他 I/O 错误仍会传给调用方。
 def _read_checkpoint_metadata(path: Path) -> dict[str, Any]:
     if not path.exists():
         return {}
@@ -157,6 +170,7 @@ def _read_checkpoint_metadata(path: Path) -> dict[str, Any]:
 
 
 # 先写相邻临时 JSON 文件，再原子替换目标，避免读者读到半份元数据。
+# save 和 update_checkpoint_eval_meta 都依赖它发布完整 JSON；父目录须先存在，函数不负责 mkdir。
 def _write_checkpoint_metadata(path: Path, metadata: dict[str, Any]) -> None:
     # replace 只发布这一个 JSON 文件；它没有把 model/optimizer/RNG/tracker 打包成事务。
     # 此处也没有显式 fsync 或并发写者锁，不能把“读不到半份 JSON”扩展成掉电持久性保证。
@@ -167,6 +181,7 @@ def _write_checkpoint_metadata(path: Path, metadata: dict[str, Any]) -> None:
 
 # 初始权重路径必须指向现存 .safetensors 或含 model.safetensors 的目录；拼错即失败。
 # 这比可选 resume 路径严格，防止用户以为 warm start 实际却从随机权重训练。
+# _load_initial_weights 先解析路径再 safe_open；返回实际文件 Path，不检查张量键名和形状。
 def resolve_initial_draft_checkpoint(path: str) -> Path:
     """Resolve ``model.initial_draft_model_path`` to the ``model.safetensors`` file it names.
 
@@ -186,6 +201,8 @@ def resolve_initial_draft_checkpoint(path: str) -> Path:
 
 # 转换专家键及裁剪 head；缺失的新 norm/MoE 部分以预定初值补齐。
 # attention norm 变体用堆叠 QKV 的截断 SVD 拆成共享 eh_proj 和窄 Q/K/V，因此不是逐位等价转换。
+# load_initial_draft_weights 将它作为 upgrade 回调交给 _load_initial_weights；转换后仍需经过后者
+# 的键名/形状校验，SVD 初始化不是绕过严格加载的理由。
 @torch.no_grad()
 def _upgrade_to_eagle4(tensors: dict, expected: dict) -> dict:
     """Initialize the EAGLE-4 parts a published EAGLE3 or EAGLE-4 draft does not carry."""
@@ -242,6 +259,8 @@ def _upgrade_to_eagle4(tensors: dict, expected: dict) -> dict:
 
 # 先读取并映射键，校验新增模块要么完整出现要么全部缺失，再检查所有共享形状。
 # 验证全部通过才 load_state_dict，允许缺失项用构造初值填充，避免错误权重部分写入模型。
+# 两个 load_initial_* 入口共用此加载器；expected 来自当前模型，允许缺失的新增模块保留构造值。
+# 它不加载 optimizer/RNG，也不触发跨 rank 广播；Trainer 只在 rank 0 调用后再同步完整状态。
 def _load_initial_weights(
     draft_model: torch.nn.Module,
     path: str,
@@ -299,6 +318,7 @@ def _load_initial_weights(
 
 # 只允许 DFlash2 conv/selector 或 DSpark Markov/confidence 新模块整组缺失。
 # backbone 必须兼容；embedding 允许缺失因为 trainer 会从 teacher 单独加载。
+# DFlashTrainer.init_model 调用此入口，DFlash2/DSpark 复用父类流程；embedding 随后另从 teacher 加载。
 def load_initial_dflash_weights(draft_model: torch.nn.Module, path: str) -> Path:
     """Warm-start DFlash, DFlash2 or DSpark from a compatible published backbone.
 
@@ -331,6 +351,7 @@ def load_initial_dflash_weights(draft_model: torch.nn.Module, path: str) -> Path
 
 # 为 Eagle 允许缺失 fc_norm 和独立加载的 embedding，Eagle4 架构额外经过升级转换。
 # 这是 warm start，不恢复 Adam、scheduler 或步数，也不保证更换结构后输出保持相同。
+# Eagle3Trainer.init_model 的 warm start 调用；返回路径只供日志记录，网络参数已原地写入。
 def load_initial_draft_weights(draft_model: torch.nn.Module, path: str) -> Path:
     """Load published draft weights, including a compatible EAGLE3 -> 3.1 warm start.
 
@@ -357,6 +378,8 @@ def load_initial_draft_weights(draft_model: torch.nn.Module, path: str) -> Path:
 
 # 按 ckpt_step 或 latest tracker 定位 iter_XXXXXXX/model；没有可恢复文件时返回 None。
 # 不能仅根据 load_path 字符串非空就认定权重一定会加载。
+# Eagle3Trainer 用返回值判断是否需 teacher 初始化 head，load 用同一解析结果读取 DCP。
+# tracker 存在但内容不是整数时 int 会报错，软解析不意味着吞掉一切损坏文件。
 def resolve_resume_model_dir(args: Any) -> Path | None:
     """Model directory ``training.load_path`` resolves to, or None if there is nothing to resume.
 
@@ -394,6 +417,8 @@ def resolve_resume_model_dir(args: Any) -> Path | None:
 
 # 先加载模型，再按续训模式加载优化器、可选 scheduler、RNG 和 metadata 并返回载荷。
 # 模型已恢复而 optimizer 缺失/失败必须终止：旧 FP32 master 会在下一步覆盖已恢复模型。
+# 两类 Trainer 创建 optimizer/scheduler 后调用，随后必须接 finalize_load；返回 None 还包括模型读取失败。
+# 已经部分写入模型的 DCP 加载异常不会在这里回滚，None 不能当作“模型必然仍为初始状态”的证明。
 def load(actor: Any) -> dict[str, Any] | None:
     """Load checkpoint from disk.
 
@@ -497,6 +522,7 @@ def load(actor: Any) -> dict[str, Any] | None:
 
 # continual training 优先从旧 optimizer 取精确 master，但恢复新 param_groups 并清空 Adam moments。
 # 旧优化器不可用时从 BF16 模型同步 master 兜底，此路径有精度损失。
+# 仅 finalize_load 的 continual_training 分支进入；优先取高精度权重，但清空历史 Adam 状态并保留新超参。
 def _restore_fp32_master_params(actor: Any, optim_dir: Path) -> None:
     """Sync BF16Optimizer's fp32 master params after model-only checkpoint load.
 
@@ -554,6 +580,7 @@ def _restore_fp32_master_params(actor: Any, optim_dir: Path) -> None:
 
 # 普通续训恢复 RNG/global_step/start_step；continual training 保持新进度并单独同步 master。
 # 最后 CUDA synchronize + barrier，保证所有 rank 恢复完成再进入训练。
+# Eagle3Trainer/DFlashTrainer 的 init_model 共同调用，所有 rank 即使没有 payload 也要进入 barrier。
 def finalize_load(actor: Any, checkpoint_payload: dict[str, Any] | None) -> None:
     if checkpoint_payload is None:
         dist.barrier()
@@ -596,6 +623,8 @@ def finalize_load(actor: Any, checkpoint_payload: dict[str, Any] | None) -> None
 
 # 所有 rank 集体保存模型、优化器和 scheduler 到独立 DCP 目录，rank 0 写 RNG/元数据/tracker。
 # 目录步号是传入 step+1；tracker 最后写表示这次保存的发布点，首尾 barrier 协调参与者。
+# Trainer.save_model 在全组 RPC 中进入本函数；模型、优化器和 scheduler 分开目录，使续训与仅权重再训练
+# 能够选择不同恢复语义，但不构成多个目录共同原子提交。
 def save(actor: Any, step: int) -> None:
     """Save checkpoint to disk.
 

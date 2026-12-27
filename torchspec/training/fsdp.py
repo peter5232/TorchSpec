@@ -33,6 +33,7 @@ from torchspec.utils.logging import logger
 
 # 先将 bucket 除指定 DP 因子，再异步 SUM 归约，返回 future 中的 tensor 给 DDP。
 # USP 需要把 SP 的局部贡献相加，而不是再平均一次 SP 数量。
+# apply_fsdp2 在 USP+REPLICATE 下注册，实际由 DDP backward 触发；返回 Future 是框架通信协议。
 def _allreduce_with_divide_factor_hook(state: dict, bucket: dist.GradBucket):
     # bucket 将若干参数梯度拼成通信缓冲；不是序列 token 的 batch，也不是一次 optimizer.step。
     # 例如 DP=2、SP=2，四 rank 对同一标量参数的局部贡献为 [1,3,2,6]，
@@ -52,6 +53,7 @@ def _allreduce_with_divide_factor_hook(state: dict, bucket: dist.GradBucket):
 
 # 上下文内将新参数注册到指定设备；退出时 finally 恢复全局 register_parameter。
 # include_buffers=True 已直接使用 device 上下文并提前返回，下方保留的 buffer patch 分支通常不被执行。
+# init_empty_weights 通过此上下文包住 draft 构造；yield 期间的全局补丁不是模型实例属性。
 @contextmanager
 def _init_on_device(device: torch.device, include_buffers: Optional[bool] = False):
     # include_buffers=True 直接用设备上下文，连构造中的 tensor 工厂默认设备也受影响。
@@ -69,6 +71,8 @@ def _init_on_device(device: torch.device, include_buffers: Optional[bool] = Fals
         old_register_buffer = nn.Module.register_buffer
 
     # 先按 Module 原语登记参数，再保留参数类型和 requires_grad 将其换成目标设备版本。
+    # 该闭包被临时安装到 nn.Module.register_parameter，由各层构造中的参数赋值间接触发。
+    # param=None 仍交给原方法登记，不把可选参数槽错误地实体化。
     def register_empty_parameter(module, name, param):
         # meta tensor 记录形状/dtype/stride，没有可复制的参数数值；后续不能靠 .to(cuda)
         # 从中“找回初始化值”。这一步还保留 requires_grad，让冻结 embedding 不被误解冻。
@@ -80,6 +84,8 @@ def _init_on_device(device: torch.device, include_buffers: Optional[bool] = Fals
             module._parameters[name] = param_cls(module._parameters[name].to(device), **kwargs)
 
     # 保留 persistent 标志注册 buffer，再搬到目标设备；属于下方保留的补丁实现。
+    # 保留分支与原 register_buffer 的 persistent 约定一致；当前 include_buffers=True 已在函数前端返回，
+    # 因此正常控制流不会安装此闭包，不能把它描述成默认 meta 构造一定执行的步骤。
     def register_empty_buffer(module, name, buffer, persistent=True):
         old_register_buffer(module, name, buffer, persistent=persistent)
         if buffer is not None:
@@ -94,8 +100,10 @@ def _init_on_device(device: torch.device, include_buffers: Optional[bool] = Fals
         tensor_constructors_to_patch = {}
 
     # 创建强制使用目标 device 的构造器闭包，供需要 patch torch 工厂函数的路径使用。
+    # 仅返回工厂代理，真正分配发生在 wrapper 被调用时；当前前置早退使对应 buffer 补丁路径不可达。
     def patch_tensor_constructor(fn):
         # 转发工厂调用的其他参数，仅覆盖 device；返回原工厂在指定设备创建的 tensor。
+        # 闭包捕获单个 fn 和外层 device，返回值完全由原工厂决定；显式传入的 device 也会被覆盖。
         def wrapper(*args, **kwargs):
             kwargs["device"] = device
             return fn(*args, **kwargs)
@@ -124,6 +132,7 @@ def _init_on_device(device: torch.device, include_buffers: Optional[bool] = Fals
 
 
 # 用 meta 设备包装模型构造，只建立参数形状/类型而不分配实际权重存储。
+# Trainer._get_init_weight_context_manager 返回此工厂供非零 rank 调用；退出不自动装入真实权重。
 @contextmanager
 def init_empty_weights(include_buffers: bool = False):
     """Context manager that initialises models on the meta device (no memory).
@@ -137,6 +146,8 @@ def init_empty_weights(include_buffers: bool = False):
 
 # rank 0 搬已有权重，其他 rank to_empty 实体化空存储，再 broadcast_from_rank0 设置全量状态。
 # buffer 额外广播；CPU offload 时参数移 CPU，buffer 留在当前 CUDA，满足计算侧常量访问。
+# Eagle3Trainer 与 DFlashTrainer 的 init_model 在 apply_fsdp2 后调用；返回仍是传入的模型对象，
+# 赋值给局部 model 不会构造一份新网络，后续 optimizer 因而持有已填充的参数。
 def fsdp2_load_full_state_dict(model, full_state, device_mesh, cpu_offload):
     """Load a full state dict into an FSDP2 model, broadcasting from rank 0.
 
@@ -185,6 +196,7 @@ def fsdp2_load_full_state_dict(model, full_state, device_mesh, cpu_offload):
 
 # REPLICATE 仅复制模型并归约梯度，USP 可注册除 DP 数而非总 rank 数的通信 hook。
 # FULL_SHARD 按给定子模块先分片再包根模型，并分别配置参数计算 dtype 和梯度归约 dtype。
+# 两个模型 Trainer 的 init_model 选择 mesh/子模块；本函数只包装梯度通信与分片，不负责加载权重。
 def apply_fsdp2(
     model,
     mesh=None,

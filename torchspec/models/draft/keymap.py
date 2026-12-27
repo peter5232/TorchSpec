@@ -35,6 +35,7 @@ DRAFT_WEIGHT_KEY_REMAP = [
 
 
 # 依次匹配内部前缀并替换第一个命中项，如 midlayer.→layers.0.；未知键原样保留。
+# checkpoint 往返测试用它构造服务命名样本；真正导出还可能需要模型特有转换，尤其 latent experts 的拆分和 DFlash2 配置布局。
 def to_export_keys(tensors: dict) -> dict:
     """Rename internal draft keys to HF/SGLang export names (forward direction)."""
     # 新建的是容器，值仍指向同一 tensor；改输出张量会影响原字典中的对应值。
@@ -54,6 +55,7 @@ def to_export_keys(tensors: dict) -> dict:
 
 # 先保留目标模型已认识的键，仅对未知键尝试反向前缀，并确认候选确实存在。
 # 例如 EAGLE3 自有 norm.weight 不能被误改成 DFlash 的 final_norm.weight。
+# training/checkpoint.py 在加载初始草稿权重时调用；未知键保留给后续严格检查，不能在这里直接丢弃而掩盖拼写或模型不匹配。
 def to_internal_keys(tensors: dict, model_keys: Collection[str]) -> dict:
     """Rename exported draft keys back to internal names (reverse direction).
 

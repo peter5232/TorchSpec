@@ -44,6 +44,7 @@ class Eagle3TargetOutput:
 
     # 只导出非 None 的可选张量，加上必须的 hidden/input_ids，形成传输或存储使用的扁平字段字典。
     # input_ids_cpu 是可复用 CPU 副本，用于 loss mask 扫描避免 GPU→CPU 再搬一次。
+    # 把采集结果转换成传输/缓存能接收的 tensor 字典；可选字段为 None 时省略，保留的值不 clone，不会顺便移动设备。
     def to_tensor_dict(self) -> dict[str, torch.Tensor]:
         tensors = {
             "hidden_states": self.hidden_states,
@@ -66,10 +67,12 @@ class Eagle3TargetModel(ABC):
     """
 
     # 初始化待配置的辅助层列表，后续设置后才能知道要捕获哪几路教师特征。
+    # HFTargetModel 的构造器先调用；aux_hidden_states_layers=None 表示尚未选层，生成数据前需 set_aux_hidden_states_layers。
     def __init__(self):
         self.aux_hidden_states_layers = None
 
     # 抽象后端构造契约：接受模型位置、dtype、device 与缓存参数，具体后端负责加载策略。
+    # 教师后端的抽象加载接口；具体 HFTargetModel 决定设备/TP 布局，调用方通过返回对象设置捕获层并生成特征。
     @classmethod
     @abstractmethod
     def from_pretrained(
@@ -85,6 +88,7 @@ class Eagle3TargetModel(ABC):
         """
 
     # 抽象数据生成契约：输入 token/attention/loss mask，输出隐藏态与监督所需元数据。
+    # HFRunner 依赖此抽象采集契约；返回 Eagle3TargetOutput 而不是 token 生成结果，生产数据供后续训练包装器消费。
     @abstractmethod
     def generate_eagle3_data(
         self,
@@ -98,6 +102,7 @@ class Eagle3TargetModel(ABC):
 
     # 未指定时选 [1,L//2-1,L-4] 三路教师层；显式列表支持 DFlash 等更多路特征。
     # 拒绝空列表，层号表示实际 decoder block 索引，不是 HF hidden_states 中含 embedding 的索引。
+    # HFRunner 初始化教师后设置捕获层；保存列表顺序就是后续拼接 hidden 的通道顺序，不能只当无序集合。
     def set_aux_hidden_states_layers(
         self, aux_hidden_states_layers: Optional[List[int]] = None
     ) -> None:
@@ -125,11 +130,13 @@ class Eagle3TargetModel(ABC):
 
 class HFTargetModel(Eagle3TargetModel):
     # 包装已构造的 HF 模型并继承辅助层配置字段，不重新加载或复制模型参数。
+    # from_pretrained 用加载好的完整教师构造适配对象；此类不是 nn.Module，参数/eval/设备操作仍针对 self.model。
     def __init__(self, model: nn.Module):
         super().__init__()
         self.model = model
 
     # TP>1 时传 auto tp_plan 和指定 device_mesh，单卡则使用 device_map，再交 HF 完成加载。
+    # HFRunner 的 HF 后端加载入口；TP>1 时交 HF 自动切分并传 mesh，单卡/非 TP 才使用 device_map。
     @classmethod
     def from_pretrained(
         cls,
@@ -166,6 +173,7 @@ class HFTargetModel(Eagle3TargetModel):
         return cls(target_model)
 
     # 按常见模型包装层定位 decoder blocks，找不到时显式报错以防 hook 注册在错误模块。
+    # generate_eagle3_data 注册辅助层 hook 前调用；返回真实 block 列表，索引对应 block 输出而非 HF hidden_states 中含 embedding 的偏移编号。
     def _get_transformer_layers(self):
         """
         Helper to find the module list containing the transformer layers.
@@ -183,6 +191,7 @@ class HFTargetModel(Eagle3TargetModel):
             )
 
     # 定位 norm/ln_f 等 final norm 模块，捕获其输出才能直接接教师 LM head。
+    # generate_eagle3_data 单独注册末层 hook；必须找到实际 norm，不能将最后 block 输出误当 post-norm 教师目标。
     def _get_final_norm(self) -> nn.Module:
         """
         Helper to find the final norm layer (post-transformer, pre-lm_head).
@@ -201,6 +210,7 @@ class HFTargetModel(Eagle3TargetModel):
 
     # 在 no_grad 下注册指定 block 和 final norm hook，关闭 cache/全层返回后执行一次 teacher forward。
     # finally 移除 hook，验证捕获数量，再按配置顺序拼成 [B,S,K*H]；last_hidden_states 是 post-norm。
+    # HFRunner 调用后将返回特征送缓存/训练；output_hidden_states=False 只保留选定 hook 输出，避免整模型每层激活列表常驻。
     @torch.no_grad()
     def generate_eagle3_data(
         self,
@@ -218,8 +228,10 @@ class HFTargetModel(Eagle3TargetModel):
         handles = []
 
         # 为每个 layer_idx 创建独立闭包，避免循环变量晚绑定导致多层覆盖同一字典项。
+        # 返回的闭包交给对应层 register_forward_hook；layer_idx 是该闭包自己的绑定，捕获值以 block 编号作字典键。
         def get_hook(layer_idx):
             # 兼容 block 的 Tensor/tuple 返回，将首个隐藏态保存到对应层号，不拷贝所有层激活。
+            # 对应 block 的 forward 完成后触发；写本次 captured_states，不拼接、不转设备，统一搬运在模型 forward 结束之后。
             def hook(module, input, output):
                 if isinstance(output, tuple):
                     hidden = output[0]
@@ -230,12 +242,15 @@ class HFTargetModel(Eagle3TargetModel):
             return hook
 
         # 保存 final norm 的输出供教师 head 使用，避免重复 norm 或误用最后 block 的 pre-norm 状态。
+        # final norm 完成时保存其输出，作为 last_hidden_states；aux hook 可能抓到同一末层 block，但那仍是 norm 之前的另一种特征。
         def norm_hook(module, input, output):
             last_hidden["value"] = output
 
         layers = self._get_transformer_layers()
         target_indices = self.aux_hidden_states_layers
 
+        # 注册阶段位于 try 之前：若后续层号越界或 final norm 定位失败，已注册 hook 不会进入下方 finally 清理。
+        # 因而配置层号与模型结构应在采集前确认；这里并不是覆盖所有初始化异常的资源管理器。
         for idx in target_indices:
             if 0 <= idx < len(layers):
                 handles.append(layers[idx].register_forward_hook(get_hook(idx)))

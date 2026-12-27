@@ -121,10 +121,12 @@ def _build(config_dict):
 
 # Transformers 5 在 post_init 中通常填绑定表，草稿自己构造模块，因此显式空表是这里依赖的加载约定。
 class TestTiedWeightsKeysDeclared(unittest.TestCase):
+    # 直接检查两个基类的 HF 兼容声明；这是结构约定测试，真正加载行为由下方四家族 save/from_pretrained 往返测试覆盖。
     def test_base_classes_declare_an_empty_mapping(self):
         self.assertEqual(Eagle3DraftModel.all_tied_weights_keys, {})
         self.assertEqual(DFlashDraftModel.all_tied_weights_keys, {})
 
+    # 用 Auto 工厂创建四个真实草稿，确认各自继承空绑定映射；此断言不等价于权重已经成功恢复。
     def test_every_family_exposes_the_mapping(self):
         for name, config_dict in DRAFT_FAMILIES.items():
             with self.subTest(family=name):

@@ -65,6 +65,7 @@ def multi_turn_data():
     return input_ids_list, loss_mask_list
 
 
+# 直接按原始逐位置 mask 计数，不调用 pack/unpack；与生产压缩掩码扫描比较，才能独立发现区间解析偏一。
 def _count_expected(input_ids_list, loss_mask_list):
     """Reference implementation: straightforward per-token counting."""
     counts = Counter()
@@ -79,6 +80,7 @@ def _count_expected(input_ids_list, loss_mask_list):
 class TestCountTokenFrequencies:
     """Tests for _count_token_frequencies."""
 
+    # 三条含重复 token 的数据经 pack/serialize 进入生产计数器；完整 Counter 比较同时保护频次和入选 token 集合。
     def test_packed_loss_mask_format(self, sample_data):
         """Counting with packed_loss_mask should match the reference."""
         input_ids_list, loss_mask_list = sample_data
@@ -89,6 +91,7 @@ class TestCountTokenFrequencies:
 
         assert result == expected
 
+    # 每条数据包含两段不相邻监督区间；与逐 token 参考比较，防止扫描器跳过前轮或把间隔 prompt 计入。
     def test_multi_turn_packed_loss_mask(self, multi_turn_data):
         """Multi-turn conversations with alternating segments should count correctly."""
         input_ids_list, loss_mask_list = multi_turn_data
@@ -99,6 +102,7 @@ class TestCountTokenFrequencies:
 
         assert result == expected
 
+    # 先扣掉也曾出现在监督区的 ID，只检查“从未被监督”的 token 不出现；同一 ID 在 mask=0 出现并不要求全局禁用它。
     def test_only_masked_tokens_counted(self, sample_data):
         """Tokens where loss_mask == 0 must not appear in the result."""
         input_ids_list, loss_mask_list = sample_data
@@ -128,6 +132,7 @@ class TestCountTokenFrequencies:
         result = _count_token_frequencies(prompts)
         assert len(result) == 0
 
+    # [10,20,10] 全监督应把10计两次；生产计数不能退化成只记录唯一 ID 的集合。
     def test_all_ones_loss_mask(self):
         """All-ones loss_mask should count every token."""
         prompts = _make_prompts([[10, 20, 10]], [[1, 1, 1]])
@@ -165,6 +170,7 @@ class TestCountTokenFrequencies:
 class TestGenerateVocabMapping:
     """Tests for generate_vocab_mapping end-to-end."""
 
+    # 目标200词、草稿5词进入真实 generate_vocab_mapping；只锁定 d2t/t2d 的长度，词义一致性由后两个测试检查。
     def test_output_shapes(self, sample_data):
         input_ids_list, loss_mask_list = sample_data
         prompts = _make_prompts(input_ids_list, loss_mask_list)
@@ -226,6 +232,7 @@ class TestGenerateVocabMapping:
 class TestProcessTokenDictToMappings:
     """Tests for process_token_dict_to_mappings."""
 
+    # 直接 Counter(10:5,20:3,30:1) 跳过采样扫描；恢复 arange+d2t 后必须恰好得到这三词，防止把 offset 当绝对 ID。
     def test_basic(self):
         token_dict = Counter({10: 5, 20: 3, 30: 1})
         d2t, t2d = process_token_dict_to_mappings(

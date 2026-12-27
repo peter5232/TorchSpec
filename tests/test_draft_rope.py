@@ -66,10 +66,12 @@ def _declared_theta(raw):
 # DFlash 的独立 config 仍用顶层值，Transformers 5 的 LlamaConfig 把值移进 rope_parameters。
 # 分别检查 50000、1000000，以及无声明时默认 10000 或显式请求 None。
 class TestResolveRopeTheta(unittest.TestCase):
+    # DFlashConfig 仍保留顶层50000，调用 resolve_rope_theta 应取它；这是旧字段布局的兼容路径。
     def test_prefers_top_level_attribute(self):
         cfg = DFlashConfig(rope_theta=50000.0)
         self.assertEqual(resolve_rope_theta(cfg), 50000.0)
 
+    # LlamaConfig 把1000000迁入嵌套字段后，先确认顶层缺失，再检查解析器仍得到该值，防止退回10000。
     def test_falls_back_to_rope_parameters(self):
         # transformers 5.x absorbs a top-level rope_theta into rope_parameters,
         # leaving no attribute for the naive read to find.
@@ -77,6 +79,7 @@ class TestResolveRopeTheta(unittest.TestCase):
         self.assertIsNone(getattr(cfg, "rope_theta", None))
         self.assertEqual(resolve_rope_theta(cfg), 1000000.0)
 
+    # 删除 DFlash 顶层 theta 造出无声明配置；分别检查默认10000和调用者显式 default=None 都得到保留。
     def test_default_when_declared_nowhere(self):
         cfg = DFlashConfig()
         del cfg.rope_theta
@@ -95,6 +98,7 @@ class TestResolveRopeTheta(unittest.TestCase):
 class TestShippedDraftConfigs(unittest.TestCase):
     """Every config in configs/draft_models/ must resolve to the base it declares."""
 
+    # 用真实 JSON 原文作预期，经过 AutoDraftModelConfig 再解析；避免只测手造对象而漏掉 Transformers 配置转换造成的字段丢失。
     def test_declared_theta_is_what_resolves(self):
         paths = sorted(glob.glob(os.path.join(DRAFT_CONFIG_DIR, "*.json")))
         self.assertGreater(len(paths), 0, "no draft configs found")
@@ -112,6 +116,7 @@ class TestShippedDraftConfigs(unittest.TestCase):
 class TestAttentionUsesResolvedTheta(unittest.TestCase):
     """Each rotary construction path must reach the resolved base, not the default."""
 
+    # 以64宽小 Llama 和完整 YaRN 参数构造真实 attention；检查 rotary.base 接到1000000，验证配置解析与构造器的连接。
     def test_llama_yarn_path(self):
         cfg = LlamaConfig(
             hidden_size=64,
@@ -124,6 +129,7 @@ class TestAttentionUsesResolvedTheta(unittest.TestCase):
         cfg.target_hidden_size = 64
         self.assertEqual(LlamaAttention(cfg).rotary_emb.base, 1000000.0)
 
+    # MLA 用独立 rope/nope 维与50000底数；断言共享 rotary 构造器没有因为低秩注意力路径而忽略 theta。
     def test_deepseek_mla_yarn_path(self):
         cfg = DeepseekV3Config(
             hidden_size=64,
@@ -139,6 +145,7 @@ class TestAttentionUsesResolvedTheta(unittest.TestCase):
         )
         self.assertEqual(DeepSeekMLAAttention(cfg).rotary_emb.base, 50000.0)
 
+    # DFlash 两个 KV 头配四个 Q 头、theta=1000000；检查其独立 rotary 类同样采用生产解析值。
     def test_dflash_path(self):
         cfg = DFlashConfig(
             hidden_size=64,

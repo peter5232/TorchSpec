@@ -193,6 +193,8 @@ class InferenceConfig:
 
     # 明确配置优先；否则仅 vLLM 默认视为 final norm 前的特征。
     # 如果把 pre-norm 特征直接乘 lm_head，会改变 teacher 分布；因此这不是无关紧要的元信息。
+    # 这是配置对象的查询接口；当前扁平化路径在 config_to_flat_args 内独立处理同一默认语义，并为 offline 保留元数据决策。
+    # 返回 True 意味着训练端重建 teacher logits 时还需 final norm，并不是要求此方法执行 norm。
     def resolve_last_hidden_states_prenorm(self) -> bool:
         """Whether last_hidden_states from the engine are pre-norm.
 
@@ -218,6 +220,8 @@ class HFInferenceConfig:
 
 
 # 提前拒绝非正批大小；零批次会导致调度看似运行却永远不产出训练样本。
+# 由 load_config 与训练批次校验一起执行；推理 batch 控制一次采集提交量，独立于训练 micro/global batch。
+# 例如推理每批 8 条可以供训练端多次取 2 条，不要求两个 batch 参数相等。
 def _validate_inference_batch_config(config: DictConfig) -> None:
     if config.inference.inference_batch_size <= 0:
         raise ValueError(

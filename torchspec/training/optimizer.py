@@ -30,6 +30,8 @@ from torchspec.utils.logging import print_on_rank0
 
 
 # 普通 tensor 用 foreach 批量复制；任一端包含 DTensor 时逐对 copy_ 保留分布式张量语义。
+# 由 step 的梯度转换/参数回写和 sync_fp32_params_from_model 共用；调用者负责两列表顺序一致。
+# DTensor 分支的 strict zip 还校验数量，不按参数名自动匹配，也不分配目标张量。
 def _copy_tensors_(destinations, sources):
     has_dtensor = any(isinstance(tensor, DTensor) for tensor in destinations) or any(
         isinstance(tensor, DTensor) for tensor in sources
@@ -44,6 +46,8 @@ def _copy_tensors_(destinations, sources):
 class BF16Optimizer:
     # 只为 requires_grad 参数建立 FP32 master 与复用梯度 buffer，冻结 teacher/embedding 不进入优化器。
     # 要求 fused AdamW 支持设备端 found_inf，随后绑定 warmup/decay 调度器。
+    # Eagle3Trainer/DFlashTrainer 在分布式包装及权重广播后创建本对象；保存引用的 model_params
+    # 与 fp32_params 顺序供 checkpoint._fp32_param_names 按可训练参数名配对，冻结集合须保持一致。
     def __init__(
         self,
         model,
@@ -95,6 +99,8 @@ class BF16Optimizer:
     # 把模型梯度拷到 FP32 buffer，裁剪后检测非有限范数，并跨 rank MAX 保证一致跳过更新。
     # AdamW 的 found_inf 跳过参数、moment、weight decay 更新；此封装仍推进 scheduler 并清梯度。
     # 最后将 FP32 master 回写模型；返回的是裁剪前范数，不是裁剪后范数。
+    # Trainer._train_core_from_queue 仅在累积窗口最后一次 backward 后调用；本函数不执行 backward。
+    # closure 当前未执行，返回张量保留在设备上，可供 Eagle 延迟汇总或 DFlash 即时读取。
     def step(self, closure=None):
         """Perform optimizer step with gradient clipping.
 
@@ -163,6 +169,8 @@ class BF16Optimizer:
         return grad_norm
 
     # 同时清 AdamW master 梯度与模型梯度，set_to_none 决定释放引用还是原地清零。
+    # 这是显式清梯度接口；正常 step 已分别清理两套 .grad，不依赖外层循环再调用本方法。
+    # set_to_none=False 仅清已有梯度，不为原本 None 的参数创建零梯度，因此仍保留未参与计算的区别。
     def zero_grad(self, set_to_none=True):
         self.optimizer.zero_grad(set_to_none=set_to_none)
         for p in self.model_params:
@@ -172,36 +180,44 @@ class BF16Optimizer:
                 p.grad.zero_()
 
     # 载入底层 AdamW 状态并由 rank 0 记录日志；独立 master 参数由 checkpoint 包装器恢复。
+    # checkpoint.OptimizerState.load_state_dict 是恢复调用方；加载 Adam 状态后还要按名称复制 fp32_params。
+    # 因此此方法单独成功不能说明下一次回写模型时会使用已恢复的 master 权重。
     def load_state_dict(self, state_dict):
         self.optimizer.load_state_dict(state_dict)
         print_on_rank0("Successfully loaded optimizer state_dict.")
 
     # 把当前模型参数复制到 master；用于只恢复模型后防止旧 master 覆盖新权重。
     # 从 BF16 升回 FP32 不会恢复已损失的低位，能用检查点中的 master 时应优先用它。
+    # checkpoint._restore_fp32_master_params 在无法取回高精度 master 时使用这一有损兜底；不重置 Adam 状态。
     def sync_fp32_params_from_model(self):
         """Reinitialize fp32_params from model params. Call after loading model checkpoint."""
         with torch.no_grad():
             _copy_tensors_(self.fp32_params, self.model_params)
 
     # 返回 AdamW 的 moments/参数组等状态；不包含独立 master 数值和调度器，保存方需分别处理。
+    # 由 checkpoint.OptimizerState 打包，底层字典包含 Adam 的步数及一二阶矩，不能替代模型 state_dict。
     def state_dict(self):
         return self.optimizer.state_dict()
 
     # 读取第一个 AdamW 参数组当前 lr，供训练指标记录。
+    # 两类 Trainer 在 optimizer.step 后读取，所以日志反映 scheduler 已设置的下一步学习率。
     def get_learning_rate(self):
         return self.optimizer.param_groups[0]["lr"]
 
     # 直接暴露底层优化器 state 字典，保持已有调用方访问 Adam 状态的接口。
+    # 这是兼容属性访问而非快照；修改返回映射会直接修改 Adam 状态，读取本身不做设备同步。
     @property
     def state(self):
         return self.optimizer.state
 
     # 返回底层参数组引用；其中 params 指向 FP32 master，并非模型 BF16 参数列表。
+    # checkpoint 等调用者可以透过该接口读参数组；返回可变列表，修改 lr 会影响后续更新。
     @property
     def param_groups(self):
         return self.optimizer.param_groups
 
     # 暴露当前 scheduler 对象，便于 Trainer 单独保存/恢复学习率步数。
+    # 两类 Trainer 初始化后保存这一对象引用到 self.lr_scheduler，供 LRSchedulerState 单独序列化。
     @property
     def lr_scheduler(self):
         return self.scheduler

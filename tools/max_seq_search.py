@@ -36,6 +36,8 @@ from torchspec.utils.memory import available_memory, clear_memory
 
 
 # 构造 [B,S,3H] 辅助状态和 [B,S,H] 目标状态；loss 可覆盖随机约八成位置，或仅尾部指定比例。
+# 由 test_seq_len 每轮创建；三个辅助层直接拼为 3H，未根据任意草稿配置动态读取采集层数。
+# 尾部 loss_ratio 只改变监督位置数量，不裁掉前面的上下文注意力；例如 S=1000、ratio=.01 仍处理整段，只监督最后 10 个位置。
 def create_synthetic_batch(
     batch_size: int,
     seq_len: int,
@@ -73,6 +75,8 @@ def create_synthetic_batch(
 
 
 # 显式配置优先，否则从 target 推导 draft 配置；加载并冻结 teacher embedding，再构建 EAGLE3 训练包装。
+# main 负责调用后切 train() 并创建 BF16Optimizer；本函数只装配模型和冻结 embedding。
+# 显式 draft_config 路径下不会应用 draft_vocab_size 覆盖；trust_remote_code 虽在签名中，本函数没有把它传入内部加载调用。
 def create_eagle3_model(
     target_model_path: str,
     draft_config_path: Optional[str] = None,
@@ -137,6 +141,8 @@ def create_eagle3_model(
 
 
 # 使用指定 teacher LM head，否则退到 draft 的头；按词表裁剪状态构造目标并收集多步 loss。
+# test_seq_len 在每个合成 batch 上调用，返回展开各深度的 loss 列表，再交反向函数加权。
+# 这里没有复制 Eagle3Trainer 的时间移位预处理，合成 hidden 也无语义一致性；适合容量试验，不用于比较真实训练 loss。
 def run_eagle3_forward(
     model: nn.Module,
     batch: dict,
@@ -176,6 +182,8 @@ def run_eagle3_forward(
 
 
 # 衰减加权各步 loss 并除 accumulation_steps 后执行反向和 step；这里每次调用仍会更新，不实现多次调用后才 step 的累积调度。
+# test_seq_len 每轮调用一次；depth=0,1,2 的权重为 1,.8,.64，后续位置逐渐衰减。
+# 这里只除 accumulation_steps 后立即 step，不负责管理跨多批梯度累积窗口；梯度清理还需核对 BF16Optimizer 的实际行为。
 def run_eagle3_backward_and_update(
     plosses: list[torch.Tensor],
     optimizer: BF16Optimizer,
@@ -190,6 +198,8 @@ def run_eagle3_backward_and_update(
 
 
 # 删除合成 batch 的字段引用，为候选长度之间回收中间张量创造条件。
+# test_seq_len 在完成反向后调用；逐键删除会原地清空字典，不会强制释放别处仍持有的同一个 Tensor。
+# 例如 plosses 变量与 autograd 对象的生命周期不由此函数控制，缓存回收还需 clear_memory。
 def cleanup_batch(batch: dict):
     """Delete batch tensors and free memory."""
     for k in list(batch.keys()):
@@ -197,12 +207,16 @@ def cleanup_batch(batch: dict):
 
 
 # 清空优化器动量/方差缓存，下一次实际 step 会重建；FP32 主参数等其他状态仍存在。
+# 每个候选测试前和 OOM 路径调用；清的是底层 AdamW 状态，模型参数在已完成的 step 中已经改变。
+# 候选之间不是恢复相同初始化权重的独立实验，学习率调度器也没有在这里重置。
 def reset_optimizer_state(optimizer: BF16Optimizer):
     """Reset optimizer state to free memory from momentum/variance buffers."""
     optimizer.optimizer.state.clear()
 
 
 # 在指定长度运行预热和测试步，预热结束后重置峰值统计；OOM 返回失败及简短原因，非 OOM 不当成容量不足。
+# 线性/二分搜索共用的判定函数；成功返回显存峰值（GiB），失败返回 0 和原因供搜索缩小范围。
+# 预热也执行 optimizer.step；如果 test_iters=0，峰值可只剩重置后的常驻量，不能视为完整稳态步骤测量。
 def test_seq_len(
     model: nn.Module,
     optimizer: BF16Optimizer,
@@ -264,6 +278,8 @@ def test_seq_len(
 
 
 # 从低到高按固定网格逐一尝试，首次失败即结束；避免二分先尝试超大张量导致分配器状态干扰后续测试。
+# main 用 --linear 选择本函数；每次成功递增 step_size，第一次 OOM 停止，不回头细分区间。
+# best 初始为对齐后的 lo，最小候选也失败时仍返回该值和 0 显存；不能仅凭 max_seq>0 宣称容量验证成功。
 def linear_search_max_seq_len(
     model: nn.Module,
     optimizer: BF16Optimizer,
@@ -335,6 +351,8 @@ def linear_search_max_seq_len(
 
 
 # 把边界按 step 对齐后做二分，成功点作为 best；网格精度和显存碎片都会影响报告的容量边界。
+# main 默认选择本函数；把可行性视作随长度单调变化，用成功点推进下界、失败点降低上界。
+# 例如步长 1024 时无法区分 4097 与 5000 的边界；缓存、编译和分配碎片还会影响试验可重复性。
 def binary_search_max_seq_len(
     model: nn.Module,
     optimizer: BF16Optimizer,
@@ -409,6 +427,9 @@ def binary_search_max_seq_len(
 
 
 # 加载 draft、BF16Optimizer 和 target LM head，再选择线性/二分搜索；最后报告的是当前合成输入和训练配置下的局部容量。
+# 命令行最终返回搜索得到的整数，由 __main__ 的真假判断变为退出码；这未区分“初始 best”与真正成功点。
+# 结果是单卡合成 EAGLE3 训练容量，未包含 Ray、Mooncake、多卡通信或在线 teacher 的常驻内存。
+# CLI 中 TTT 的英文扩写沿用旧文本；在本实现实际控制的是 EAGLE3 多步展开深度，不是另起一次推理时优化。
 def main():
     parser = argparse.ArgumentParser(
         description="Find maximum sequence length before OOM for Eagle3 training"

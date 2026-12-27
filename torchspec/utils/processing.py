@@ -26,6 +26,8 @@ from torchspec.utils.logging import logger
 
 
 # 默认使用 fast tokenizer，但保留调用方显式 use_fast 值及其他参数，返回 Hugging Face tokenizer。
+# 数据预处理、训练端动态mask及转换工具共享此加载入口；setdefault只补缺省值，显式use_fast=False仍保留。
+# AutoTokenizer可能读取模型仓库中的自定义实现，加载失败原样向调用者传播，不在这里静默换tokenizer。
 def load_tokenizer(name_or_path: str, **kwargs):
     kwargs.setdefault("use_fast", True)
     return AutoTokenizer.from_pretrained(name_or_path, **kwargs)
@@ -34,6 +36,8 @@ def load_tokenizer(name_or_path: str, **kwargs):
 # renderer 优先提供精确边界；否则按 chat template 编码 assistant header 与结束标记。
 # 去掉 header 尾换行后匹配，再返回需要跳过的换行 token 数，避免 BPE 把连续换行合并导致匹配失败。
 # 没有可用模板边界时返回 (None,None,0)，由 mask 解析方决定后续策略。
+# Trainer初始化调用本函数，把返回的header/end/skip交给后续动态assistant mask计算。
+# 教师侧可能展开图片位置，因此匹配针对最终token流；这里产生的是协议标记，不是某条样本的mask。
 def get_assistant_token_ids(
     args,
 ) -> tuple[list[int] | None, list[int] | None, int]:

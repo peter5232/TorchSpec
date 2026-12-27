@@ -47,6 +47,7 @@ from torchspec.training.eagle3_trainer import Eagle3Trainer
 
 
 class _DummyOptimizer:
+    # 训练指标构造只需固定 lr=1e-3；此替身不提供 step，因此用例不覆盖优化器更新。
     def get_learning_rate(self):
         return 1e-3
 
@@ -57,6 +58,7 @@ class _DummyArgs:
 
 # 两个累积步各有三个草稿展开深度。第一步 depth 0 有 10 个有效 token，第二步只有 2 个，
 # 而第二步 depth 1、2 都无有效 token。准确率和接受率需要以有效数作为各深度分母。
+# 为训练/评估聚合复用两份 CPU 向量，第一深度有效数 10 与 2 不等，用来区分 token 加权和批均值。
 def _step_metrics() -> list[dict]:
     return [
         {
@@ -78,6 +80,7 @@ def _step_metrics() -> list[dict]:
 # 当前 fixture 未设置 draft_model，而生产 _aggregate_metrics 先访问 draft_model.modules()；
 # 静态对照可见两条非空 train 聚合用例会在数学断言前触发 AttributeError。保留原行为，不视为通过证据。
 class TestEagle3TrainerAggregation(unittest.TestCase):
+    # 绕开分布式构造并设置统计缓冲；尚缺 draft_model 字段，生产 router 遍历会先失败，不能据本 fixture 宣称数学断言已运行。
     @staticmethod
     def _make_trainer():
         trainer = object.__new__(Eagle3Trainer)
@@ -89,6 +92,7 @@ class TestEagle3TrainerAggregation(unittest.TestCase):
         trainer._metric_buffers = []
         return trainer
 
+    # 意图用真实聚合求 7/12 和 8/12，collective 仅 no-op；当前 fixture 缺字段是执行前置限制，保留原测试行为。
     @mock.patch("torchspec.training.eagle3_trainer.dist.get_rank", return_value=0)
     @mock.patch(
         "torchspec.training.eagle3_trainer.dist.all_reduce",
@@ -125,6 +129,7 @@ class TestEagle3TrainerAggregation(unittest.TestCase):
         self.assertAlmostEqual(metrics["train/avg_loss"], 7.0 / 3.0, places=6)
         self.assertAlmostEqual(metrics["train/grad_norm"], 3.0, places=6)
 
+    # 0.75 是错误均值的明确反例，期望生产输出不同；本用例同样受 _make_trainer 缺 draft_model 限制。
     @mock.patch("torchspec.training.eagle3_trainer.dist.get_rank", return_value=0)
     @mock.patch(
         "torchspec.training.eagle3_trainer.dist.all_reduce",
@@ -146,12 +151,14 @@ class TestEagle3TrainerAggregation(unittest.TestCase):
 # 沿用同一组数，把两个训练累积步解释为两个 eval cache chunk，监督数不等时得到同一组加权指标。
 # 同样以 no-op 替代集体归约，无真实 eval forward。
 class TestEagle3TrainerEvalAggregation(unittest.TestCase):
+    # 评估聚合只需 args 的损失权重选择，故最小实例无需模型或 GPU；前向过程未参与这组验证。
     @staticmethod
     def _make_trainer():
         trainer = object.__new__(Eagle3Trainer)
         trainer.args = _DummyArgs()
         return trainer
 
+    # 两缓存 chunk 共享 _step_metrics，不等 token 数要求准确率与 alpha 池化；no-op all_reduce 只验证单 rank 数学。
     @mock.patch("torchspec.training.eagle3_trainer.dist.get_rank", return_value=0)
     @mock.patch(
         "torchspec.training.eagle3_trainer.dist.all_reduce",
@@ -193,17 +200,20 @@ _DRAFT_CONFIG = {
 class TestInitModelInitialDraft(unittest.TestCase):
     """``init_model`` with ``initial_draft_model_path`` set, FSDP2 and the optimizer stubbed out."""
 
+    # 每用例独立临时目录并注册 cleanup，真实 safetensors 文件可用于检验路径与权重来源而不污染仓库。
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
 
+    # 固定 seed 构造宽64的真实 BF16 Eagle3，用不同种子区分发布权重与新初始化值。
     @staticmethod
     def _build_draft(seed):
         torch.manual_seed(seed)
         config = AutoDraftModelConfig.from_dict(dict(_DRAFT_CONFIG))
         return AutoEagle3DraftModel.from_config(config, torch_dtype=torch.bfloat16)
 
+    # 用 to_export_keys 生成发布格式，而非直接保存训练内部键；后续 init_model 必须正确反向映射读取。
     def _publish_draft(self):
         model = self._build_draft(seed=0)
         directory = self.root / "published"
@@ -212,6 +222,7 @@ class TestInitModelInitialDraft(unittest.TestCase):
         return model, directory
 
     # 目标模型文件只写 embedding 权重 [128, 64]，随机种子与发布草稿不同，便于观察哪份权重被选中。
+    # 仅写真实 teacher embedding 文件，seed=99 与发布 seed=0 分离，确保来源优先级断言有辨识力。
     def _write_target(self):
         directory = self.root / "target"
         directory.mkdir()
@@ -222,6 +233,7 @@ class TestInitModelInitialDraft(unittest.TestCase):
 
     # 替换 rank、barrier、FSDP 包装与下发、BF16 优化器和训练 checkpoint 恢复。
     # 测试仍执行生产模型构造与 safetensors 读取，但不涉及分片参数、GPU 训练或恢复旧的 optimizer state。
+    # 调用真实 Eagle3Trainer.init_model，GPU分布式与 optimizer/checkpoint 以替身隔离；返回模型供逐参数检查。
     def _run_init_model(self, initial_draft_model_path, target_dir):
         trainer = object.__new__(Eagle3Trainer)
         trainer.args = Namespace(
@@ -259,6 +271,7 @@ class TestInitModelInitialDraft(unittest.TestCase):
         return trainer
 
     # 逐张量检查非 embedding 权重沿用发布草稿，另查 embedding 来自目标文件且被冻结。
+    # 非 embedding 逐张量等于发布稿，而 embedding 等于 teacher 且冻结，保护初始化覆盖顺序。
     def test_published_draft_is_loaded_and_target_embedding_wins(self):
         published, published_dir = self._publish_draft()
         target_embedding, target_dir = self._write_target()
@@ -275,6 +288,7 @@ class TestInitModelInitialDraft(unittest.TestCase):
         self.assertFalse(trainer.draft_model.embed_tokens.weight.requires_grad)
 
     # 同样提供目标 embedding，但不指定发布草稿作为初始权重。只抽查 head 和已发布 head 不同，属于未误加载的对照。
+    # 不指定 warm start 时仅检查新 head 不等于发布值；这是未误加载对照，不证明随机初始化分布。
     def test_unset_path_leaves_the_draft_freshly_initialized(self):
         published, _ = self._publish_draft()
         _, target_dir = self._write_target()
@@ -287,6 +301,7 @@ class TestInitModelInitialDraft(unittest.TestCase):
         )
 
     # 明确指定不存在的发布目录是输入错误，不允许悄悄回退成随机初始化。
+    # 给不存在目录，要求真实加载路径抛 ValueError；不能静默使用随机 draft 继续昂贵训练。
     def test_bad_path_fails_before_training_starts(self):
         _, target_dir = self._write_target()
 

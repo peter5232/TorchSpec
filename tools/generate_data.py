@@ -54,6 +54,8 @@ CONNECTION_ERROR_KEYWORDS = [
 
 
 # 解析服务地址、并发、采样和断点续写选项；repetition-penalty 在后续实际映射到 presence_penalty。
+# main使用这些参数创建兼容OpenAI的HTTP请求与线程池；concurrency是每服务端额度，num_samples是成功目标数量。
+# argparse只做类型/required校验，温度和max_tokens数值范围在main检查；并非所有无效配置都在这里拒绝。
 def parse_arguments():
     parser = argparse.ArgumentParser(
         description="Re-generate training data using sglang model server"
@@ -126,12 +128,15 @@ def parse_arguments():
 
 
 # 按 4:4:2 的权重为 GPT-OSS 请求抽取推理强度，引入采样变化而非固定运行成本。
+# build_query_kwargs仅在is_gpt_oss时调用；4:4:2权重对应40%/40%/20%，每次请求独立抽样且此脚本不固定随机种子。
 def get_random_reasoning_effort() -> str:
     """Weighted random: LOW(4), MEDIUM(4), HIGH(2)."""
     return random.choices(["low", "medium", "high"], weights=[4, 4, 2], k=1)[0]
 
 
 # 构造非流式 chat 请求，按需加入 top-p、额外 top-k 和推理强度，健康探测可覆盖 max_tokens。
+# call_sglang为每个user轮构造请求；None参数不发送，保留服务端默认，显式0等有效值不会被真假判断丢弃。
+# repetition_penalty在这里映射成presence_penalty，两种后端术语的数学语义不一定等同，读取CLI时需注意实际API字段。
 def build_query_kwargs(args, messages, max_tokens=None):
     effective_max_tokens = max_tokens if max_tokens is not None else args.max_tokens
     query_kwargs = dict(
@@ -156,6 +161,8 @@ def build_query_kwargs(args, messages, max_tokens=None):
 
 
 # 按错误字符串中的固定关键字判断连接类异常；这是启发式分类，不是根据异常类型层次精确判断。
+# handle_result据此移除服务地址，health_check也用它判断“是否只是网络失败”；采用区分大小写的文本关键词启发式。
+# 未匹配不代表服务正常，API配置错误可能仍被健康检查视为可连接。
 def is_connection_error(error_msg: str) -> bool:
     if not error_msg:
         return False
@@ -164,6 +171,9 @@ def is_connection_error(error_msg: str) -> bool:
 
 # 保留 system/user，丢弃原 assistant 并在每个 user 后请求新回答，使后续轮次基于已经再生成的历史。
 # 原地更新输入记录；统计 input_tokens 来自最后一轮响应，output_tokens 是各轮 completion 总和。
+# 线程池的单样本任务；保留system/user，跳过旧assistant，每读到一个user便请求新的assistant并接回上下文。
+# 例如两轮对话第二轮使用新生成的第一轮答案，而非原数据答案；请求失败将status/error写入原data供外层重试。
+# 输入需至少有一个user；空列表或只有system可能在首元素访问/末尾resp使用处失败，不都被内部API异常处理覆盖。
 def call_sglang(args, server_address: str, data: Dict[str, Any], max_tokens=None) -> Dict[str, Any]:
     """Regenerate assistant turns for a single conversation via chat completions."""
     client = OpenAI(base_url=f"http://{server_address}/v1", api_key="None")
@@ -216,6 +226,7 @@ def call_sglang(args, server_address: str, data: Dict[str, Any], max_tokens=None
 
 
 # 发送一 token 的真实请求；连接错误视为不健康，其他业务错误仍可被当作服务可达。
+# wait_for_healthy_servers用1-token问候探测；捕获到非连接类API错误时仍返回True，实际验的是粗粒度连通性。
 def health_check_server(args, server_address: str) -> bool:
     dummy = {"conversations": [{"role": "user", "content": "Hello, how are you?"}]}
     try:
@@ -230,6 +241,7 @@ def health_check_server(args, server_address: str) -> bool:
 
 
 # 持续探测全部地址，至少一个可用就返回；全不可用时每五秒再试，没有总等待期限。
+# main启动和所有地址失效时调用，至少一个地址可用就返回其子集；没有总等待上限，不要求全部服务恢复。
 def wait_for_healthy_servers(args) -> List[str]:
     while True:
         valid = []
@@ -246,6 +258,8 @@ def wait_for_healthy_servers(args) -> List[str]:
 
 
 # 从现有成功输出恢复整数 data_id 集合及上下文统计，跳过空行/坏 JSON；续跑依赖输入行顺序保持不变。
+# main在追加输出前扫描已有JSONL，以整数data_id跳过已处理输入行，并恢复context_length统计。
+# 坏JSON行直接跳过；成功计数看context_length/conversations存在而非status，重复ID记录可能重复计入统计。
 def load_checkpoint(output_file_path: str):
     """Load previously processed IDs and metrics from an existing output file."""
     processed_ids = set()
@@ -280,6 +294,8 @@ def load_checkpoint(output_file_path: str):
 
 
 # 读取待生成输入，按每服务并发上限提交线程任务，立即落盘结果，失败样本有限轮次重试并移除连接故障服务。
+# 先健康探测，再按输入行号筛选目标数量、并发生成、逐条flush及有限重试；输出完成顺序不保证与输入顺序相同。
+# num_samples限制初选记录数量，永久失败后不自动从输入剩余行补足；错误文件每次运行以w打开，成功文件支持追加。
 def main():
     args = parse_arguments()
 
@@ -329,6 +345,8 @@ def main():
     output_mode = "a" if os.path.exists(args.output_file_path) else "w"
 
     # 主调度线程统一处理 Future：失败时更新重试次数或写错误文件，成功时写输出并累加统计，返回需重试的记录。
+    # 主线程消费已完成Future并串行写文件，避免worker同时写JSONL。可重试错误返回原记录，终态错误/成功返回None。
+    # future.result自身的未捕获异常会直接上抛；sample_max_retries=5时计数1..4回队，第5次写错误文件，不是初次之外再试5次。
     def handle_result(future, server_addr, output_fh, error_fh):
         nonlocal valid_servers, success_count, error_count, token_sum, token_min, token_max
 

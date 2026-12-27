@@ -42,6 +42,7 @@ from torchspec.utils.train_dump import dump_eagle3_batch
 
 
 # 返回长度为 n 的深度权重；显式列表必须精确匹配，否则默认第 i 步为 0.8**i。
+# 构造时固定训练权重，_aggregate_eval_metrics 按输出深度再取评估权重；这里只核对长度，不要求权重为正或总和非零。
 def _position_decay_weights(n: int, weights: Optional[list[float]] = None) -> list[float]:
     """Per-position TTT loss weights.
 
@@ -63,6 +64,7 @@ class Eagle3Trainer(Trainer):
     """
 
     # 在公共训练状态上缓存各深度损失权重及其总和，并预留双缓冲 CPU 指标存储。
+    # TrainerActor 在非 DFlash 配置下选择本类；_metric_buffers 初始为空，到首次 CUDA 指标汇总才分配 pinned 存储。
     def __init__(self, args: Namespace):
         super().__init__(args)
         self.target_lm_head: Optional[torch.nn.Module] = None
@@ -75,6 +77,7 @@ class Eagle3Trainer(Trainer):
     # rank 0 加载初始 draft/teacher embedding，其他 rank 用 meta 构造；冻结 embedding 后统一广播。
     # 将训练 wrapper 按 grad_sync_mesh 包装，建立 FP32 master 优化器并恢复检查点，最后载入冻结 teacher head。
     # warm start 的全词表 head 可先用 teacher 补齐旧裁剪词表缺失行；embedding 最后加载以保证 teacher 权重优先。
+    # TrainerActor.init 在所有 rank 建好进程组后调用；返回 0 表示初始化完成，恢复步数存于 global_step。
     def init_model(
         self,
         draft_model_config: AutoDraftModelConfig,
@@ -275,6 +278,7 @@ class Eagle3Trainer(Trainer):
     # ------------------------------------------------------------------
 
     # 从 teacher 同步加载冻结 lm_head；只有输入最后层特征为 pre-norm 时才额外加载 norm。
+    # 由 init_model 调用后再读取 weight/norm 引用供 _forward 使用；各 rank 必须共同参与同步加载。
     def _init_target_lm_head(self, target_model_path: str) -> None:
         """Initialize TargetLMHead for computing logits from last_hidden_states.
 
@@ -298,6 +302,7 @@ class Eagle3Trainer(Trainer):
     # 把 [B,S] token 和 [B,S,H] teacher 末层特征向左移一位并尾部补零，与下一 token 监督对齐。
     # pre-norm 特征先经冻结 norm；裁剪词表路径计算压缩概率，全词表路径传递惰性目标避免常驻 [B,S,V]。
     # 辅助层特征不做同样的左移；位置、attention mask、loss mask 一起传给训练 wrapper。
+    # _train_step 与 eval_forward 共用输入对齐及监督构造；梯度开关由调用方决定，本方法本身未包整段 no_grad。
     def _forward(
         self, batch: dict
     ) -> Tuple[
@@ -356,6 +361,7 @@ class Eagle3Trainer(Trainer):
 
     # 将各展开深度 loss 乘权重后求和，再除 microbatch 累积次数并 backward。
     # 注意这里不除权重总和；日志 avg_loss 除权重和，因而日志尺度与实际反向标量不同。
+    # _train_step 传入模型各深度训练 loss；返回缩放后的图上标量，调用方 detach 后仅用于 dump/统计。
     def _backward(self, plosses: List[torch.Tensor], accumulation_steps: int = 1) -> torch.Tensor:
         # K=2、两深度 loss=[2,3]、权重=[1,.8]：这次 backward 的标量为 2.2。
         # 展示加权均值则是 4.4/1.8，不能以日志标量是否等于 2.2 判断累积缩放对错。
@@ -371,6 +377,7 @@ class Eagle3Trainer(Trainer):
     # ------------------------------------------------------------------
 
     # no_grad 前向返回逐深度 loss、accuracy、有效计数和 alpha 的 detached 向量，不更新优化器。
+    # eval_from_cache 逐 chunk 调用；列表堆成长度为 TTT 深度的一维统计向量，保留计数用于 token 加权。
     def eval_forward(self, batch: dict) -> dict:
         """Single forward pass without backward — returns per-position metrics."""
         # no_grad 只关闭 autograd，不能替代 eval()；直接调用本入口时模式仍由调用者负责。
@@ -384,6 +391,7 @@ class Eagle3Trainer(Trainer):
         }
 
     # 把 CPU 缓存按评估 batch 大小重新 collate，转 GPU 后收集指标；结束后恢复 train 模式。
+    # TrainerActor 经 RayTrainGroup.run_eval 调用；恢复 train() 不在 finally 中，前向异常时模型可能仍处于 eval 模式。
     def eval_from_cache(self) -> dict:
         """Run forward-only eval over all CPU-cached eval samples.
 
@@ -414,6 +422,7 @@ class Eagle3Trainer(Trainer):
     # accuracy 和 alpha 先乘有效 token 数、跨 chunk/rank 累加，再统一相除。
     # 例如 1 个 token 全对与 9 个 token 全错应得 0.1，不能把两个 batch accuracy 平均成 0.5。
     # vloss 则保持 chunk 均值再跨 rank AVG；连续准确率乘积之和只用于估计接受长度。
+    # eval_from_cache 的末尾调用；本地无缓存直接返回，因此分布式调用前必须保证所有 rank 均有可评估数据。
     def _aggregate_eval_metrics(self, all_step_metrics: list[dict]) -> dict:
         if not all_step_metrics:
             return {}
@@ -487,6 +496,8 @@ class Eagle3Trainer(Trainer):
     # ------------------------------------------------------------------
 
     # 调用前向和按累积次数缩放的反向；返回 detached 指标避免汇总列表持有整张计算图。
+    # Trainer._train_core_from_queue 管理窗口边界；这里的 step/batch_idx/num_batches 不决定更新次数，
+    # accumulation_steps 才传入损失缩放，其余定位信息由公共循环和 dump 路径使用。
     def _train_step(
         self,
         batch: dict,
@@ -510,6 +521,7 @@ class Eagle3Trainer(Trainer):
         }
 
     # 把 Eagle 每深度 loss/accuracy 与公共循环抓取的梯度、权重写入统一 debug dump。
+    # Trainer._maybe_dump 已提取 CPU 梯度/权重，再调用此 hook；plosses_raw/acces_raw 来自本次 _train_step。
     def _save_dump_data(
         self,
         *,
@@ -534,6 +546,7 @@ class Eagle3Trainer(Trainer):
 
     # 每优化器步更新 MoE router bias；对准确率/alpha 累加分子分母，对 vloss 取均值。
     # 把所有指标打包成一个 float32 张量，用两个 pinned CPU buffer 轮换非阻塞复制，交给下一步兑现。
+    # 公共循环在 optimizer.step 后进入；router.update_bias 是优化器外的状态更新，指标归约不只是纯读取。
     def _aggregate_metrics(
         self, all_step_metrics: list[dict], step: int, *, grad_norm: torch.Tensor = None
     ) -> dict | DeferredTrainMetrics:
@@ -589,6 +602,7 @@ class Eagle3Trainer(Trainer):
         learning_rate = self.optimizer.get_learning_rate()
 
         # 闭包固定本次 global_step、学习率和深度数，延迟读取时仍生成本步而非下步的指标。
+        # CPU 指标直接调用此闭包，CUDA 路径把它交给 DeferredTrainMetrics.finalize 延后一轮调用。
         def finalize_values(metric_values: list[float]) -> dict:
             return self._build_train_metrics(
                 metric_values,
@@ -631,6 +645,7 @@ class Eagle3Trainer(Trainer):
 
     # 解包 [loss, correct, count, alpha_sum, grad_norm]，用 max(count,1) 避免空监督除零。
     # 连续接受长度近似为 a0+a0*a1+…；如准确率 [0.8,0.5] 得 1.2，并非实测解码吞吐。
+    # 只由 finalize_values 解包已搬到主机的统计；输入布局必须是 4*num_depths+1，函数不额外验证长度。
     def _build_train_metrics(
         self,
         metric_values: list[float],

@@ -67,10 +67,12 @@ def build(family, upgraded, seed=0, *, markov=True, confidence=True):
     return Eagle3DeepseekV2ForCausalLM(DeepseekV3Config(**kwargs))
 
 
+# 将 Markov/confidence/fc_norm 三类新增参数从共享骨干中区分；测试用它填特殊值或制造“只给升级组一部分”的坏文件。
 def upgrade_key(key):
     return key.startswith(("markov_head.", "confidence_head.", "fc_norm."))
 
 
+# 根据家族委托两个真实 checkpoint 加载入口；统一转字符串路径，返回值由测试核对为实际读入的 safetensors 文件。
 def load(model, path, family):
     loader = load_initial_dflash_weights if family == "dspark" else load_initial_draft_weights
     return loader(model, str(path))

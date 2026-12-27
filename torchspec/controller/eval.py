@@ -56,6 +56,7 @@ class EvalSetupState:
 
 
 # 按“距上次实际进展”计超时，而非评估总用时；长任务只要持续收到数据就不会被误判停滞。
+# generate_eval_cache 仅在一次 dispatch 失败后调用；正常返回 None，不更新 last_progress_at，计时重置归外层消费成功路径。
 def _check_idle_timeout(
     dispatched_samples: int, last_progress_at: float, total_samples: int
 ) -> None:
@@ -73,6 +74,7 @@ def _check_idle_timeout(
 
 # 将评估结果写入已有 checkpoint 元数据，并按 simulated_acc_len 更新最佳指示文件。
 # 这里用 step+1 构造目录编号，是与 checkpoint 保存侧配对的约定；阅读时不要擅自改成 step。
+# training_loop 在保存成功后调用并接回新的 best 分数；文件写入错误向上传播，不像权重同步那样吞掉异常。
 def update_checkpoint_eval_meta(
     checkpoint_dir: str | None,
     step: int,
@@ -113,6 +115,7 @@ def update_checkpoint_eval_meta(
 
 # 每分发一批就让训练组取走并缓存，再提交下一小块输入，形成有界的生产消费节奏。
 # 若迟迟凑不齐批次则做空闲超时检查；全部处理后清理控制器评估状态并异步落盘缓存。
+# training_loop 在首次训练数据提交前调用；初始块由 setup_eval 已投递，本函数负责继续补块及逐 rank 排空。
 def generate_eval_cache(
     controller,
     train_group,
@@ -165,6 +168,7 @@ def generate_eval_cache(
 
 
 # 从训练端缓存执行评估，取 rank 0 已汇总的结果写日志；未启用时返回空字典。
+# training_loop 在评估间隔/保存点调用；RayTrainGroup.run_eval 已等待全组归约，因此这里只挑首 rank 结果而非再求平均。
 def run_eval(step: int, train_group, eval_enabled: bool) -> dict:
     """Run forward-only eval from cache. Assumes eval cache is already populated."""
     if not eval_enabled:
@@ -187,6 +191,7 @@ def run_eval(step: int, train_group, eval_enabled: bool) -> dict:
 # 结合验证集大小、历史最佳元数据和缓存路径准备评估状态。
 # 缓存 key 包含数据源、目标模型路径、最大长度和辅助层列表，不是完整配置/权重内容哈希。
 # 所有 rank 都成功加载缓存才算命中，否则先提交有限数量的验证输入等待构建。
+# training_loop 启动阶段调用一次，结果由 generate_eval_cache 消费；缓存命中时不向推理端再提交验证输入。
 def setup_eval(controller, train_group, args, eval_dataset_size: int) -> EvalSetupState:
     """Prepare eval runtime settings and optionally load/submit eval cache input."""
     eval_interval = args.eval_interval

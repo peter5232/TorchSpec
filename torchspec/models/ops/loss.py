@@ -27,6 +27,7 @@ import torch.nn.functional as F
 
 
 # float32 中算 logsumexp(z)-sum(p*z)，即 -sum(p log q)，不显式存 log_softmax 张量。
+# 本文件 forward_kl 系列在得到有效行 logits 后共用；返回 [N]，外层才 sum，保留按有效行归一化的统一接口。
 def _forward_kl_from_logits(logits: torch.Tensor, target_p: torch.Tensor) -> torch.Tensor:
     # q=softmax(z) 时 log q_i=z_i-logsumexp(z)，且 sum(p)=1，故 CE 可写成下面两项。
     # 前提是 target_p 在最后一维已归一化；直接传裁剪后未归一化的 p 会漏掉质量系数。
@@ -37,6 +38,7 @@ def _forward_kl_from_logits(logits: torch.Tensor, target_p: torch.Tensor) -> tor
 
 
 # 先转 float32，用 exp(z-logsumexp(z)) 求概率，稳定处理大 logits 并避免低精度归一化误差。
+# LK 分支生成草稿 q，LazyTarget 分支生成教师 p；输出 FP32，是否冻结教师仍取决于上游张量的图。
 def _softmax_from_logits(logits: torch.Tensor) -> torch.Tensor:
     # 减去 logsumexp 后再 exp，避免直接 exp(1000) 这类溢出；它与 softmax 的数学定义相同。
     # float() 保留 autograd 链，不是 detach；这里只改变计算精度，不决定 teacher 是否冻结。
@@ -45,6 +47,7 @@ def _softmax_from_logits(logits: torch.Tensor) -> torch.Tensor:
 
 
 # dense 头一次线性得到 V 维；low-rank 头先到 rank 再经 up 到 V，不显式构建稠密权重。
+# 所有 fused 损失通过它支持 dense/低秩 head；输入通常为筛选后的 [N,H]，返回 [N,V]，不在这里归一化概率。
 def _project(
     hidden: torch.Tensor,
     lm_head_weight: torch.Tensor,
@@ -61,6 +64,7 @@ def _project(
 
 
 # 对隐藏态最后维 float32 求均方，回原 dtype 后乘 gamma，再执行输出投影；与 draft final norm 对齐。
+# LK 分支共用的 final norm+head 实现；与 draft.compute_logits 保持相同顺序，输入为 pre-norm 输出，不能先在 wrapper 再 norm 一次。
 def _rmsnorm_logits(
     hs_flat: torch.Tensor,
     norm_weight: torch.Tensor,
@@ -79,6 +83,7 @@ def _rmsnorm_logits(
 
 
 # 编译区域内 gather valid_idx，只对 N 个有效 [H] 行归一化/投影，返回 soft CE 总和、argmax 正确数和 N。
+# 提供与 compiled_forward_kl_loss 相同的 sum/correct/count 接口；当前 Eagle3Model 预计算分支选后者，不应凭 sum 名称推断前者已做跨 rank 规约。
 @torch.compile(dynamic=None)
 def compiled_sum_forward_kl_loss(
     prenorm_hidden_states_flat,
@@ -109,6 +114,7 @@ def compiled_sum_forward_kl_loss(
 
 # 融合有效行 gather、RMSNorm、LM head 和 soft CE，避免在编译边界外额外物化 [N,V] 副本。
 # correct 比较教师分布 argmax 而非数据 token；count 是有效行数，不是原始 B*T。
+# Eagle3Model._calculate_loss 在 PrecomputedTarget+forward_kl 分支选择；函数返回总和，mean 与 SP 规约由 wrapper 决定。
 @torch.compile(dynamic=None)
 def compiled_forward_kl_loss(
     prenorm_hidden_states_flat,
@@ -154,6 +160,7 @@ def compiled_forward_kl_loss(
 
 # 恢复真实子词表质量 p=tp_tilde*coverage，再算 alpha=sum(min(p,q)) 与 -log(alpha)。
 # 例如子词表覆盖 0.7，即使 q 完全匹配重归一化教师，alpha 也不应被虚增到 1。
+# _calculate_loss 的预计算 LKα 分支及 USP lambda 探测共用；探测在 no_grad 中执行，正常损失调用则保留 q 的梯度。
 @torch.compile(dynamic=None)
 def compiled_lk_alpha_loss(
     prenorm_hidden_states_flat,
@@ -204,6 +211,7 @@ def compiled_lk_alpha_loss(
 
 # 每次调用用平均 alpha 的 detach 值生成 lambda=exp(-eta*alpha)，混合 KL 和 TV。
 # KL 用归一化子词表 tp_tilde，alpha/TV 用 coverage 还原的 p；USP 可传全组平均值避免分片各自调度。
+# _calculate_loss 为预计算 LKλ 选择；USP 先传全组 mean_alpha，单卡传 None，本函数自身不发起分布式通信。
 @torch.compile(dynamic=None)
 def compiled_lk_lambda_loss(
     prenorm_hidden_states_flat,
@@ -267,6 +275,7 @@ def compiled_lk_lambda_loss(
 
 
 # LazyTarget 路径只对有效教师行做 head+softmax，再计算 draft soft CE，返回可跨 SP 相加的 sum/count。
+# _calculate_loss 在 USP+LazyTarget+forward_kl 分支选择；返回本 shard 有效行的和，不在此处除本地 count。
 @torch.compile(dynamic=None)
 def compiled_sum_forward_kl_loss_from_hs(
     prenorm_hidden_states_flat,
@@ -303,6 +312,7 @@ def compiled_sum_forward_kl_loss_from_hs(
 
 
 # 由有效教师 hidden 延迟构造完整词表概率，直接与 q 求重合质量，完整词表不需要 coverage 修正。
+# _calculate_loss 的 LazyTarget LKα 路径及 lambda 探测使用；有效教师行才投影，返回 alpha_sum 供外层统计/规约。
 @torch.compile(dynamic=None)
 def compiled_lk_alpha_loss_from_hs(
     prenorm_hidden_states_flat,
@@ -340,6 +350,7 @@ def compiled_lk_alpha_loss_from_hs(
 
 
 # 完整词表 LazyTarget 的 KL/TV 混合；lambda 是整个深度的标量，不是每 token 自适应权重。
+# LazyTarget 的 LKλ 分支调用；完整词表两分布都归一化，TV 不需要额外的裁剪质量修正。
 @torch.compile(dynamic=None)
 def compiled_lk_lambda_loss_from_hs(
     prenorm_hidden_states_flat,
@@ -393,6 +404,7 @@ def compiled_lk_lambda_loss_from_hs(
 
 # 先 gather 教师/草稿隐藏态再生成两边 logits，避免完整 [B*T,V] 常驻。
 # 教师 hidden 的冻结由调用链保证，本函数本身不 detach 任意输入；只在冻结教师数据上调用。
+# _calculate_loss 的非 USP 全词表 forward_kl 分支选择；教师 head 和草稿 head 宽度可不同，但两者词表列必须表示同一 token 顺序。
 @torch.compile(dynamic=None)
 def compiled_forward_kl_loss_from_hs(
     prenorm_hidden_states_flat,

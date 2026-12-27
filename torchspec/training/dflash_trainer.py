@@ -56,11 +56,13 @@ class DFlashTrainer(Trainer):
     _extra_loss_component_keys: list[str] = []
 
     # 按配置构造基础 DFlash draft；子类覆盖此 hook 时仍复用公共初始化及优化器流程。
+    # init_model 在 rank 对应的 CPU/meta 上下文中调用；DFlash2/DSpark 覆盖此 hook，不覆盖整套初始化顺序。
     def _build_draft_model(self, config):
         """Instantiate the draft network. Overridden by subclasses."""
         return DFlashDraftModel(config)
 
     # 把 draft 与 anchor 数、block 大小、目标类型和损失权重封装成 DFlashModel。
+    # init_model 在冻结 embedding 后调用；返回值随后被 apply_fsdp2 包装，优化器最终仍只管理其中 draft_model。
     def _build_training_wrapper(self, draft_model):
         """Wrap the draft network with the training-objective module."""
         return DFlashModel(
@@ -75,6 +77,7 @@ class DFlashTrainer(Trainer):
         )
 
     # 记录目标层数、anchor/block 参数和损失配置，并初始化冻结 teacher head/norm 的可选状态。
+    # TrainerActor 构造本类或子类；这里只记录参数，target head 和 verifier_norm 在 init_model 之后才可用于前向。
     def __init__(self, args: Namespace):
         super().__init__(args)
         self.target_lm_head: Optional[torch.nn.Module] = None
@@ -92,6 +95,7 @@ class DFlashTrainer(Trainer):
     # 接受路径、字典或配置对象，补齐 teacher 层数等信息后构造 draft。
     # rank 0 加载初始权重及 teacher embedding，冻结 embedding，再按 dp_mesh 包装和广播。
     # 建立优化器/调度器并恢复状态，最后加载目标 head；可选 torch.compile 后取原始 wrapper 访问模型字段。
+    # TrainerActor.init 触发并由各 rank 同步执行；self.dflash 是解包后的目标模块，self.model 保留实际执行 wrapper。
     def init_model(
         self,
         draft_model_config,
@@ -263,6 +267,7 @@ class DFlashTrainer(Trainer):
 
     # teacher head 总是加载；norm 仅在输入是 pre-norm 且当前目标实际使用末层特征时加载。
     # 这与 _forward 的条件一致，防止既没加载 norm 却使用未归一化特征。
+    # init_model 在 checkpoint 恢复之后调用；_forward 用相同 uses_target_hidden_states 条件决定是否消费末层特征。
     def _init_target_lm_head(self, target_model_path: str) -> None:
         from torchspec.models.target.target_utils import load_synced_target_lm_head
 
@@ -290,6 +295,7 @@ class DFlashTrainer(Trainer):
     # ------------------------------------------------------------------
 
     # 沿最后维拆 [B,S,L*H] 为 L 个 [B,S,H] 层特征；顺序必须与生产端拼接层顺序一致。
+    # 仅 _forward 调用，拆出的视图直接送给训练 wrapper；不复制或按 layer_id 重排数据。
     def _split_hidden_states(self, hidden_states: torch.Tensor) -> List[torch.Tensor]:
         """Split concatenated hidden states [B, seq_len, num_layers*D] into per-layer list.
 
@@ -305,6 +311,7 @@ class DFlashTrainer(Trainer):
 
     # 将 token、mask、辅助特征搬到 CUDA，并按目标需要读取/归一化末层 teacher 特征。
     # 网络返回标量、逐位置统计、附加损失项及原始 (分子,分母)，后者用于全窗口梯度归一化。
+    # _train_step 与 eval_forward 共用；返回 loss_terms 专供训练归一化，评估路径仅消费统计及附加组件。
     def _forward(
         self, batch: dict
     ) -> Tuple[
@@ -371,6 +378,7 @@ class DFlashTrainer(Trainer):
         )
 
     # 把传入标量除 accumulation_steps 后 backward，返回未缩放标量；训练调用方传的是损失分子。
+    # _train_step 传的是 loss_numerator，最后一批另调用 _normalize_accumulated_gradients；此处不能提前按局部分母求均值。
     def _backward(self, loss: torch.Tensor, accumulation_steps: int = 1) -> torch.Tensor:
         scaled_loss = loss / accumulation_steps
         scaled_loss.backward()
@@ -379,6 +387,7 @@ class DFlashTrainer(Trainer):
     # 跨 dp_group 求有效分母总和 D；当前梯度已除累积次数 K 并经 FSDP 平均 R 次，故再乘 R*K/D。
     # 例如 R=2、K=4、D=80，当前分子梯度和/8 再乘 0.1，最终成为分子梯度和/80。
     # D=0 时用设备侧 where 将梯度置零，避免每步 .item() 同步和各 rank 分支分歧。
+    # 只由 _train_step 的窗口末尾调用，返回全局分母便于直接检查；当前训练调用方依赖其原地梯度修改。
     def _normalize_accumulated_gradients(
         self,
         local_denominator: torch.Tensor,
@@ -428,6 +437,7 @@ class DFlashTrainer(Trainer):
     # ------------------------------------------------------------------
 
     # 仅做 no_grad 前向，把逐位置损失/准确率/计数及附加分子分母交给评估汇总。
+    # eval_from_cache 已切换 eval 模式，再逐 chunk 调用；附加组件仍保留 (分子,分母)，由统一归约函数求比值。
     def eval_forward(self, batch: dict) -> dict:
         """Single forward pass without backward — returns per-position tensors."""
         with torch.no_grad():
@@ -449,6 +459,7 @@ class DFlashTrainer(Trainer):
 
     # 先把逐位置均值乘 count 恢复分子，跨 microbatch 和默认进程组 SUM，再除总 count。
     # 空位置用 count.clamp(min=1) 得到零值，返回计数供后续跨位置加权。
+    # 训练/评估汇总共用，键名参数选择对应字典字段；输入列表需非空且所有 rank 对位置维度达成一致。
     def _reduce_position_metrics(
         self,
         all_step_metrics: list[dict],
@@ -477,6 +488,7 @@ class DFlashTrainer(Trainer):
 
     # accuracy 按所有预测位置 token 数加权；loss 额外按 exp(-k/gamma) 衰减位置。
     # 这是日志标量的计算规则，不应据此推断所有目标函数都优化同一标量。
+    # 两种汇总在裁掉 anchor 槽之后调用；返回 Python float 会触发设备同步，与 Eagle 延迟指标路径不同。
     def _compute_scalar_metrics(
         self,
         pred_loss_pp: torch.Tensor,
@@ -504,6 +516,8 @@ class DFlashTrainer(Trainer):
 
     # 对各附加损失的 (numerator,denominator) 一起打包归约，仅最后相除并同步到 CPU。
     # 若先平均各 microbatch 的均值，会把监督稀疏的小 batch 赋予过大权重。
+    # _aggregate_metrics/_aggregate_eval_metrics 分别传 train/、eval/ 前缀；空组件直接返回 {}，
+    # 各 rank 的可用组件键必须一致，否则打包归约形状可能不一致。
     def _reduce_loss_components(self, all_step_metrics: list[dict], prefix: str) -> dict:
         """Reduce extra loss components into ``{prefix}{key}`` token-pooled means.
 
@@ -550,6 +564,7 @@ class DFlashTrainer(Trainer):
         return {f"{prefix}{key}": value for key, value in zip(keys, pooled, strict=True)}
 
     # 按 eval_micro_batch_size 重组 CPU 样本，切 eval/no_grad 计算，再恢复 train 并汇总。
+    # TrainerActor.eval_from_cache 远程进入；model.train() 是正常完成后的恢复，不会在前向异常时自动执行。
     def eval_from_cache(self) -> dict:
         """Run forward-only eval over all CPU-cached eval samples.
 
@@ -584,6 +599,7 @@ class DFlashTrainer(Trainer):
         return self._aggregate_eval_metrics(all_metrics)
 
     # 按 count 池化逐位置指标，去掉模型约定的 anchor 槽，再生成 loss、accuracy 与接受长度近似。
+    # eval_from_cache 收齐本地 chunk 后调用，_anchor_slot_offset 决定 DFlash/DSpark 的统计切片，不重新计算标签位移。
     def _aggregate_eval_metrics(self, all_step_metrics: list[dict]) -> dict:
         if not all_step_metrics:
             return {}
@@ -639,6 +655,7 @@ class DFlashTrainer(Trainer):
 
     # 为前反向记录 CUDA Event；累加每个 microbatch 的有效分母，对原始分子 backward。
     # 最后一个 microbatch 同步完成后才重标定全部梯度，公共基类随后进行裁剪和参数更新。
+    # Trainer 公共循环在最后一个 microbatch 前启用梯度同步，hook 归一化之后才进入公共 optimizer.step。
     def _train_step(
         self,
         batch: dict,
@@ -703,6 +720,7 @@ class DFlashTrainer(Trainer):
 
     # 池化窗口指标后按 _anchor_slot_offset 选预测槽：DFlash 跳过第 0 槽，DSpark 从第 0 槽开始。
     # 输出每个深度和整体统计，并读取前反向 Event 时间；此路径的标量读取会同步设备。
+    # Trainer._train_core_from_queue 在 global_step 递增后调用，返回立即可读的字典；没有 Eagle 的一轮延迟协议。
     def _aggregate_metrics(
         self, all_step_metrics: list[dict], step: int, *, grad_norm: torch.Tensor = None
     ) -> dict:

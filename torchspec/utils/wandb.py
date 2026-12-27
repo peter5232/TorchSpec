@@ -30,6 +30,7 @@ logger = logging.getLogger(__name__)
 
 
 # args.wandb_mode 优先于环境 WANDB_MODE，只有值为 offline 才返回 True。
+# primary和secondary在login前共同调用，确保相同参数优先级；disabled不等于offline，不进入离线分支。
 def _is_offline_mode(args) -> bool:
     """Detect whether W&B should run in offline mode.
 
@@ -44,6 +45,8 @@ def _is_offline_mode(args) -> bool:
 
 # 未启用时清 run id；启用时配置 mode/login、group/name 和脱敏 config，创建 run 后回写 id。
 # 在线使用 shared primary，离线本地写入；目录按需创建，公共指标轴随后统一注册。
+# 由logging.init_tracking(primary=True)调用；先创建主run再发布args.wandb_run_id，actor拿到相同id才会关联。
+# use_wandb=False的早退主动清空旧id，防止复用参数对象时误让secondary加入上次实验。
 def init_wandb_primary(args):
     if not args.use_wandb:
         args.wandb_run_id = None
@@ -112,6 +115,8 @@ def init_wandb_primary(args):
 
 
 # 深拷贝参数并清除 wandb_key，只收集白名单环境变量，返回适合记录的配置而不修改原 args。
+# 两个init入口将结果传wandb.init(config=...)；深拷贝保护原参数，只有指定wandb_key被置空，不是通用秘密扫描器。
+# 环境只记录SLURM_JOB_ID用于关联调度作业，不把整个os.environ上传。
 def _compute_config_for_logging(args):
     output = deepcopy(args.__dict__)
     # The API key may be supplied through YAML for explicit, reproducible
@@ -130,6 +135,7 @@ def _compute_config_for_logging(args):
 # https://docs.wandb.ai/guides/track/log/distributed-training/#track-all-processes-to-a-single-run
 # 无主 run id 就不创建；否则使用同 id 连接 shared secondary，禁止 secondary 更新结束状态。
 # 可把 SGLang 的 engine_metrics endpoint 配入统计采集；离线则使用独立 offline 设置。
+# 由logging.init_tracking(primary=False)供worker加入主实验；这里只初始化客户端，没有开启actor间通信或梯度同步。
 def init_wandb_secondary(args, router_addr=None):
     wandb_run_id = getattr(args, "wandb_run_id", None)
     if wandb_run_id is None:
@@ -191,6 +197,8 @@ def init_wandb_secondary(args, router_addr=None):
 
 # 训练、性能、控制器指标绑 train/step，推理/多轮指标绑 inference/step，评估绑 eval/step。
 # 异步系统各部分进度不一致，因此不能把所有曲线都绑定 W&B 自动递增的单一横轴。
+# 两个初始化入口在wandb.init之后调用；define_metric声明横轴关系，不提交数据点。
+# 例如推理第10批与训练第10步不是同一批数据，各自step轴保留异步生产消费的独立进度。
 def _init_wandb_common():
     # Training metrics
     wandb.define_metric("train/step")

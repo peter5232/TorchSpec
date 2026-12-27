@@ -59,6 +59,7 @@ def get_aux_layer_ids(model_path: str) -> list[int]:
     ``num_hidden_layers`` is the pre-``norm`` slot used as
     ``last_hidden_states`` for target logit computation.
     """
+    # 返回的是 (aux_ids,H,N) 三元组，虽现有注解写 list[int]；N=36 时槽清单为 [2,18,33,36]。
     cfg = AutoConfig.from_pretrained(model_path, trust_remote_code=True)
     cfg = getattr(cfg, "text_config", cfg)
     num_layers = cfg.num_hidden_layers
@@ -82,6 +83,7 @@ def create_engine(
     load_format: str | None = None,
     max_model_len: int = 4096,
 ):
+    # compilation_config 禁 CUDA graph，enforce_eager 则由实参控制；指定 token budget 时额外启用 chunked prefill。
     from vllm import LLM
 
     extra_args = {}
@@ -126,6 +128,7 @@ def create_engine(
 # 首轮引擎的 worker 释放后才用同一批卡建 chunked-prefill 引擎；这里执行真实 engine core shutdown 与 CUDA 清理。
 def shutdown_engine(engine) -> None:
     """Release vLLM worker processes before creating another engine."""
+    # del engine 只删除本地形参绑定，调用方仍可能持有对象；真正结束 worker 依靠前面的 engine_core.shutdown。
     if engine is None:
         return
 
@@ -153,6 +156,7 @@ def fetch_and_dump(
     label: str,
 ) -> dict[str, torch.Tensor]:
     """Retrieve tensors from mooncake, verify shapes, save to disk."""
+    # 这里仍按总键读三张量，不消费逐层 manifest；当前 connector 的 TP-only 也按层发布，因此此诊断读取协议已落后于生产消费者。
     shapes = {
         "hidden_states": (seq_len, hidden_dim),
         "input_ids": (seq_len,),
@@ -212,6 +216,7 @@ def run_test(
     dump_dir: Path,
     test_name: str,
 ):
+    # 缺 kv_transfer_params 仅 warning 后继续，且未检查输出条数；末尾 passed 不等同于每条输入都实际完成可读取发布。
     from vllm import SamplingParams
 
     sampling_params = SamplingParams(max_tokens=1, temperature=0)
@@ -254,6 +259,7 @@ def run_test(
 
 
 def main():
+    # 先销毁第一套 worker 再开 128-token 预算引擎减少显存竞争；异常缺 finally，store 也未显式 close。
     parser = argparse.ArgumentParser()
     parser.add_argument("--model", default="moonshotai/Kimi-K2.5")
     parser.add_argument("--tp", type=int, default=8)

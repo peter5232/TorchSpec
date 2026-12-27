@@ -65,6 +65,8 @@ class SglDecodeEngineMixin:
     # 把可选并发限制写入引擎参数；启用 speculative algorithm 时还必须有 draft 路径并明确禁用其量化。
     def _build_decode_engine_kwargs(self, engine_kwargs: dict) -> None:
         """Populate *engine_kwargs* with decode-mode speculative decoding params."""
+        # SglEngine.init 在创建子进程前调用并原地修改同一个字典；
+        # 没有 speculative_algorithm 时仍可应用并发/图捕获上限，表示普通 decode 也能使用这些设置。
         for attr, kwarg in self._DECODE_OPTIONAL_KWARGS:
             if (val := getattr(self.args, attr, None)) is not None:
                 engine_kwargs[kwarg] = val
@@ -103,6 +105,8 @@ class SglDecodeEngineMixin:
         formatted_prompts: list[str] | None,
         input_ids_list: list[torch.Tensor] | None,
     ) -> list[int | None]:
+        # generate_with_decode 只用此长度做 min_new_tokens 的预筛；
+        # 多模态展开后的真实长度必须以后端返回为准，纯 tokenizer.encode 不知道图像占据多少模型位置。
         if not use_prompts:
             lengths: list[int | None] = []
             assert input_ids_list is not None
@@ -166,6 +170,8 @@ class SglDecodeEngineMixin:
             List of dicts with mooncake_key and tensor metadata.
             Returns None entries for samples where mooncake storage failed.
         """
+        # InferenceManager 依据 train_with_decode 选择此方法，不经 SglEngine.generate 再转发；
+        # 结果保留原批次槽位是因为 manager 对输入输出使用 strict zip，None 表示该样本不进入训练。
         if self._engine is None:
             raise RuntimeError("SglEngine not initialized. Call init() first.")
 
@@ -426,6 +432,8 @@ class SglDecodeEngineMixin:
         Returns:
             Dict with 'success' and 'message' keys.
         """
+        # controller.loop 在导出草稿 checkpoint 后对每个引擎调用此 RPC；
+        # run_until_complete 在当前线程等待更新协程结束，因此返回 success 不是仅已将更新请求入队。
         from sglang.srt.managers.io_struct import UpdateWeightFromDiskReqInput
 
         if self._engine is None:

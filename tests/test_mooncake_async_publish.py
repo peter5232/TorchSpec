@@ -25,6 +25,7 @@ class _ConcreteStore(MooncakeHiddenStateStore):
 
 # 保留 Python 存储封装，注入原生客户端替身并手动设置就绪事件。测试可以瞄准协议而无需安装或启动 Mooncake。
 def _make_store(raw_store, **config_kwargs):
+    # 手动设置初始化事件绕过 setup，供 _ensure_initialized 通过；没有真实注册内存或客户端连接。
     store = _ConcreteStore(MooncakeConfig(**config_kwargs))
     store._store = raw_store
     store._initialized = True
@@ -81,6 +82,7 @@ def test_gpu_direct_put_waits_for_staging_before_rdma_read():
 
 # Future 尚未完成时仍保留在 in-flight，检查函数能够返回。该例没有启动真实 put 线程任务。
 def test_async_error_check_does_not_wait_for_running_put():
+    # Future 未完成时检查直接返回且保留跟踪项；用例随后手动完成 Future，避免 shutdown 等待永不结束的任务。
     manager = AsyncPutManager(MagicMock(), max_workers=1)
     pending = Future()
     manager._in_flight[123] = pending
@@ -94,6 +96,7 @@ def test_async_error_check_does_not_wait_for_running_put():
 
 # 已完成 Future 含异常时抛出原错误，并从 in-flight 移除该项。旁边的代理测试确保 store 只查错误。
 def test_async_error_check_surfaces_completed_failure():
+    # 失败 Future 已完成才可无阻塞读取 exception；从跟踪表移除后抛错，避免同一失败反复上报。
     manager = AsyncPutManager(MagicMock(), max_workers=1)
     failed = Future()
     failed.set_exception(RuntimeError("put failed"))
@@ -107,6 +110,7 @@ def test_async_error_check_surfaces_completed_failure():
 
 
 def test_store_check_async_errors_delegates_without_drain():
+    # store 只转调 manager.check_errors，不调用阻塞 drain；生命周期轮询不能因仍运行的 put 停住调度。
     store = _make_store(MagicMock())
     store._async_put_manager = MagicMock()
 
@@ -146,6 +150,7 @@ def test_wait_for_keys_retries_metadata_only_until_complete():
 
 # 单调时间从 10.0 到 10.2，超过 0.1 秒预算。错误列出两个还缺的键，帮助区别哪个 PP 片段没有发布。
 def test_wait_for_keys_timeout_names_every_missing_fragment():
+    # 虚拟 monotonic 越过截止点只测试错误内容；未启动真实计时等待或 metadata 服务。
     raw_store = MagicMock(spec=["batch_is_exist"])
     raw_store.batch_is_exist.return_value = [1, 0, 0]
     store = _make_store(raw_store)
@@ -163,6 +168,7 @@ def test_wait_for_keys_timeout_names_every_missing_fragment():
 
 
 def test_eagle_get_waits_for_all_keys_before_moving_bytes():
+    # 键齐全是开始搬运字节的前置条件，不是 tensor shape 来源；shape/dtype 仍来自调用者的协议规格。
     trace = []
     store = object.__new__(EagleMooncakeStore)
     store._initialized = True
@@ -181,6 +187,7 @@ def test_eagle_get_waits_for_all_keys_before_moving_bytes():
 
     class Eagle3TargetOutput:
         def __init__(self, **kwargs):
+            # 只接收字段供结果封装，替代真实输出类型，避免导入模型执行栈；不做字段校验。
             self.__dict__.update(kwargs)
 
     target_module.Eagle3TargetOutput = Eagle3TargetOutput
@@ -208,24 +215,30 @@ def test_host_buffer_copy_is_non_blocking():
 
     class View:
         def copy_(self, source, **kwargs):
+            # 记录 copy_ 的 non_blocking 参数，不实际移动数据，无法测 DMA 是否异步或何时完成。
             copied["source"] = source
             copied.update(kwargs)
 
     class Storage:
         def __getitem__(self, item):
+            # 把目标切片替换为 View；切片范围由外层调用记录，这里不检查真实内存容量。
             return View()
 
     class Tensor:
         def contiguous(self):
+            # 返回自身表示输入已经连续；不覆盖真实张量 contiguous 所需的额外分配与生命周期。
             return self
 
         def numel(self):
+            # 固定 4 元素，与 element_size=2 合成 8 字节复制请求。
             return 4
 
         def element_size(self):
+            # 返回字节宽度 2，让测试区别元素偏移与 byte offset。
             return 2
 
         def view(self, *args):
+            # 只模拟转换为字节视图的接口，不验证 dtype view 的对齐限制。
             return self
 
     buffer = object.__new__(HostBuffer)
@@ -259,6 +272,7 @@ def test_registered_multi_buffer_put_delegates_with_replicate_config():
 
 # 注入状态 [0,-600]，期望先成功的键也一起强制清理，并报告失败键和错误码。这只验证补偿调用，未证明远端实际释放。
 def test_registered_multi_buffer_put_cleans_partial_failure():
+    # 一键成功一键失败时两者都尝试 force 删除，避免留下不完整层组；原发布错误仍需向上冒泡。
     raw_store = MagicMock(spec=["batch_put_from_multi_buffers", "batch_remove"])
     raw_store.batch_put_from_multi_buffers.return_value = [0, -600]
     store = _make_store(raw_store)

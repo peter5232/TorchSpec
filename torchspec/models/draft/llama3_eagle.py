@@ -80,6 +80,7 @@ except ImportError as _e:
 
 # 集中尝试导入标准 FlashAttention 的定长/变长前后向和去 padding 工具。
 # 依赖缺失时返回一组 None 和原异常，让不使用该后端的模型仍能导入。
+# 模块导入时一次探测标准 FA 接口；返回的错误对象保留到实际选择 fa/usp 时诊断，不因可选后端缺失阻止其他模型导入。
 def _import_standard_flash_attn():
     try:
         import flash_attn as mod
@@ -127,6 +128,7 @@ def _import_standard_flash_attn():
 
 
 # 在用户实际选择标准 FA 时给出包含原导入异常的错误，而不是到 kernel 调用处才出现 NoneType 错误。
+# LlamaFlashAttention.__init__ 在必需函数缺失时调用；使用先前保存的 ImportError，让错误指向后端依赖而不是随后的 None 调用。
 def _raise_standard_flash_attn_unavailable() -> None:
     raise RuntimeError(
         "LlamaFlashAttention requires the standard flash-attn interface "
@@ -144,6 +146,7 @@ try:
 
     # 为可用的 CUTLASS DSL 安装幂等补丁：允许落盘编译缓存，并按环境变量补编译优化选项。
     # 这是导入期对第三方类方法的修改；编译速度/运行速度的取舍由 opt-level 与 ptxas 设置控制。
+    # 仅 CuTe 依赖成功导入时在模块级调用；修改的是进程内 CUTLASS 类方法，会影响同进程后续编译，不是每个模型独立的状态。
     def _patch_cutlass_compilation() -> None:
         """Two patches to reduce flash_attn cute DSL compilation overhead.
 
@@ -183,6 +186,7 @@ try:
             _orig_compile_and_cache = BaseDSL.compile_and_cache
 
             # 保留原编译参数，只把 no_cache 改 False，允许读取/写入持久缓存以减少每进程重复编译。
+            # 替换 BaseDSL.compile_and_cache 后由 CUTLASS 调用；将 no_cache 强制为 False，其余编译参数交原实现，标志避免重复包裹。
             def _compile_and_cache_with_disk(
                 self,
                 module,
@@ -234,6 +238,7 @@ try:
         _orig_compile_callable = CompileCallable._compile
 
         # 只在 options 未显式指定相应选项时追加环境配置，再调用原编译函数，尊重调用方已有选择。
+        # 替换 CompileCallable._compile；仅补缺失的 options，环境变量在安装补丁时读一次，运行中再改变量不会更新闭包里的等级。
         def _compile_with_opt_level(self, func, *args, **kwargs):
             options: str = kwargs.get("options", "") or ""
             if "--opt-level" not in options:
@@ -265,6 +270,7 @@ _cuda_sm_major: int = torch.cuda.get_device_capability()[0] if torch.cuda.is_ava
 
 
 # 通过新增组维 expand 再 reshape，把 [B,Hkv,S,D] 变为 [B,Hq,S,D]；GQA 多个 Q 头共享一份 KV。
+# LlamaAttention 的 SDPA 路径把 KV 头扩到 Q 头数；Flex/FA 原生处理 GQA 时不应再重复，否则会改变分组头数量。
 def repeat_kv(hidden_states: torch.Tensor, n_rep: int) -> torch.Tensor:
     """
     This is the equivalent of torch.repeat_interleave(x, dim=1, repeats=n_rep). The hidden states go from (batch,
@@ -280,6 +286,7 @@ def repeat_kv(hidden_states: torch.Tensor, n_rep: int) -> torch.Tensor:
 
 
 # 将最后维两半旋转为 [-后半,前半]；这与 DeepSeek 相邻通道对旋转的权重布局不同。
+# 标准与多模态 RoPE helper 共用；输出只是旋转方向分量，真正的角度由调用者的 cos/sin 控制。
 def rotate_half(x):
     """Rotates half the hidden dims of the input."""
     x1 = x[..., : x.shape[-1] // 2]
@@ -288,6 +295,7 @@ def rotate_half(x):
 
 
 # 以真实 position_ids 查 cos/sin，广播到 head 维，再按 x*cos+rotate_half(x)*sin 旋转 Q/K。
+# 各文本 attention 与 anchored _qkv 使用；unsqueeze_dim=1 对应 [B,H,S,D]，FA 布局 [B,S,H,D] 则传 2。
 @torch.compile(dynamic=True)
 def apply_rotary_pos_emb(q, k, cos, sin, position_ids, unsqueeze_dim=1):
     # The first two dimensions of cos and sin are always 1, so we can `squeeze` them.
@@ -301,6 +309,7 @@ def apply_rotary_pos_emb(q, k, cos, sin, position_ids, unsqueeze_dim=1):
 
 
 # 按 mrope_section 切通道并循环选择时间/高度/宽度三套 cos/sin；文本三坐标相同则退化成普通 RoPE。
+# 支持 MRoPE 的 attention 分支调用；cos/sin 已包含时间/高/宽三套位置，本函数按 mrope_section 在通道维拼回所需角度。
 def apply_multimodal_rotary_pos_emb(q, k, cos, sin, mrope_section, unsqueeze_dim=1):
     """Applies Rotary Position Embedding with Multimodal Sections to the query and key tensors (https://qwenlm.github.io/blog/qwen2-vl/).
 
@@ -348,6 +357,7 @@ def apply_multimodal_rotary_pos_emb(q, k, cos, sin, mrope_section, unsqueeze_dim
 
 class LlamaRotaryEmbedding(torch.nn.Module):
     # 建立逆频率与非持久 cos/sin 缓存；若配置 Llama3 缩放，按波长区间选择保持、缩小或平滑插值频率。
+    # build_rotary_embedding 为 default/llama3 选择此类；构造末尾会动态分派 _set_cos_sin_cache，所以子类依赖的字段须先初始化。
     def __init__(
         self,
         dim,
@@ -418,6 +428,7 @@ class LlamaRotaryEmbedding(torch.nn.Module):
         )
 
     # 位置和逆频率外积后复制成两半布局，保存 [1,1,S,D] cos/sin；缓存长度随需求增长。
+    # 初始化与 forward 扩容共用；生成 [1,1,L,D] 缓存并更新长度，persistent=False 表示频率可从配置重建。
     def _set_cos_sin_cache(self, seq_len, device, dtype):
         self.max_seq_len_cached = seq_len
         t = torch.arange(self.max_seq_len_cached, device=device, dtype=self.inv_freq.dtype)
@@ -429,6 +440,7 @@ class LlamaRotaryEmbedding(torch.nn.Module):
         self.register_buffer("sin_cached", emb.sin()[None, None, :, :].to(dtype), persistent=False)
 
     # 超出缓存长度才重建，返回请求前缀并匹配 x.dtype；x 的值不参与角度计算。
+    # attention 在旋转前申请足够长的表；返回按 x.dtype 转换的切片，position_ids 的索引和设备对齐在调用方完成。
     @torch.compile(dynamic=True)
     def forward(self, x, seq_len=None):
         # x: [bs, num_attention_heads, seq_len, head_size]
@@ -445,6 +457,7 @@ class NoRotaryEmbedding(LlamaRotaryEmbedding):
     """NoPE as an identity rotation (cos=1, sin=0), so every attention backend runs unchanged."""
 
     # 先沿用缓存结构，再令 cos=1/sin=0，使所有后端无需新增分支就实现无位置旋转。
+    # 继承的初始化/扩容均动态调用此实现；cos=1、sin=0 让普通 apply_rotary_pos_emb 仍可执行同一公式而不改变 Q/K。
     def _set_cos_sin_cache(self, seq_len, device, dtype):
         super()._set_cos_sin_cache(seq_len, device, dtype)
         self.cos_cached.fill_(1)
@@ -455,6 +468,7 @@ class LlamaLinearScalingRotaryEmbedding(LlamaRotaryEmbedding):
     """LlamaRotaryEmbedding extended with linear scaling. Credits to the Reddit user /u/kaiokendev"""
 
     # 先记录缩放因子再调用父构造，父类预建缓存时会动态调用本类重写的构建方法。
+    # build_rotary_embedding 的 linear 分支构造；先存 scaling_factor，父类建缓存时才能使用缩放后位置。
     def __init__(
         self,
         dim,
@@ -467,6 +481,7 @@ class LlamaLinearScalingRotaryEmbedding(LlamaRotaryEmbedding):
         super().__init__(dim, max_position_embeddings, base, device)
 
     # 把位置 t 除以 scaling_factor 后乘逆频率，压缩相位增长来支持更长上下文。
+    # 父类 forward 超过缓存长度时复用此实现；t/factor 拉长相位周期，缓存张量形状与基础类相同。
     def _set_cos_sin_cache(self, seq_len, device, dtype):
         self.max_seq_len_cached = seq_len
         t = torch.arange(self.max_seq_len_cached, device=device, dtype=self.inv_freq.dtype)
@@ -483,6 +498,7 @@ class LlamaDynamicNTKScalingRotaryEmbedding(LlamaRotaryEmbedding):
     """LlamaRotaryEmbedding extended with Dynamic NTK scaling. Credits to the Reddit users /u/bloc97 and /u/emozilla"""
 
     # 保存 NTK 缩放因子，复用基础 RoPE 的参数和缓存分配入口。
+    # build_rotary_embedding 的 dynamic 分支构造；scaling_factor 必须在父类触发缓存构造前存在。
     def __init__(
         self,
         dim,
@@ -495,6 +511,7 @@ class LlamaDynamicNTKScalingRotaryEmbedding(LlamaRotaryEmbedding):
         super().__init__(dim, max_position_embeddings, base, device)
 
     # 只有超出原上下文长度才按当前 seq_len 重算 base/逆频率，再构造角度缓存；长度改变会改变频率。
+    # 继承 forward 扩容时调用；超出原始上限后改变 inv_freq，因此这是有状态的频率更新，不仅是追加 cos/sin 行。
     def _set_cos_sin_cache(self, seq_len, device, dtype):
         self.max_seq_len_cached = seq_len
 
@@ -517,6 +534,7 @@ class LlamaDynamicNTKScalingRotaryEmbedding(LlamaRotaryEmbedding):
 
 class LlamaMutiRotaryEmbedding(LlamaRotaryEmbedding):
     # 继承标准频率表并保存额外幅度因子，forward 改用三维 position_ids 而非单一 seq_len。
+    # build_rotary_embedding 的 mrope 分支选择；基础频率仍来自父类，而 forward 按传入三维坐标实时算角度。
     def __init__(
         self,
         dim,
@@ -530,6 +548,7 @@ class LlamaMutiRotaryEmbedding(LlamaRotaryEmbedding):
 
     # 将逆频率扩为时间/高/宽三路，在禁用 autocast 的 float32 中与 [3,B,1,S] 坐标相乘。
     # 返回三路 cos/sin，后续 apply_multimodal 按通道区间选择相应路。
+    # MRoPE attention 分支以 position_ids 而非 seq_len 调用；返回三套 [3,B,S,D] 表供 apply_multimodal_rotary_pos_emb 按通道选取。
     def forward(self, x, position_ids):
         # In contrast to other models, Qwen2_5_VL has different position ids for the grids
         # So we expand the inv_freq to shape (3, ...)
@@ -552,6 +571,7 @@ class LlamaMutiRotaryEmbedding(LlamaRotaryEmbedding):
 
 # Inverse dim formula to find dim based on number of rotations
 # 由原上下文内期望旋转次数反解频率维号，作为 YaRN 插值/外推切换区间的边界依据。
+# yarn_find_correction_range 对快/慢旋转次数分别调用；返回连续维度位置，取整和边界截断由外层完成。
 def yarn_find_correction_dim(num_rotations, dim, base=10000, max_position_embeddings=2048):
     return (dim * math.log(max_position_embeddings / (num_rotations * 2 * math.pi))) / (
         2 * math.log(base)
@@ -560,6 +580,7 @@ def yarn_find_correction_dim(num_rotations, dim, base=10000, max_position_embedd
 
 # Find dim range bounds based on rotations
 # 对两个旋转次数边界分别 floor/ceil 并钳制到合法维度，避免 ramp 区间越界。
+# LlamaYarnRotaryEmbedding 构建频率时调用；两个整数边界给 ramp 混合外推与插值频率，不是 token 截断位置。
 def yarn_find_correction_range(low_rot, high_rot, dim, base=10000, max_position_embeddings=2048):
     low = math.floor(yarn_find_correction_dim(low_rot, dim, base, max_position_embeddings))
     high = math.ceil(yarn_find_correction_dim(high_rot, dim, base, max_position_embeddings))
@@ -567,6 +588,7 @@ def yarn_find_correction_range(low_rot, high_rot, dim, base=10000, max_position_
 
 
 # scale<=1 时幅度不变，否则用 1+0.1*mscale*log(scale) 校准长上下文注意力强度。
+# YaRN 表构造和 DeepSeek softmax scale 共用；返回标量幅度补偿，是否平方取决于它作用于两侧 Q/K 还是 attention 分数。
 def yarn_get_mscale(scale=1, mscale=1):
     if scale <= 1:
         return 1.0
@@ -574,6 +596,7 @@ def yarn_get_mscale(scale=1, mscale=1):
 
 
 # 生成 [0,1] 截断的线性斜坡，在两频率方案间平滑过渡；相同边界加 0.001 避免除零。
+# YaRN 缓存构造将结果搬到目标设备；输出 [dim] 在 0..1，等边界加微小间隔仅为避免除零。
 def yarn_linear_ramp_mask(min_val, max_val, dim):
     if min_val == max_val:
         max_val += 0.001  # Prevent singularity
@@ -584,6 +607,7 @@ def yarn_linear_ramp_mask(min_val, max_val, dim):
 
 class LlamaYarnRotaryEmbedding(LlamaRotaryEmbedding):
     # 保存原上下文、快慢频率阈值与幅度配置，再让父类调用 YaRN 专用缓存构造。
+    # 共享 build_rotary_embedding 为 Llama/DeepSeek/K3 构造；先保存混频和幅度参数，再由父类动态调用本类缓存构造。
     def __init__(
         self,
         dim,
@@ -607,6 +631,7 @@ class LlamaYarnRotaryEmbedding(LlamaRotaryEmbedding):
 
     # 用 ramp 混合未缩放外推频率与除 factor 的插值频率，并将 cos/sin 乘幅度比值。
     # 频率选择与 MLA softmax_scale 的 mscale_all_dim 配合，不能独立更改其一。
+    # 初始化/越界扩容共用；频率混合依赖原始上下文上限，seq_len 只决定生成多少角度行，供后续绝对位置查表。
     def _set_cos_sin_cache(self, seq_len, device, dtype):
         self.max_seq_len_cached = seq_len
         dim = self.dim
@@ -658,6 +683,7 @@ class LlamaYarnRotaryEmbedding(LlamaRotaryEmbedding):
 
 
 # 兼容 rope 配置为 dict 或对象，缺失时返回调用方 default，使不同 Transformers 配置形态共享构造路径。
+# build_rotary_embedding 与 DeepSeek scale 解析共同使用；兼容字典和配置对象，None/default 语义由每个调用点指定。
 def rope_config_get(rope_scaling, key, default=None):
     """Read a key out of a rope_scaling config, which may be a dict or an object."""
     if rope_scaling is None:
@@ -669,6 +695,7 @@ def rope_config_get(rope_scaling, key, default=None):
 
 # 集中解析 NoPE/default/linear/dynamic/llama3/mrope/yarn；维度由 GQA head_dim 或 MLA rope_dim 提供。
 # 按实际各分支传参构造，未知类型报错；不要假定每个缩放分支都使用完全相同的参数集合。
+# LlamaAttention/DeepSeekMLAAttention 的 _init_rope 调用；返回可复用模块，具体输入契约因 MRoPE 与普通表查找而不同。
 def build_rotary_embedding(config, dim: int, max_position_embeddings: int):
     """Build the rotary embedding a config asks for.
 
@@ -751,12 +778,14 @@ _SNAP_Q = 128  # Alignment granularity for Q_LEN bucketing.
 
 
 # 向上补齐到指定倍数，例如 129 按 128 对齐得 256，用固定 bucket 减少编译形状种类。
+# _snap_q_len 与 warmup 的 closure/simple 桶计算共用；如 n=129,multiple=128 返回 256，绝不向下截掉真实 query。
 def _snap_to_multiple(n: int, multiple: int) -> int:
     """Round *n* up to the next multiple of *multiple*."""
     return ((n + multiple - 1) // multiple) * multiple
 
 
 # 至少 min_val，再用 bit_length 向上取二次幂，保证后续取模能用按位与替代。
+# _snap_q_len 的 seqlen_po2 分支调用；如 257→512，保证后续位与掩码可替代对轮跨度取模。
 def _snap_to_power_of_2(n: int, min_val: int = 128) -> int:
     """Round *n* up to the next power of 2, at least *min_val*."""
     n = max(n, min_val)
@@ -782,6 +811,7 @@ _EAGLE3_MASK_MODE: str = "seqlen_po2"
 
 
 # 验证模式名后更新进程级 mask 策略；硬件有效模式仍由 _effective_mask_mode 决定。
+# tools/bench_eagle3_mask_modes.py 用它切换进程全局策略；仅校验并记录选择，Hopper 的实际后端还会由 _effective_mask_mode 覆盖。
 def set_eagle3_mask_mode(mode: str) -> None:
     """Set the EAGLE3 mask_mod strategy for SM100+.
 
@@ -795,12 +825,14 @@ def set_eagle3_mask_mode(mode: str) -> None:
 
 
 # 读取用户选择的全局策略，不应用 SM90 的强制 closure 覆盖。
+# 供调用者查询配置选择；返回值不包含硬件强制规则，想了解实际执行策略应看 _effective_mask_mode。
 def get_eagle3_mask_mode() -> str:
     """Return the current EAGLE3 mask_mod strategy."""
     return _EAGLE3_MASK_MODE
 
 
 # SM90 固定 closure 以满足其反向块稀疏要求，其余设备使用已设置模式。
+# masked forward、mask pair 和 warmup 共用；构造/预热/执行必须采用一致的 Hopper 特例，避免预热了不会运行的内核。
 def _effective_mask_mode() -> str:
     """Return the effective mask mode, accounting for SM90 override."""
     if _cuda_sm_major == 9:
@@ -809,6 +841,7 @@ def _effective_mask_mode() -> str:
 
 
 # seqlen_po2 要求二次幂长度，其余模式仅按 128 对齐；padding 必须和 mask 的模数保持一致。
+# LlamaFlashAttentionMasked.forward 调用后按 pad_sz 扩输入；返回的是物理每轮跨度，缓存 reshape 与 suffix 判断都沿用它。
 def _snap_q_len(q_len: int, mode: str) -> int:
     """Snap *q_len* to the bucket size required by *mode*.
 
@@ -830,6 +863,7 @@ _flash_mask_mod_simple_cache: dict = {}
 
 # 按 (Q_LEN,valid_seq_len) 缓存 CuTe mask 闭包，使同 bucket 复用函数和编译 kernel。
 # 首轮含因果与有效边界检查，后续轮按同槽相等关系连接，不是整个 suffix 都可见。
+# _build_eagle3_mask_pair 的 closure 分支调用；缓存键含有效长度和物理跨度，返回 CuTe JIT 谓词而非整张布尔 mask。
 def _make_eagle3_flash_mask_mod(Q_LEN: int, valid_seq_len: int):
     """Build a cute.jit mask_mod for the EAGLE3 attention pattern.
 
@@ -854,6 +888,7 @@ def _make_eagle3_flash_mask_mod(Q_LEN: int, valid_seq_len: int):
         return None
 
     # 把闭包中的长度变成 SSA 常量，再组合首轮因果和 suffix 余数相等，屏蔽无效序列槽。
+    # 由 FA4 在块内求值；长度来自闭包常量，因此每个不同长度组合可能形成不同编译特化。
     @cute.jit
     def _eagle3_mask_mod(
         batch: cute.TensorSSA,
@@ -891,6 +926,7 @@ def _make_eagle3_flash_mask_mod(Q_LEN: int, valid_seq_len: int):
 
 
 # valid_seq_len 等于 bucket 长度时去掉恒真边界检查，只按 Q_LEN 缓存简化闭包。
+# mask pair 的 simple 分支选择；只以 Q_LEN 缓存，调用方须保证真实 query 不能借该规则读到 padding 键。
 def _make_eagle3_flash_mask_mod_simple(Q_LEN: int):
     """Simplified mask_mod for SM100+ where valid_seq_len == Q_LEN.
 
@@ -906,6 +942,7 @@ def _make_eagle3_flash_mask_mod_simple(Q_LEN: int):
         return None
 
     # 首轮 q>=kv，后续 (kv-q)%Q_LEN==0；模数是闭包编译常量。
+    # FA4 在 PARTIAL 块执行；首轮因果与后轮同槽相加，Q_LEN 是物理缓存轮长，不是逻辑文本总长。
     @cute.jit
     def _eagle3_mask_mod(
         batch: cute.TensorSSA,
@@ -933,6 +970,7 @@ _eagle3_flash_mask_mod_dynamic = None
 
 
 # 创建单个函数从 aux_tensors 读取运行时 Q_LEN，减少按长度重编译，但引入辅助张量读取和向量化代价。
+# mask pair 的 dynamic 分支创建一次后复用；运行时长度由 aux_tensors 传入，闭包不为每个长度重建。
 def _make_eagle3_flash_mask_mod_dynamic():
     """Build a single cute.jit mask_mod that reads Q_LEN from aux_tensors at runtime.
 
@@ -953,6 +991,7 @@ def _make_eagle3_flash_mask_mod_dynamic():
         return None
 
     # 从单元素 int32 辅助张量取模数，其他因果/同槽条件与静态闭包一致。
+    # FA4 提供 aux_tensors[0] 的单元素 int32 长度张量；该读数决定首轮边界和 suffix 取模，两处必须使用同一跨度。
     @cute.jit
     def _eagle3_mask_mod(
         batch: cute.TensorSSA,
@@ -981,6 +1020,7 @@ _eagle3_flash_mask_mod_seqlen = None
 
 
 # 用 kernel 的 seqlen_info 取得运行时 Q_LEN，避免 aux_tensors 对向量化的影响，仍需整数取模。
+# mask pair 的 seqlen 分支缓存单个 JIT 函数；利用 FA4 自带序列元信息，省掉 dynamic 方案的额外长度张量。
 def _make_eagle3_flash_mask_mod_seqlen():
     """Build a single cute.jit mask_mod that reads Q_LEN from seqlen_info.seqlen_q.
 
@@ -1002,6 +1042,7 @@ def _make_eagle3_flash_mask_mod_seqlen():
         return None
 
     # 读取 seqlen_q 作为每轮块宽，首轮三角与后续对角共用一个谓词。
+    # FA4 将 seqlen_info 传入；seqlen_q 必须等于缓存每轮跨度，位置编号本身不参与该物理布局判断。
     @cute.jit
     def _eagle3_mask_mod(
         batch: cute.TensorSSA,
@@ -1030,6 +1071,7 @@ _eagle3_flash_mask_mod_seqlen_po2 = None
 
 # 运行时读取二次幂 Q_LEN，把取模替换成 diff&(Q_LEN-1)，减少整数除法成本。
 # 例如 Q_LEN=256，diff=512 的低 8 位全零，代表同一槽跨了两轮。
+# 默认 mask pair 分支使用；要求 forward 先 _snap_to_power_of_2，函数自身不检查这个前提。
 def _make_eagle3_flash_mask_mod_seqlen_po2():
     """Mask_mod reading Q_LEN from seqlen_info.seqlen_q, using bitmask for modulo.
 
@@ -1048,6 +1090,7 @@ def _make_eagle3_flash_mask_mod_seqlen_po2():
         return None
 
     # 构建 Q_LEN-1 的位掩码，suffix 的位与为零才可见；非二次幂长度不满足这条等价关系。
+    # FA4 内核把 (kv-q)&(Q-1)==0 解释成同槽；例如 Q=8 时差为 8/16 均允许，Q 非二次幂时该等价不成立。
     @cute.jit
     def _eagle3_mask_mod(
         batch: cute.TensorSSA,
@@ -1075,6 +1118,7 @@ def _make_eagle3_flash_mask_mod_seqlen_po2():
 
 # 按有效模式同时返回 CuTe 元素谓词与 Flex 块扫描谓词；dynamic 模式额外传长度张量。
 # 两个谓词必须描述同一可见性，否则块跳过规则会漏掉合法 attention 项。
+# masked forward 与 warmup 共用；同时返回 CuTe 元素谓词、Flex 块分析谓词及可选辅助张量，二者需表达相同可见关系。
 def _build_eagle3_mask_pair(
     q_len: int,
     kv_len: int,
@@ -1141,6 +1185,7 @@ _block_sparse_cache: dict = {}
 
 
 # SM100+ 使用 (Q=256,KV=128)，其余使用 128 方块，匹配 FA4 实际 CTA/subtile 布局。
+# _get_block_sparse 建立前/反向元数据时调用；硬件决定 Q/KV tile，缓存键包含该尺寸，不能用一套索引解释另一种 tile。
 def _fa4_block_size() -> tuple:
     """Return (Q_BLOCK_SIZE, KV_BLOCK_SIZE) for FA4 block-sparse iteration.
 
@@ -1155,6 +1200,7 @@ def _fa4_block_size() -> tuple:
 
 # 先缓存 B=H=1 的原始稀疏索引，再按 batch/head 和 forward/backward 方向扩展成连续元数据。
 # forward 按 Q 查 KV 块，backward 按 KV 查 Q 块；两套索引不能互换。
+# _EagleMaskedFlashAttnFunc.forward 分别请求 kv/q 两方向；两级缓存先复用 B=H=1 的原始关系，再扩成内核所需批/头布局。
 def _get_block_sparse(
     mask_mod_flex,
     q_len,
@@ -1176,6 +1222,7 @@ def _get_block_sparse(
     device_idx = device.index or 0
 
     # 第一层缓存不含 B/H，因为 EAGLE 可见性对 batch/head 相同，先算一个原型节省 mask 构建。
+    # 缓存键不含 mask_mod_flex 身份，仅适用于这里固定的 Eagle3 可见关系；不能拿来缓存任意同形谓词。
     raw_key = (q_len, kv_len, block_size, device_idx)
     if raw_key not in _block_mask_raw_cache:
         bm = create_block_mask(
@@ -1235,6 +1282,7 @@ class _EagleMaskedFlashAttnFunc(torch.autograd.Function):
     """
 
     # 调用底层 FA4 时传入自定义 mask 和前向块索引，保存 Q/K/V/out/LSE 与反向所需的 mask 元数据。
+    # LlamaFlashAttentionMasked 和 warmup 通过 .apply 进入；把 forward 用的张量/元数据存到 ctx，返回值仅为 attention 输出。
     @staticmethod
     def forward(
         ctx, q, k, v, mask_mod_cute, mask_mod_flex, softmax_scale, max_seq_len, aux_tensors=None
@@ -1286,6 +1334,7 @@ class _EagleMaskedFlashAttnFunc(torch.autograd.Function):
         return out
 
     # 将与前向相同的 mask_mod 传给底层 backward，返回 Q/K/V 梯度；仅前向加 mask 会训练出错误梯度。
+    # autograd 在 .apply 输出参与损失后调用；使用 ctx 中反向 Q 索引而非前向 KV 索引，非张量策略参数对应返回 None。
     @staticmethod
     def backward(ctx, dout):
         q, k, v, out, lse = ctx.saved_tensors
@@ -1312,6 +1361,7 @@ class LlamaAttention(nn.Module):
 
     # 分配 Q/K/V/O 与 RoPE；通常输入 2H，但 attn_norm 路径已先压回 H。
     # head_dim 可显式配置，注意力内部宽度不要求等于残差 hidden_size。
+    # LlamaDecoderLayer 根据后端直接实例化或构造其子类；attn_norm 改变 QKV 输入宽度，必须与 fuse_layer_input 的融合输出一致。
     def __init__(self, config):
         super().__init__()
         self.config = config
@@ -1334,6 +1384,7 @@ class LlamaAttention(nn.Module):
         self._init_rope()
 
     # 把 GQA 的完整 head_dim 交共享 RoPE 构造器，模型配置决定频率和缩放算法。
+    # 基类构造器统一调用；各 attention 子类共享同一位置模块，不应在后端替换时重解释模型的 RoPE 配置。
     def _init_rope(self):
         self.rotary_emb = build_rotary_embedding(
             self.config, self.head_dim, self.max_position_embeddings
@@ -1341,6 +1392,7 @@ class LlamaAttention(nn.Module):
 
     # 无缓存时做普通因果 SDPA；训练缓存为 [B,H,depth,S,D]，第 0 块做三角矩阵乘。
     # 后续块只计算同槽点积并拼到分数最后维，再对前缀+所有链节点统一 softmax，避免跨训练链泄漏。
+    # LlamaDecoderLayer 的 sdpa 后端调用；cached 输出与 cache 一起返回，五维 cache 的第三维是训练深度，不是连续文本位置。
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -1498,6 +1550,7 @@ class LlamaFlexAttention(LlamaAttention):
 
     # 每轮沿 KV 序列维追加 S 个键，lck=past_seen_tokens//S，RoPE 坐标加的是深度而非总缓存长度。
     # 通过解析 causal+suffix BlockMask 和 enable_gqa 直接处理共享 KV，避免显式重复 heads。
+    # LlamaDecoderLayer 的 flex 后端调用；把每轮 Q_LEN 个 K/V 拼在序列维，eagle3_block_mask 将其解释成上下文加同槽链。
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -1595,6 +1648,7 @@ class LlamaFlashAttention(LlamaAttention):
     """
 
     # 复用 GQA 参数，并在实例化时检查标准 FA 的前后向与 padding 工具，缺失依赖立即报错。
+    # LlamaDecoderLayer 在 attention_backend='fa' 时构造；继承投影参数后检查标准 FA 可用性，不依赖 FA4 CuTe 入口。
     def __init__(self, config):
         super().__init__(config)
         if (
@@ -1608,6 +1662,7 @@ class LlamaFlashAttention(LlamaAttention):
 
     # 使用 [B,depth,S,Hkv,D] 缓存，依据 attention_mask 与当前深度计算有效长度。
     # 交给自定义 merge 统一前缀与链节点的归一化，输出再合并 heads 过 o_proj。
+    # 经 _FlashCachedMergeFunc 把因果首轮和同槽续轮归一化合并；attention_mask 用来算有效长度，实际不是传入任意四维 additive mask。
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -1703,6 +1758,7 @@ class LlamaFlashAttentionMasked(LlamaAttention):
 
     # 先把查询长度补齐到模式要求的 bucket，再按 bucket 追加每深度缓存并展平所有轮。
     # FA4 使用同槽 mask 一次计算，输出裁回原长度；缓存仍保留补齐形状以维持各轮 stride 一致。
+    # LlamaDecoderLayer 的 fa4 后端调用；输入先按物理桶 padding，输出裁回原长度，返回缓存仍保留桶宽以供下一轮同槽定位。
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -1813,6 +1869,7 @@ class LlamaFlashAttentionMasked(LlamaAttention):
 
 
 # 固定 dropout/window/softcap 等选项，调用标准定长 FA，返回输出与 LSE 给多分支归一化合并。
+# _USPFlashCachedMergeFunc 的首轮区域调用；固定关闭 dropout/window/softcap，返回 out 与 lse 用于同槽续轮的稳定合并。
 def _standard_flash_attn_forward(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -1837,6 +1894,7 @@ def _standard_flash_attn_forward(
 
 
 # 向标准 FA backward 传全局合并后的 out/LSE 及预分配梯度缓冲，保持前缀项的正确 softmax 导数。
+# USP merge backward 传入已合并 out/lse 调用；dq/dk/dv 是调用方分配的输出缓冲，函数靠原地写入返回梯度结果。
 def _standard_flash_attn_backward_call(
     dout: torch.Tensor,
     q: torch.Tensor,
@@ -1873,6 +1931,7 @@ def _standard_flash_attn_backward_call(
 
 
 # 按 attention_mask 去掉 padding 后调用 varlen FA，再把输出和 LSE 放回 [B,S,...] 布局。
+# _FlashCachedMergeFunc.forward 按有效长度构造 mask 后调用；同一 mask 压紧 Q/K/V，输出重新 pad 到原 [B,S,H,D] 便于续轮对齐。
 def _standard_flash_attn_varlen_forward(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -1907,6 +1966,7 @@ def _standard_flash_attn_varlen_forward(
 
 
 # 对 Q/K/V、dout、合并 out/LSE 使用一致去 padding 索引，反传后将梯度 pad 回原张量并 copy 到缓冲。
+# _FlashCachedMergeFunc.backward 使用；再次按相同 mask unpad 并调用标准内核，再将梯度 pad/copy 回输入形状。
 def _standard_flash_attn_varlen_backward_call(
     dout: torch.Tensor,
     q: torch.Tensor,
@@ -1967,6 +2027,7 @@ def _standard_flash_attn_varlen_backward_call(
 class _FlashCachedMergeFunc(torch.autograd.Function):
     # 前缀用 varlen 因果 FA，后续每个链节点是单独一项分数，用 logsumexp 合并分母。
     # 输出是各分支输出乘 exp(LSE_i-LSE_all) 的和，不能简单平均；padding 输出清零。
+    # LlamaFlashAttention.forward 通过 .apply 进入；先算变长因果区域，再把各续轮单键作为独立 softmax 分区，合并后缓存全局 out/lse。
     @staticmethod
     def forward(ctx, q, cache_k, cache_v, valid_lengths, softmax_scale: float):
         bsz, q_len, num_heads, head_dim = q.shape
@@ -2028,6 +2089,7 @@ class _FlashCachedMergeFunc(torch.autograd.Function):
 
     # 前缀 FA 使用合并输出/LSE 反传；链分数梯度为 w_i*dout·(v_i-out)。
     # GQA 对共享 K/V 的梯度沿组维求和，最后转回原 dtype；忽略 LSE 合并导数会产生错误训练梯度。
+    # autograd 调用；首轮 FA backward 使用总分布归一化结果，续轮手算 dscore 并在 GQA 组维 sum，不能对各分区独立 softmax 后求梯度。
     @staticmethod
     def backward(ctx, grad_out):
         q, cache_k, cache_v, out, merged_lse, valid_lengths = ctx.saved_tensors
@@ -2105,6 +2167,7 @@ class _FlashCachedMergeFunc(torch.autograd.Function):
 
 class _USPFlashCachedMergeFunc(torch.autograd.Function):
     # 从 Q 与 [B,depth,S,Hkv,D] 缓存统一提取尺寸及 GQA 组数，避免前反向拆形状不一致。
+    # 本类与 ring 变体的前/反向共用布局解包；num_groups=Hq/Hkv 供展开共享 KV，输入必须已完成 Ulysses 头拆分。
     @staticmethod
     def _merge_dims(q: torch.Tensor, cache_k: torch.Tensor):
         bsz, q_len, num_heads, head_dim = q.shape
@@ -2114,11 +2177,13 @@ class _USPFlashCachedMergeFunc(torch.autograd.Function):
         return bsz, q_len, num_heads, head_dim, num_blocks, num_kv_heads, num_groups
 
     # 将 [B,S,Hkv,groups] 的 LSE 重排为 kernel 需要的连续 [B,Hq,S]。
+    # USP/ring backward 把 [B,S,Hkv,G] 变回标准 FA 的 [B,Hq,S]；只是轴布局转换，不重新求 logsumexp。
     @staticmethod
     def _kernel_lse(lse: torch.Tensor, bsz: int, q_len: int, num_heads: int) -> torch.Tensor:
         return lse.reshape(bsz, q_len, num_heads).transpose(1, 2).contiguous()
 
     # 用于不带 padding 的 USP 分片，定长 FA 算因果前缀，显式链项通过同一 logsumexp 分母混合。
+    # LlamaUSPFlashAttention 在 ring_degree=1 时调用；序列已由 Ulysses 拼好，函数不负责 all-to-all，也不处理 padding 有效长度。
     @staticmethod
     def forward(ctx, q, cache_k, cache_v, softmax_scale: float):
         bsz, q_len, num_heads, head_dim, num_blocks, num_kv_heads, num_groups = (
@@ -2163,6 +2228,7 @@ class _USPFlashCachedMergeFunc(torch.autograd.Function):
         return out.to(q.dtype).reshape_as(q)
 
     # 以前向合并的 out/LSE 计算前缀梯度，再累加同槽链的解析梯度；共享 KV 头须归并各 Q 组贡献。
+    # autograd 与外层 Ulysses 反向衔接；返回当前 rank 持有的 Q/K/V 梯度，分区合并梯度使用保存的全局 merged_lse。
     @staticmethod
     def backward(ctx, grad_out):
         q, cache_k, cache_v, out, merged_lse = ctx.saved_tensors
@@ -2220,6 +2286,7 @@ class _USPFlashCachedMergeFunc(torch.autograd.Function):
 
 
 # 用 logaddexp 稳定合并两个分支分母，再按 exp(oldLSE-newLSE) 加权输出，避免直接指数溢出。
+# ring forward 每加一个本地链键调用；例如两区 logZ 为 log2/log3，输出权重为 2/5、3/5，而非两个 out 的等权平均。
 def _update_ring_out_and_lse(
     out: torch.Tensor | None,
     lse: torch.Tensor | None,
@@ -2240,6 +2307,7 @@ def _update_ring_out_and_lse(
 class _USPRingFlashCachedMergeFunc(torch.autograd.Function):
     # 先用 ring attention 得到跨 rank 的完整因果前缀输出，再仅添加本链的 suffix 节点。
     # 每次合并都更新输出与 LSE，因此 ring 与本地链使用同一个归一化分母。
+    # LlamaUSPFlashAttention 在 ring_degree>1 选择；首轮上下文走 ring 通信，续轮同槽键只需本地合并，返回布局与非 ring 分支相同。
     @staticmethod
     def forward(ctx, q, cache_k, cache_v, ring_group: dist.ProcessGroup, softmax_scale: float):
         from yunchang.ring.ring_flash_attn import ring_flash_attn_forward
@@ -2286,6 +2354,7 @@ class _USPRingFlashCachedMergeFunc(torch.autograd.Function):
         return acc_out.to(q.dtype).reshape_as(q)
 
     # ring backward 接收合并后的 out/LSE，把跨分片前缀梯度算正确，再补本地同槽链梯度。
+    # autograd 调用 yunchang ring backward 得首轮梯度，再加本地链梯度；ring_group 从 ctx 复用，必须与前向通信组一致。
     @staticmethod
     def backward(ctx, grad_out):
         from yunchang.ring.ring_flash_attn import ring_flash_attn_backward
@@ -2350,6 +2419,7 @@ class LlamaUSPFlashAttention(LlamaAttention):
     """USP attention with Ulysses all-to-all and local flash attention."""
 
     # 要求分布式与 ring/Ulysses 组已初始化，保存 all-to-all 算子及 scatter heads/gather sequence 维号。
+    # LlamaDecoderLayer 的 usp 分支创建；要求外层已经建立 distributed 和 SP 子组，不在模型构造中临时创建另一套通信拓扑。
     def __init__(self, config):
         super().__init__(config)
         if not dist.is_initialized():
@@ -2376,6 +2446,7 @@ class LlamaUSPFlashAttention(LlamaAttention):
 
     # Q/K/V 先经 Ulysses all-to-all，从短序列多头变成长序列少头，再按全局位置旋转与缓存。
     # ring_degree>1 时前缀用环通信，否则本地合并；输出反向 all-to-all 恢复本 rank 序列与完整头。
+    # Eagle3Model 传本地 chunk 与覆盖 ring chunk 的位置；先交换序列/头，attention 后反向交换恢复 [B,local_S,H]，再做 o_proj。
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -2486,6 +2557,7 @@ class LlamaUSPFlashAttention(LlamaAttention):
 
 # 对需要的长度 bucket 运行真实前后向以填充编译缓存，避免首个训练 step 承担 JIT 延迟。
 # closure/simple 按 bucket 预热，运行时长度模式只需代表形状；无可用 CuTe 依赖则直接返回。
+# Eagle3Trainer 初始化 fa4 时调用，基准工具也可调用；构造随机张量跑 forward/backward 触发编译，不加载真实样本或改变模型参数。
 def warmup_flash_attention_masked(
     q_len: int,
     num_heads: int,
@@ -2570,6 +2642,7 @@ def warmup_flash_attention_masked(
 
 class LlamaMLP(nn.Module):
     # 创建 gate/up/down 三投影并从 config.hidden_act 取激活，支持普通 dense FFN 的参数布局。
+    # LlamaDecoderLayer 的 dense 分支及 DeepSeekDecoderLayer 共用；hidden_act 通过 ACT2FN 解析，扩展宽度取 intermediate_size。
     def __init__(self, config):
         super().__init__()
         self.config = config
@@ -2582,6 +2655,7 @@ class LlamaMLP(nn.Module):
 
     # 一般执行 down(act(gate(x))*up(x))；pretraining_tp>1 时按中间维切权重再拼/求和。
     # 这里是本地张量切片模拟分块计算，并未自行发起分布式 TP collective。
+    # decoder 在 post_attention_layernorm 后调用；pretraining_tp 分片是本地线性切分求和，不发起 distributed collective。
     def forward(self, x):
         if self.config.pretraining_tp > 1:
             slice = self.intermediate_size // self.config.pretraining_tp
@@ -2612,6 +2686,7 @@ class LlamaMLP(nn.Module):
 
 class LlamaRMSNorm(nn.Module):
     # 初始化一维 gamma=1 与 eps，保存均方归一化参数，供 backbone 与 fused loss 读取。
+    # decoder、草稿 final norm、MLA 压缩路径广泛共用；variance_epsilon 也由 get_lm_head_params 交给 fused loss 复现同一归一化。
     def __init__(self, hidden_size, eps=1e-6):
         """
         LlamaRMSNorm is equivalent to T5LayerNorm
@@ -2621,6 +2696,7 @@ class LlamaRMSNorm(nn.Module):
         self.variance_epsilon = eps
 
     # float32 累加最后维平方均值，乘 rsqrt 后回原 dtype 再乘 gamma，不执行中心化减均值。
+    # 模块调用保留参数/输入梯度；mean 仅沿最后维，返回原输入 dtype 的归一化值乘 gamma，供残差子层或输出头使用。
     @torch.compile(dynamic=True)
     def forward(self, hidden_states):
         input_dtype = hidden_states.dtype
@@ -2632,6 +2708,7 @@ class LlamaRMSNorm(nn.Module):
 
 # 分别 norm token embedding 与历史隐藏态，沿最后维拼接成 2H。
 # 普通层保留原 hidden 作残差；attn_norm 层经 eh_proj 压回 H，并以该投影作为新的残差起点。
+# LlamaDecoderLayer.forward 和 AnchoredEagle3Model.forward 共用；返回 attention 输入和残差两项，attn_norm 分支的残差来源也随 eh_proj 改变。
 def fuse_layer_input(layer, input_emb: torch.Tensor, hidden_states: torch.Tensor):
     """(attention input, residual) of a draft layer.
 
@@ -2648,6 +2725,7 @@ def fuse_layer_input(layer, input_emb: torch.Tensor, hidden_states: torch.Tensor
 class LlamaDecoderLayer(nn.Module):
     # 选择 attention 后端并创建 norm/MLP（可替换 MoE）；当前滑窗只允许 SDPA。
     # attn_norm 与 post_mlp_norm 为显式架构变化，参数存在与否决定输入融合和后续反馈契约。
+    # LlamaForCausalLMEagle3 创建唯一 midlayer；根据配置选择 attention/MLP 组件，post_mlp_layernorm 由 next_depth_hidden 使用而非本层 forward 立即应用。
     def __init__(self, config, attention_backend: str = "sdpa"):
         super().__init__()
         self.hidden_size = config.hidden_size
@@ -2685,6 +2763,7 @@ class LlamaDecoderLayer(nn.Module):
             self.post_mlp_layernorm = LlamaRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
     # 融合两路输入后执行 attention 残差与 MLP 残差，返回未做 final norm 的层输出和更新后的缓存。
+    # backbone 每深度调用；先由 fuse_layer_input 确定残差，再经 attention/MLP 两次相加，最终返回 pre-final-norm 状态。
     def forward(
         self,
         input_emb: torch.Tensor,
@@ -2721,6 +2800,7 @@ class LlamaForCausalLMEagle3(Eagle3DraftModel):
 
     # 构建全词表 embedding、单层 draft、K 路教师 fc 融合及 final norm/head；可选择输出裁剪或低秩头。
     # 裁剪映射先注册占位缓冲；efficient head 候选重评分要求完整词表，因此不允许与裁剪共用。
+    # AutoEagle3DraftModel 把 Llama/EagleLlamaConfig 路由到这里；EAGLE4 配置仍复用此类，由组件开关决定 MoE、融合与滑窗。
     def __init__(self, config, attention_backend="sdpa") -> None:
         super().__init__(config)
         self.config = config
@@ -2769,11 +2849,13 @@ class LlamaForCausalLMEagle3(Eagle3DraftModel):
             self.register_buffer("d2t", torch.zeros(self.vocab_size, dtype=torch.int64))
 
     # 查全 target 词表 embedding，给每个训练深度提供已对齐的真实 token 特征。
+    # dense/anchored wrapper 共用；输出 [B,S,Hdraft]，即便输出词表裁剪，embedding 索引仍使用完整 target 词表。
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
 
     # 检查 K*H_target 输入宽度，按需分别 norm 各教师层；默认 float32 做 fc 后转回权重 dtype。
     # 环境变量可关闭此精度提升，避免多路特征投影在低精度下额外积累误差。
+    # 训练 wrapper 只在初始深度调用；默认 FP32 投影后转回权重 dtype，环境开关仅改变这次融合计算精度，不改变参数存储。
     def project_hidden_states(self, hidden_states: torch.Tensor) -> torch.Tensor:
         # eagle 3 requires hidden states from 3 layers
         expected_size = self.fc.in_features
@@ -2797,11 +2879,13 @@ class LlamaForCausalLMEagle3(Eagle3DraftModel):
         return proj.to(self.fc.weight.dtype)
 
     # final norm 后执行 dense 或 low-rank head，输出与 fused loss 使用的 norm/head 参数一致。
+    # 非 fused 的分布计算接口；Eagle3Model 的 fused loss 直接读取 norm/head 参数，因此二者应从相同 pre-norm hidden 开始。
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
         norm_hidden_states = self.norm(hidden_states)
         return self.lm_head(norm_hidden_states)
 
     # 按统一 EAGLE 接口委托 midlayer，原样传递缓存、mask、位置和 use_cache，输出保留后端缓存布局。
+    # Eagle3Model 的展开循环与 checkpoint 重算入口；仅转发 midlayer 的三元组，不在此处应用 final norm 或丢弃 cache。
     def backbone(
         self,
         input_embeds: torch.Tensor,

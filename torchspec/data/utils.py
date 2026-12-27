@@ -43,6 +43,8 @@ def is_local_data_path(path: str, base_dir: str | None = None) -> bool:
     When *base_dir* is given, relative paths are probed against it instead of
     the process CWD.
     """
+    # load_hf_dataset据此决定是否访问Hub；像org/data.json因扩展名也判本地，
+    # 本地文件不存在时会报FileNotFoundError，不会再尝试同名Hub仓库。
     if path.startswith((".", "/", "~")):
         return True
     if os.path.splitext(path)[1].lower() in _LOCAL_DATA_EXTS:
@@ -55,6 +57,8 @@ def is_local_data_path(path: str, base_dir: str | None = None) -> bool:
 class DataCollatorWithPadding:
     # 保存是否使用 USP；普通路径另做长度分桶，USP 则保留调用方给的 attention mask。
     def __init__(self, usp_enabled: bool = False):
+        # 训练数据获取路径创建collator；sp_degree初始为1，usp_enabled只选择布局规则，
+        # 这里不会建立SP进程组或自动从分布式环境推导并行度。
         self.sp_degree = 1
         self.usp_enabled = usp_enabled
 
@@ -62,6 +66,8 @@ class DataCollatorWithPadding:
     def paddingtensor(self, intensors: torch.Tensor, N: int) -> torch.Tensor:
         # 此处变量 S 是特征宽度（通常写作 H），n 才是序列长度；N 是目标序列长度。
         # 截断分支返回原 tensor 的切片 view，等长分支直接返回原对象；只有补零 cat 分配新存储。
+        # __call__对hidden/target/last分别调用；只依据N裁补时间轴，
+        # 不会检查这些字段和input_ids原本是否语义对齐，错位不能靠padding修复。
         B, n, S = intensors.shape
         # Truncate if longer than target (can happen when loss_mask/hidden_states
         # length differs from input_ids after unpacking).
@@ -77,6 +83,8 @@ class DataCollatorWithPadding:
     def paddingtensor2D(self, intensors: torch.Tensor, N: int) -> torch.Tensor:
         # token ID 为 0 可能对应词表里的真实 token，因此补零本身不足以表示“无效”。
         # attention/loss mask 必须按同一个序列边界补齐；原输入时间维长于 N 时会静默截断到 N。
+        # 例ids=[1,3]、N=5得到[1,5]，尾2列为0；
+        # loss mask同样补到5，但已有mask比input短时补0代表新增位置不监督，不表示已找回缺失标签。
         B, n = intensors.shape
         # Truncate if longer than target (prevents negative padding dimension
         # when loss_mask length differs from input_ids after collation).
@@ -95,6 +103,8 @@ class DataCollatorWithPadding:
         Callers (e.g. MooncakeDataset) are responsible for computing and
         attaching loss_mask before items reach the collator.
         """
+        # MooncakeDataset在进入collator前通过resolve_loss_mask实体化mask；
+        # 本函数不读取packed_loss_mask，防止批处理阶段偷偷改变上游决定的监督策略。
         if "loss_mask" in item and isinstance(item["loss_mask"], torch.Tensor):
             return item["loss_mask"]
         raise KeyError(f"loss_mask not found in item: {item}")
@@ -105,6 +115,8 @@ class DataCollatorWithPadding:
     def __call__(self, features: List[Dict[str, Any]]) -> Dict[str, Any]:
         # features 应是非空列表，每项已含 batch 维；此处不接受普通的一维 [S] token。
         # cat 默认 dim=0，最终 B 等于各项 B_i 之和，不是无条件等于 len(features)。
+        # 例如两条[1,3,H]/[1,5,H]形成[2,128,H]，每条有效token数仍为3/5；
+        # USP位置长度另取主块长度，不把为TTT准备的目标尾部误当成注意力位置序列。
         max_length = max(item["input_ids"].shape[1] for item in features)
         max_length = ((max_length + self.sp_degree - 1) // self.sp_degree) * self.sp_degree
 
@@ -198,6 +210,8 @@ def pack_loss_mask(loss_mask: torch.Tensor) -> List[int]:
         loss_mask = [0, 0, 1, 1, 1, 0, 0, 1, 1, 0]
         returns: [2, 3, 2, 2, 1]  # 2 prompt, 3 response, 2 prompt, 2 response, 1 prompt
     """
+    # serialize随后把段长送进控制面；本函数未校验二值性，也未真正展平任意batch矩阵。
+    # 例如[0,2,2]虽能产生段长，但unpack只按段奇偶恢复0/1，无法无损表达原值2。
     if loss_mask.dim() > 1:
         loss_mask = loss_mask.squeeze()
 
@@ -237,6 +251,8 @@ def unpack_loss_mask(packed: Union[List[int], str]) -> torch.Tensor:
         packed = [2, 3, 2, 2, 1]
         returns: tensor([0, 0, 1, 1, 1, 0, 0, 1, 1, 0])
     """
+    # resolve_loss_mask和词频统计复用该恢复函数，输出固定是CPU long；
+    # 例如"0,2,1,3"恢复110111，开头零长段仍消耗偶数段位置，不能跳过后重新编号。
     if isinstance(packed, str):
         packed = deserialize_packed_loss_mask(packed)
     if not packed:
@@ -272,6 +288,8 @@ def resolve_loss_mask(
     2. ``dynamic_loss_mask`` enabled with valid header/end ids → compute from
        ``input_ids`` via :func:`compute_assistant_loss_mask`.
     """
+    # MooncakeDataset调用后检查None以neutralize无监督样本；例旧mask长4、实际ids长6，
+    # packed分支只补两个0，不把媒体新增token造成的中间位置移动修复，所以多模态必须先删除旧packed。
     packed = data.get("packed_loss_mask")
     if packed is not None:
         mask = unpack_loss_mask(packed)
@@ -329,6 +347,8 @@ def serialize_packed_loss_mask(packed: List[int]) -> str:
         packed = [2, 3, 2, 2, 1]
         returns: "2,3,2,2,1"
     """
+    # 这里不压缩张量而只序列化已有段长；空列表输出空串，
+    # 不会包含shape、dtype或last-turn策略，消费者要从其他元数据知道这些约定。
     return ",".join(str(x) for x in packed)
 
 
@@ -347,6 +367,8 @@ def deserialize_packed_loss_mask(s: str) -> List[int]:
         s = "2,3,2,2,1"
         returns: [2, 3, 2, 2, 1]
     """
+    # 预分词加载器在调用后验证非负和总长，而unpack本身不提供同等校验；
+    # 例如"2,-1,3"能被此处解析，不代表它是合法的监督分段。
     if not s:
         return []
     return [int(x) for x in s.split(",")]
@@ -355,6 +377,8 @@ def deserialize_packed_loss_mask(s: str) -> List[int]:
 # 只提取图片/视频引用，不下载媒体；缺失地址仍保留 None 位置，避免破坏占位符对应次序。
 def extract_media_urls(messages: list) -> dict | None:
     """Extract image/video URLs from structured messages without loading them."""
+    # dataset先调用本函数再展平content，保留每种媒体内部的出现顺序；
+    # 返回字典不能表达图片与视频相互穿插的统一序列，后端还需结合prompt占位符解释。
     images = []
     videos = []
 
@@ -400,6 +424,8 @@ def flatten_multimodal_content(messages, image_placeholder="<image>"):
     Messages with string content are left unchanged.
     Must be called AFTER extract_media_urls so structured info is captured first.
     """
+    # 返回原messages对象并原地修改各msg，重复调用对已是字符串的content不再插入占位符；
+    # 它不加载图片，也不按图片分辨率补视觉token，因此格式化长度不等于模型实际序列长度。
     for msg in messages:
         content = msg.get("content")
         if content is None:
@@ -435,6 +461,8 @@ def sample_length_hint(sample: Dict[str, Any]) -> int:
     the tokenized ``input_ids``, or — under ``defer_tokenization`` — only the
     formatted text, whose character count is monotone in token count and free.
     """
+    # controller的length_grouped_order只用它优化分组；seq_len存在时直接返回，
+    # 不再核对input_ids，调用方须保证离线索引长度正确，排序函数不会修复陈旧元数据。
     if "seq_len" in sample:
         return sample["seq_len"]
     if "input_ids" in sample:
@@ -451,6 +479,8 @@ def length_grouped_order(samples: List[Any], group_size: int) -> List[Any]:
     a dispatch's sequences similar in length without turning length into a
     curriculum the way a global sort would.
     """
+    # AsyncTrainingController在已有随机顺序内分块；例长度[2,9,4,8,1]、group_size=3
+    # 得到[9,4,2,8,1]，不会把第二组的8移到第一组，原samples列表也不会原地改序。
     if group_size <= 1:
         return list(samples)
 
@@ -464,6 +494,8 @@ def length_grouped_order(samples: List[Any], group_size: int) -> List[Any]:
 
 # 为进度条估计本地 JSONL 行数或 Parquet 元数据行数，不支持/读取失败返回 None。
 def estimate_row_count(data_path):
+    # dataset进度条使用该估计而非过滤后样本计数；JSONL空行也计一行，
+    # load_local_json会跳过空行，所以进度总数可能略大于实际yield数。
     if not os.path.isfile(data_path):
         return None
     if data_path.endswith(".jsonl"):
@@ -483,6 +515,8 @@ def estimate_row_count(data_path):
 
 # 根据首字符区分 JSON 数组与逐行 JSON，逐条 yield；JSONL 空行跳过。
 def load_local_json(data_path):
+    # 此生成器仅在迭代时打开文件并解析；首字节检测不跳过空白或BOM，
+    # 带前导空白的多行JSON数组可能被当作JSONL逐行解析，文件布局仍需符合该入口假定。
     with open(data_path, "r", encoding="utf-8") as f:
         first_char = f.read(1)
         f.seek(0)
@@ -498,6 +532,8 @@ def load_local_json(data_path):
 # 筛选指定后缀的仓库文件，若 data/ 下有匹配则优先使用那一组并稳定排序。
 def _list_hub_data_files(data_path: str, suffixes: tuple[str, ...]) -> list[str]:
     """List repo files matching ``suffixes``, preferring those under ``data/``."""
+    # 两种Hub回退入口共用；data/前缀优先是目录规则，不按train/eval文件名筛split，
+    # 所以被选中的所有匹配文件会合成下游所请求的train流。
     files = list_repo_files(data_path, repo_type="dataset")
     matching = sorted(f for f in files if f.endswith(suffixes))
     preferred = [f for f in matching if f.startswith("data/")]
@@ -511,6 +547,8 @@ def _load_hub_json_files(data_path):
     Uses raw json module instead of load_dataset to avoid PyArrow schema
     inference failures on datasets with mixed-type columns.
     """
+    # load_hf_dataset把它交给IterableDataset.from_generator；
+    # 下载发生于迭代，构造dataset成功不保证所有远端JSON文件都已下载或解析成功。
     data_files = _list_hub_data_files(data_path, (".jsonl", ".json"))
     if not data_files:
         raise ValueError(f"No JSON/JSONL files found in HF Hub dataset '{data_path}'.")
@@ -527,6 +565,8 @@ def _load_hub_parquet_dataset(data_path: str):
     Used when ``load_dataset(repo_id, ...)`` fails due to schema/card parsing
     issues but the repo's parquet shards themselves are valid.
     """
+    # 这是原生仓库配置解析失败后的备选，不保留仓库数据卡定义的split；
+    # 所列Parquet URL统一作为train，且指向main而非调用方指定的某个revision。
     parquet_files = _list_hub_data_files(data_path, (".parquet",))
     if not parquet_files:
         raise ValueError(f"No parquet files found in HF Hub dataset '{data_path}'.")
@@ -541,6 +581,8 @@ def load_hf_dataset(data_path: str):
 
     Local paths are loaded directly; everything else goes to HF Hub.
     """
+    # 本地目录按json→parquet→arrow优先选择第一种有文件的格式，不合并混合格式。
+    # Hub原生streaming的异常若直到迭代才出现，不在这里的try内，因此不会自动触发分片回退。
     data_path = os.path.expanduser(data_path)
 
     if is_local_data_path(data_path):

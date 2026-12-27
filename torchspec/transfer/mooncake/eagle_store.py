@@ -81,6 +81,8 @@ class EagleMooncakeStore(MooncakeHiddenStateStore):
         serialized ``batch_put_from`` call per layer while retaining the same
         per-layer Mooncake keys consumed by ``MooncakeDataset``.
         """
+        # vLLM connector 传入的是已带 _layerN_hs/_ids 后缀的物理键；
+        # 这里不再自动附加 Eagle 字段后缀，也不生成训练 shape/dtype 元数据。
         self._ensure_initialized()
         if not keys or len(keys) != len(tensors):
             raise ValueError(
@@ -91,6 +93,8 @@ class EagleMooncakeStore(MooncakeHiddenStateStore):
     # 有 GPU send buffer 时同步发布，否则轮转主机缓冲并异步复制/写入；CPU 回放无需 CUDA 事件。
     # 三个生命周期分别受保护：源 GPU 张量由 record_stream 保活、主机缓冲由 Future 保护、远端对象由消费后删除回收。
     def _put_raw_tensors(self, keys: List[str], tensors: List[torch.Tensor]) -> None:
+        # GPU 路径和主机路径共享同一字段排列；缓冲容量按整组张量累计，
+        # 任一字段越界会在 staging 报错，已经复制到本地缓冲的前面字段尚不等于已发布远端对象。
         if self._gpu_direct_available and self._gpu_send_buffer is not None:
             buf = self._gpu_send_buffer
             buffer_ptrs, sizes = self._stage_tensors_into_buffer(buf, tensors)
@@ -168,6 +172,8 @@ class EagleMooncakeStore(MooncakeHiddenStateStore):
         ttt_length: int,
         max_seq_length: Optional[int],
     ) -> Dict[str, Any]:
+        # SGLang 后端按环境中 SP/ring 参数选择此协议；同一个 key_uspN 里的 token 与 hidden
+        # 必须用同一次 split_usp_batch 结果，不能分别按原始 S 均分，TTT 重叠行会使分片长度不同。
         self._ensure_initialized()
         logger.debug("put_usp_shards: starting for key=%s, sp_size=%s", key, sp_size)
 
@@ -278,6 +284,8 @@ class EagleMooncakeStore(MooncakeHiddenStateStore):
         reflect the *actually stored* tensors (post dtype-cast).  Callers
         should forward these to consumers so metadata always matches bytes.
         """
+        # HFRunner 与离线回放传入完整样本张量；本层只做 dtype 规范，不移除 batch 维、
+        # 不做 token 左右移位，也不推断 final norm 是否已执行，消费者须保留来源语义。
         self._ensure_initialized()
         logger.debug("put: starting for key=%s", key)
 
@@ -334,6 +342,8 @@ class EagleMooncakeStore(MooncakeHiddenStateStore):
         ``_copy_stream``, the copies are typically finished by the time
         this is called — the wait is only for the (fast) RDMA transfer.
         """
+        # HFRunner.generate 和 OfflineReplayEngine.generate 在返回 keys 前调用；
+        # vLLM connector 故意不在每步 flush，而由读者的 wait_for_keys 衔接异步发布。
         self._ensure_initialized()
         if self._async_put_manager is None:
             return
@@ -351,6 +361,8 @@ class EagleMooncakeStore(MooncakeHiddenStateStore):
         sizes: List[int],
     ) -> None:
         """Synchronous batch_put_from with error handling."""
+        # GPU send staging 的唯一缓冲在本调用正常返回后即可复用；
+        # 返回码检查以 zip 对齐，当前不像 multi-buffer 入口那样检查结果数量，应由原生接口提供等长结果。
         total_bytes = sum(sizes)
         if self._replicate_config is not None:
             results = self._store.batch_put_from(
@@ -385,6 +397,8 @@ class EagleMooncakeStore(MooncakeHiddenStateStore):
     @staticmethod
     def _stage_tensors_into_buffer(buf, tensors: List[torch.Tensor]) -> Tuple[List[int], List[int]]:
         """Copy tensors into a buffer and return (pointers, sizes) for batch_put_from."""
+        # HostBuffer/GPUSendBuffer 实现相同的 ptr、copy_from_tensor 接口，
+        # 因此地址计算无需了解 CPU/GPU；CUDA 完成时点仍由外层按所选传输路径处理。
         buffer_ptrs = []
         sizes = []
         # 例如 [4, 24] BF16 隐状态占 192 字节，后续 [4] int64 token 从偏移 192 开始占 32 字节。
@@ -416,6 +430,8 @@ class EagleMooncakeStore(MooncakeHiddenStateStore):
         Returns:
             Eagle3TargetOutput with the retrieved tensors.
         """
+        # dtype 解释还含两个固定约定：input_ids 强制 int64，last_hidden_states 取 hidden_states
+        # 的 dtype。put 保留 ids 原精度，因此直接调用 put 的生产者必须自行满足 int64 token 契约。
         self._ensure_initialized()
 
         from torchspec.models.target.eagle3_target_model import Eagle3TargetOutput
@@ -493,6 +509,8 @@ class EagleMooncakeStore(MooncakeHiddenStateStore):
         Returns None if transfer fails, allowing caller to fall back to host
         buffer path.
         """
+        # batch_get_into 若报告非负但既非 0 也非期望字节数，目前仅警告并继续组装视图；
+        # 不能据本方法返回 dict 推断每个字段做过与主机路径同等严格的长度验证。
         total_size = sum(
             self._compute_tensor_size(shape, dtype) for _, shape, dtype in tensor_specs
         )
@@ -561,6 +579,8 @@ class EagleMooncakeStore(MooncakeHiddenStateStore):
     @staticmethod
     def _compute_tensor_size(shape: Tuple[int, ...], dtype: torch.dtype) -> int:
         """Compute the byte size of a tensor with given shape and dtype."""
+        # 读取端用相同计算为每字段安排接收偏移；空 shape 的乘积为 1 表示标量，
+        # 含 0 维的 shape 得到零字节，不支持的 dtype 会在查表时直接 KeyError。
         numel = 1
         for dim in shape:
             numel *= dim
@@ -575,6 +595,8 @@ class EagleMooncakeStore(MooncakeHiddenStateStore):
         device: torch.device,
     ) -> Dict[str, torch.Tensor]:
         """Transfer via Mooncake's registered host buffer, then copy to device."""
+        # 这里的重试覆盖“返回 None 的缺项”，不捕获 batch_get_buffer 自身抛出的网络异常；
+        # 异常直接回到消费者，避免把所有故障都转成无限缺键等待。
         wait_seconds = max(self.config.get_retry_wait_seconds, 0.05)
         log_interval = max(self.config.get_retry_log_interval_seconds, wait_seconds)
         max_wait = max(self.config.get_retry_max_wait_seconds, 0.0)
@@ -671,6 +693,8 @@ class EagleMooncakeStore(MooncakeHiddenStateStore):
             has_last_hidden_states: Whether last_hidden_states was stored
             has_target: Whether target (logits) was stored
         """
+        # MooncakeDataset 在消费后传入实际存在的可选字段；逐层清单的 key 已含 layer 后缀，
+        # 本方法只补 _hs/_ids 等字段后缀，不会凭逻辑基键自动枚举所有 PP 层或 USP rank。
         keys = [f"{key}_hs", f"{key}_ids"]
         if has_target:
             keys.append(f"{key}_tgt")

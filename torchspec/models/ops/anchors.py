@@ -31,6 +31,7 @@ from torchspec.utils.logging import logger
 
 # 仅保留自身和下一位置都监督的锚点，尾界同时考虑 block_size 与至少一个后继 token。
 # 返回候选总数、布尔有效性、每样本有效数和以 S+1 替代无效位置的索引，便于排序。
+# sample_anchor_positions 在确认序列够长后调用；masked_indices 用哨兵排序，valid_counts 决定后续 rank 的取模范围。
 def _candidates(seq_len: int, loss_mask: torch.Tensor, block_size: int, device: torch.device):
     """Positions usable as anchors, as (num_candidates, valid, valid_counts, masked_indices).
 
@@ -52,6 +53,7 @@ def _candidates(seq_len: int, loss_mask: torch.Tensor, block_size: int, device: 
 
 
 # 序列太短时返回 [B,N] 全零锚点和全 False mask；仍保留固定形状，后续损失自然为零。
+# sample_anchor_positions 的短序列出口；两个 [B,N] 张量必须一起返回，下游 gather 仍可安全执行而监督为零。
 def _empty(bsz: int, num_anchors: int, seq_len: int, block_size: int, device: torch.device):
     logger.warning(
         f"Sequence too short for anchor sampling (seq_len={seq_len}, "
@@ -66,6 +68,7 @@ def _empty(bsz: int, num_anchors: int, seq_len: int, block_size: int, device: to
 # 把有效位置排序，用随机相位与受 max_gap 限制的步长在有效位置环上抽样。
 # 不足 N 个有效位置时只保留前 valid_count 槽；相位覆盖全环以避免只偏爱序列中间。
 # 返回槽顺序可能因取模回绕，并非总是数值递增；gap 数的是监督位置，不是原始 token 距离。
+# DFlashModel._sample_anchor_positions 与 AnchoredEagle3Model.forward 共用；块长度不同意味着尾界不同，返回值是序列位置，不是 token ID。
 def sample_anchor_positions(
     seq_len: int,
     loss_mask: torch.Tensor,

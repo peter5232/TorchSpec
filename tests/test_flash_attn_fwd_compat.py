@@ -18,6 +18,7 @@ def test_flash_attn_fwd_tolerates_trailing_returns():
     k = torch.randn(1, 8, 2, 8)
     v = torch.randn(1, 8, 2, 8)
 
+    # 替代缺少 GPU/CuTe 环境的底层 forward，故意多返回字符串项；只验证包装器能容忍新增返回值，不模拟注意力数学。
     def fake_fwd(*args, **kwargs):
         # Mimic CUTE returning a trailing value beyond (out, lse).
         return torch.randn_like(q), torch.randn(1, 2, 8), "extra_return"

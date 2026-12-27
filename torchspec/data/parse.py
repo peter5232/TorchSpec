@@ -54,6 +54,8 @@ _HAS_THINKING_RE = re.compile(r"<think>(?!\s*</think>)")
 
 # 识别含闭标签但开头无 <think> 的保存文本，处理开标签已在生成提示里而未被保存的情况。
 def _has_dropped_think_opener(content: str) -> bool:
+    # has_thinking_content用于auto决策，Kimi恢复函数也复用它；
+    # 这里只看闭标签存在和去左空白后的前缀，正文中间出现闭标签同样会命中，不验证完整标签树。
     return "</think>" in content and not content.lstrip().startswith("<think>")
 
 
@@ -69,6 +71,8 @@ def has_thinking_content(conversation: list) -> bool:
     Must be called on the raw conversation BEFORE formatting, since
     formatters (e.g. KimiK25Parser) inject empty <think></think> tags.
     """
+    # dataset worker在原始消息上调用；同一段用户文本含think标签不触发，
+    # 任一assistant的独立reasoning字段为真即可触发，即使最后一条assistant本身没有思考。
     for msg in conversation:
         if not isinstance(msg, dict) or msg.get("role") != "assistant":
             continue
@@ -85,6 +89,8 @@ def has_thinking_content(conversation: list) -> bool:
 
 # 比较开闭标签数量，用于发现格式化后可疑样本；数量相等不等于嵌套和语义一定合法。
 def has_unbalanced_thinking_tags(formatted_text: str) -> bool:
+    # load_conversation_dataset仅统计并警告格式化后的异常数量，不据此过滤样本；
+    # 例如先闭后开各一次计数相等，这个检查仍返回False。
     return formatted_text.count("<think>") != formatted_text.count("</think>")
 
 
@@ -92,6 +98,8 @@ def has_unbalanced_thinking_tags(formatted_text: str) -> bool:
 class Parser(ABC):
     # 持有 tokenizer 和模板对象；它们共同决定控制符与 token 编码。
     def __init__(self, tokenizer: PreTrainedTokenizer, chat_template: ChatTemplate):
+        # create_parser传注册表对象引用；tokenizer可能被_ensure_pad_token修改，
+        # 模板也没有深拷贝，同一进程共享这些对象的调用者须注意可见的状态变化。
         self.tokenizer = tokenizer
         self.chat_template = chat_template
 
@@ -120,12 +128,16 @@ class Parser(ABC):
 
     # preformatted=True 时直接使用传入文本，避免重复套模板；否则调用具体 format。
     def _prepare_text(self, conversation: "Conversation", preformatted: bool, **kwargs) -> str:
+        # preprocess_conversations先format，再以preformatted=True调用parse，
+        # 避免二次插入system/assistant头；该分支实际允许字符串，尽管参数注解使用Conversation。
         if preformatted:
             return conversation
         return self.format(conversation, **kwargs)
 
     # 当前实现按 pad_token_id 的真假值判断并回退到 unk；这也会把数值 0 当作假值。
     def _ensure_pad_token(self):
+        # parse入口在编码前调用；这只设置tokenizer属性，并不在本次tokenizer调用中开启padding，
+        # 真正batch padding由DataCollatorWithPadding完成。
         if not self.tokenizer.pad_token_id:
             self.tokenizer.pad_token_id = self.tokenizer.unk_token_id
 
@@ -144,6 +156,8 @@ class Parser(ABC):
         Args:
             last_turn_only: If True, only compute loss for the last assistant turn.
         """
+        # General/Kimi/MiniMax的parse共用此边界换算；regex必须恰以第一捕获组代表监督正文。
+        # 例全文截到12 token、正文区间[10,15)，最终只监督[10,12)，mask前10位0、后2位1。
         encoding = self.tokenizer(
             text,
             max_length=max_length,
@@ -188,6 +202,8 @@ class Parser(ABC):
 class GeneralParser(Parser):
     # 从模板缓存系统提示及用户/助手分隔符，后续格式化和正则匹配共享这些设置。
     def __init__(self, tokenizer: PreTrainedTokenizer, chat_template: ChatTemplate):
+        # assistant_message_separator后续用于regex，user_message_separator当前未参与mask计算；
+        # 这些注册分隔符必须与tokenizer实际apply_chat_template输出一致，单靠类名相同不能保证匹配。
         super().__init__(tokenizer, chat_template)
         self.system_prompt = chat_template.system_prompt
         self.user_message_separator = f"{chat_template.end_of_turn_token}"
@@ -195,6 +211,8 @@ class GeneralParser(Parser):
 
     # 默认不添加生成头，允许调用者显式覆盖；tokenize=False 仅生成文本。
     def _apply_chat_template(self, messages, **kwargs) -> str:
+        # format调用此可覆写钩子，ThinkingParser替换它以保留最后回答；
+        # kwargs.setdefault保留调用方显式add_generation_prompt，不强行覆盖为False。
         kwargs.setdefault("add_generation_prompt", False)
         conversation = self.tokenizer.apply_chat_template(messages, tokenize=False, **kwargs)
         return conversation
@@ -202,6 +220,8 @@ class GeneralParser(Parser):
     # 先决定系统提示，再校验 user/assistant/tool 的基本顺序；不合法时截断到已接受前缀。
     # 模板不可用时退回简化字符串拼接，该回退只覆盖 system/user/assistant 三种角色。
     def format(self, conversation: "Conversation", **kwargs) -> str:
+        # 读取conversation[0]之前没有空列表保护，preprocess_conversations会先跳过空source；
+        # 直接调用format的用户仍需提供非空消息。角色异常时保留前缀，未接受后续消息不会参与分词。
         messages = []
 
         if conversation[0]["role"] == "system":
@@ -277,6 +297,8 @@ class GeneralParser(Parser):
         last_turn_only: bool = False,
         **kwargs,
     ) -> Dict[str, List[torch.Tensor]]:
+        # 结束标记包含在捕获组内：若header后答案占2个token、end占1个，三者都标1；
+        # Kimi/MiniMax将end放在组外，跨parser比较loss token数时不能只比较答案字符数。
         text = self._prepare_text(conversation, preformatted, **kwargs)
         self._ensure_pad_token()
 
@@ -298,6 +320,8 @@ class GeneralParser(Parser):
 class HarmonyParser(Parser):
     # 初始化支持的 reasoning level 名称和默认 low 设置。
     def __init__(self, tokenizer: PreTrainedTokenizer, chat_template: ChatTemplate):
+        # create_parser以openai-harmony选择本实现；reasoning_levels只是保存名称，
+        # build_single_turn_prompt没有用列表验证传入effort，默认值仅在缺首条system/effort时使用。
         super().__init__(tokenizer, chat_template)
         self.reasoning_levels = ["low", "medium", "high"]
         self.default_reasoning_level = "low"
@@ -309,6 +333,8 @@ class HarmonyParser(Parser):
         role: str,
         content: str,
     ) -> str:
+        # format逐轮传入累计字符串；system和assistant_reasoning_effort分支是赋值而非追加，
+        # 因此若这种角色出现在对话中部，会覆盖已经渲染的前文。
         if role == "system":
             prompt_text = f"<|start|>system<|message|>{content}<|end|>"
         elif role == "assistant_reasoning_effort":
@@ -327,6 +353,8 @@ class HarmonyParser(Parser):
 
     # 缺少首条系统/effort 消息时补默认信息，按顺序追加各轮，按需添加 assistant analysis 生成头。
     def format(self, conversation: "Conversation", **kwargs) -> str:
+        # 普通role=assistant不在build_single_turn_prompt支持集合中，
+        # 数据需用assistant_analysis/commentary/final等角色；本函数不会按content猜测channel。
         add_generation_prompt = kwargs.pop("add_generation_prompt", False)
         prompt_text = ""
         for j, message in enumerate(conversation):
@@ -357,6 +385,8 @@ class HarmonyParser(Parser):
         last_turn_only: bool = False,
         **kwargs,
     ) -> List[torch.Tensor]:
+        # 此regex从assistant字样后到下一user前，channel头、后续assistant段都可能在同一捕获区间；
+        # last_turn_only因此以该regex的匹配为单位，未必等于最后一条assistant消息。
         text = self._prepare_text(conversation, preformatted, **kwargs)
         self._ensure_pad_token()
 
@@ -395,12 +425,16 @@ class HarmonyParser(Parser):
 class ThinkingParser(GeneralParser):
     # 复用通用 parser 的分隔符和系统提示初始化。
     def __init__(self, tokenizer: PreTrainedTokenizer, chat_template: ChatTemplate):
+        # 只复用GeneralParser初始化，改变行为的是下面模板钩子；
+        # 继承的parse仍使用注册assistant/end分隔符计算mask，不能只改format而忽略该匹配契约。
         super().__init__(tokenizer, chat_template)
 
     # 要求最后一条为 assistant，历史渲染时添加生成头，再拼原回答和轮次结束 token。
     # 这样避免 tokenizer 在普通历史格式化时删除最后回答中需要监督的思考内容。
     def _apply_chat_template(self, messages, **kwargs) -> str:
         # ThinkingParser always generates prompt before appending last assistant content
+        # 只把最后assistant内容手工接回，历史消息怎样保留思考仍由tokenizer模板决定；
+        # 末条非assistant抛普通Exception，GeneralParser只捕获ValueError/TypeError，故不会进入简化模板回退。
         kwargs.pop("add_generation_prompt", None)
         # 例历史 user=“1+1?”，生成头已包含 <think> 时，保存回答可能仅有“推导</think>2”。
         # 拼接保留这段原始输出；并不是对每轮 assistant 内容重新添加相同的思考标签。
@@ -423,6 +457,8 @@ class ThinkingParser(GeneralParser):
 
     # 模板声明 enable_thinking 时显式传递该选项，然后复用通用角色处理。
     def format(self, conversation: "Conversation", **kwargs) -> str:
+        # enable_thinking=True时覆写同名kwargs，而False时不强制写False；
+        # 后者允许调用方显式参数或tokenizer默认值继续生效，并不是统一关闭思考。
         if self.chat_template.enable_thinking:
             kwargs["enable_thinking"] = True
         return super().format(conversation, **kwargs)
@@ -456,11 +492,15 @@ class KimiK25Parser(Parser):
 
     # 保存 tokenizer 与模板，家族控制符由类常量给定。
     def __init__(self, tokenizer: PreTrainedTokenizer, chat_template: ChatTemplate):
+        # create_parser按kimi-k25路由到此；控制符由本类常量拥有，
+        # 不会动态从chat_template.assistant_header覆盖类常量，注册名称与原生tokenizer仍需配套。
         super().__init__(tokenizer, chat_template)
 
     # 仅展开 user 文本中的图像占位符；不把 assistant 输出中的相似字符串当作新图片输入。
     def _format_content(self, content: str, role: str) -> str:
         """Format message content, replacing image placeholders for user messages."""
+        # format在字符串分支且expand_media_tokens=True时调用；
+        # 结构化content列表的image项另在format循环处理，不经本函数的role过滤。
         if role == "user":
             return content.replace(self.IMAGE_PLACEHOLDER, self.MEDIA_TOKEN + "\n")
         return content
@@ -469,11 +509,15 @@ class KimiK25Parser(Parser):
 
     # 删除完整 think 区块，用于历史 assistant 回答；正文仍保留。
     def _strip_thinking(self, content: str) -> str:
+        # format仅对历史assistant调用，regex非贪婪删除每个完整区块；
+        # 未闭合think不会被这个替换删除，缺开标签则需先经过_recover_missing_think_open。
         return self.THINK_PATTERN.sub("", content)
 
     # 对带闭标签但缺生成前缀的内容补开标签，使后续 strip/监督能识别完整范围。
     @staticmethod
     def _recover_missing_think_open(content: str) -> str:
+        # 例如“推导</think>答案”变成“<think>推导</think>答案”；
+        # 它只补字符串前缀，不重写答案内容，也不验证多个闭标签是否成对。
         if _has_dropped_think_opener(content):
             return "<think>" + content
         return content
@@ -483,6 +527,8 @@ class KimiK25Parser(Parser):
     # 按兼容字段优先级取首个非空 reasoning 内容，支持多种数据导出格式。
     @classmethod
     def _reasoning_from_field(cls, msg: dict) -> str:
+        # 只在末条assistant合并时使用；thinking和reasoning_content同时非空时取前者，
+        # 不会合并多个同义字段，避免导出器重复保存同一内容导致训练文本重复。
         for field in cls._REASONING_FIELDS:
             value = msg.get(field)
             if value:
@@ -492,6 +538,8 @@ class KimiK25Parser(Parser):
     # 正文尚无 think 标签时才合并独立 reasoning，避免把同一段思考拼两次。
     @classmethod
     def _merge_reasoning_field(cls, msg: dict, content: str) -> str:
+        # 若正文已有任意开或闭think标签，独立字段即不加入；
+        # 这是避免重复的保守条件，不表示正文标签完整或独立字段与正文一致。
         reasoning = cls._reasoning_from_field(msg)
         if reasoning and "<think>" not in content and "</think>" not in content:
             return f"<think>{reasoning}</think>{content}"
@@ -500,6 +548,8 @@ class KimiK25Parser(Parser):
     # 将结构化调用列表序列化为 Kimi 原生 section/call/argument 控制符，维持训练时工具协议。
     def _format_tool_calls(self, tool_calls: list) -> str:
         """Format structured tool_calls into Kimi-native inline tokens."""
+        # format把返回字符串接到assistant正文后，所以这些工具控制符也属于parse的监督区间；
+        # 本实现使用tool call id与arguments，未另行输出function.name，也未JSON序列化非字符串arguments。
         tc_parts = []
         for tc in tool_calls:
             tc_id = tc.get("id", "")
@@ -515,6 +565,8 @@ class KimiK25Parser(Parser):
     # 同时处理工具回包标识和图像占位符，延迟分词时可保留媒体占位不展开。
     def format(self, conversation: "Conversation", **kwargs) -> str:
         """Build conversation string with Kimi-K2.5 tokens."""
+        # 最后assistant即使位于tool回包之前仍保留思考；系统提示只来自显式system消息，
+        # 不读取模板默认system_prompt。未知role没有兜底分支，当前会被跳过。
         add_generation_prompt = kwargs.pop("add_generation_prompt", False)
         expand_media_tokens = kwargs.pop("expand_media_tokens", True)
         parts = []
@@ -588,6 +640,8 @@ class KimiK25Parser(Parser):
         last_turn_only: bool = False,
         **kwargs,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
+        # prefix编码算法只监督完整END_TOKEN闭合的assistant段；
+        # 如果仅有生成头和未闭合答案，本regex不会像GeneralParser的|$分支一样取到文本尾。
         text = self._prepare_text(conversation, preformatted, **kwargs)
         self._ensure_pad_token()
 
@@ -630,23 +684,31 @@ class MiniMaxParser(Parser):
 
     # 保存 tokenizer/模板，并允许模板覆盖本实例使用的图片占位符。
     def __init__(self, tokenizer: PreTrainedTokenizer, chat_template: ChatTemplate):
+        # 覆盖IMAGE_PLACEHOLDER写在实例上，不改其他MiniMaxParser的类默认值；
+        # 这使多个模板实例可使用不同图片占位文本，但最终MEDIA_TOKEN仍固定。
         super().__init__(tokenizer, chat_template)
         if chat_template.image_placeholder:
             self.IMAGE_PLACEHOLDER = chat_template.image_placeholder
 
     # 只在 user 文本中将图片占位符替换为家族的视觉 token 结构。
     def _format_content(self, content: str, role: str) -> str:
+        # 仅替换user字符串的图片标记；占位符的数量不是视觉patch数量，
+        # 实际图像展开由推理后端完成，因此本地mask不能直接沿用到多模态展开后的token流。
         if role == "user":
             return content.replace(self.IMAGE_PLACEHOLDER, self.MEDIA_TOKEN + "\n")
         return content
 
     # 移除完整 think 区块并去掉开头换行；这是文本辅助函数，不处理 token 边界。
     def _strip_thinking(self, content: str) -> str:
+        # 当前format主要用_extract_thinking拆分并选择是否输出，未调用此辅助函数；
+        # 不能因为它会删所有完整think块，就推断format也对任意多块正文执行相同删除。
         return self.THINK_PATTERN.sub("", content).lstrip("\n")
 
     # 以首个闭标签切分思考和答案，也兼容缺失开标签的生成结果，返回两个字符串。
     def _extract_thinking(self, content: str) -> Tuple[str, str]:
         """Split content into (reasoning, remaining) following MiniMax jinja logic."""
+        # format在缺独立reasoning_content时调用；“A</think>B</think>C”只按第一处闭标签切，
+        # 得到reasoning=A、remaining=B</think>C，后续文本不会递归当成第二段思考解析。
         if "</think>" in content:
             before, after = content.split("</think>", 1)
             reasoning = before.split("<think>")[-1].strip("\n")
@@ -657,6 +719,8 @@ class MiniMaxParser(Parser):
     # 把函数名和参数构成 XML 风格 invoke/parameter；JSON 参数字符串先解析，解析失败保存在 raw 字段。
     def _format_tool_calls(self, tool_calls: list) -> str:
         """Format structured tool_calls into MiniMax XML tags."""
+        # 不执行工具，输出只是训练文本；参数值为结构化对象时json.dumps保留非ASCII，
+        # 参数名和字符串值直接嵌入XML样式标签，没有XML转义或调用schema验证。
         tc_parts = []
         for tc in tool_calls:
             func = tc.get("function", tc)
@@ -679,6 +743,8 @@ class MiniMaxParser(Parser):
     # 系统提示取数据首条或模板默认；最后 user 之前的思考不再输出，之后的思考保留。
     # 相邻 tool 消息共享一个头和结束符，避免训练文本与模型原生工具对话格式不一致。
     def format(self, conversation: "Conversation", **kwargs) -> str:
+        # 已有独立reasoning_content时不再_extract_thinking(content)，
+        # 若数据同时把think正文与独立字段重复保存，当前可重复输出，数据归一化需在上游避免这种混装。
         add_generation_prompt = kwargs.pop("add_generation_prompt", False)
         expand_media_tokens = kwargs.pop("expand_media_tokens", True)
         parts = []
@@ -763,6 +829,8 @@ class MiniMaxParser(Parser):
         last_turn_only: bool = False,
         **kwargs,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
+        # 例如body token位置[7,11)、结束符位置11，则只标7..10；
+        # 其角色头和结束符均在捕获组外，末尾生成用的未闭合think头不会自动成为完整监督轮。
         text = self._prepare_text(conversation, preformatted, **kwargs)
         self._ensure_pad_token()
 
@@ -780,6 +848,8 @@ class MiniMaxParser(Parser):
 # 按模板的 parser_type 选择具体类，未知类型立即报错；模型差异集中在这一层而不散入训练器。
 def create_parser(tokenizer: PreTrainedTokenizer, chat_template: ChatTemplate) -> Parser:
     """Create the appropriate parser based on chat_template.parser_type."""
+    # preprocess_conversations和format worker都从这里取得parser；
+    # 选择依据仅是chat_template.parser_type，不根据模型路径、tokenizer类或conversation内容自动识别。
     if chat_template.parser_type == "general":
         return GeneralParser(tokenizer, chat_template)
     elif chat_template.parser_type == "thinking":

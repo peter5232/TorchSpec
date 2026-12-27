@@ -32,6 +32,7 @@ _tokenizer_cache: dict = {}
 
 # 渲染用真实 GLM-4.5 tokenizer，按模型标识缓存；任意加载失败会跳过相应用例。没有加载模型权重或执行 forward。
 def _glm_tokenizer():
+    # 只加载 tokenizer 与远端模板代码，不加载模型权重；所有加载异常均被转为 skip，故跳过不证明模板正确。
     if GLM_MODEL in _tokenizer_cache:
         return _tokenizer_cache[GLM_MODEL]
     from transformers import AutoTokenizer
@@ -46,6 +47,7 @@ def _glm_tokenizer():
 
 @pytest.fixture
 def glm45_template():
+    # 返回全局注册表里的同一个模板对象；此 fixture 不复制也不修改它。
     return TEMPLATE_REGISTRY.get("glm45")
 
 
@@ -53,9 +55,11 @@ def glm45_template():
 # 并选 general 路径来保留内联的推理文本。
 class TestGlm45TemplateRegistration:
     def test_template_registered(self):
+        # 检查glm45公开名字已登记，保护配置查找入口；这个离线断言不需要加载真实GLM tokenizer。
         assert "glm45" in TEMPLATE_REGISTRY.get_all_template_names()
 
     def test_template_attributes(self, glm45_template):
+        # 核对用户头同时作为轮末边界、无默认system且parser_type为general，防止误走ThinkingParser重复构建已有think前缀。
         assert glm45_template.assistant_header == "<|assistant|>"
         assert glm45_template.user_header == "<|user|>"
         # GLM has no dedicated assistant end token; a turn ends at the next role
@@ -73,6 +77,7 @@ class TestGlm45ParserDispatch:
     def test_dispatches_to_general_parser(self, glm45_template):
         # create_parser only reads the template in __init__ (no tokenizer method
         # is called), so this assertion runs fully offline.
+        # object() 刻意不实现分词接口，测试只到工厂选择；若后续真正 parse，才需要真实 tokenizer。
         parser = create_parser(object(), glm45_template)
         assert isinstance(parser, GeneralParser)
         assert not isinstance(parser, ThinkingParser)
@@ -104,6 +109,7 @@ class TestGlm45RenderAndMask:
         assert "add two and two" in assistant
 
     def test_last_turn_reasoning_is_supervised(self, glm45_template):
+        # 先以 mask 选出 token 再解码验证 reasoning/answer 子串；它覆盖监督内容，但不逐位置证明控制符边界。
         tokenizer = _glm_tokenizer()
         parser = create_parser(tokenizer, glm45_template)
         rendered = parser.format(self.SINGLE_TURN, add_generation_prompt=False)

@@ -44,6 +44,8 @@ def create_inference_engines(args, inference_pg, mooncake_config, engine_group: 
         List of head engines used for dispatching requests. Multi-node TP
         worker engines (if any) are kept alive internally but not returned.
     """
+    # offline.generate 的物化入口使用这个阻塞封装；返回时各 init 已成功，
+    # 与 train_entry 用 prepare 把推理加载和训练初始化重叠的调用方式不同。
     engine_type = getattr(args, "inference_engine_type", "hf")
     if engine_type == "offline":
         engines, init_refs = _prepare_offline_replay_engines(args, mooncake_config, engine_group)
@@ -81,6 +83,8 @@ def prepare_inference_engines(args, inference_pg, mooncake_config, engine_group:
         Tuple of (head_engines, init_refs) where head_engines are the engines
         for dispatching requests, and init_refs are ObjectRefs to wait on.
     """
+    # train_entry 保存 engine_init_refs，并在使用模型前汇合；
+    # 返回的 engines 是长期 actor 句柄，refs 是一次初始化任务句柄，两者不能相互替代。
     engine_type = getattr(args, "inference_engine_type", "hf")
     if engine_type == "offline":
         return _prepare_offline_replay_engines(args, mooncake_config, engine_group)
@@ -117,6 +121,8 @@ def _prepare_offline_replay_engines(
     args, mooncake_config, engine_group: int = 0
 ) -> tuple[list, list]:
     """Create CPU replay actors; they do not consume inference placement GPUs."""
+    # 不读取 inference_pg，也不使用总GPU数计算 actor 数；
+    # 每个 CPU actor 都能按同一数据索引独立回放，实际请求分配由 InferenceManager 负责。
     from torchspec.inference.engine.offline_replay_engine import OfflineReplayEngine
 
     num_engines = getattr(args, "offline_num_engines", 1)
@@ -150,6 +156,8 @@ def init_engines(args, pg, engine_type: str, mooncake_config=None, engine_group:
     Returns:
         List of head engines for dispatching requests.
     """
+    # create_inference_engines 已先处理 offline；直接调用本内部路由若传 offline 仍会报错，
+    # 不能把它视为支持所有顶层类型的同义入口。
     if engine_type == "hf":
         return _init_hf_engines(args, pg, mooncake_config, engine_group)
     elif engine_type == "sgl":
@@ -171,6 +179,8 @@ def _prepare_hf_engines(args, pg, mooncake_config=None, engine_group: int = 0) -
     Returns:
         Tuple of (engines, init_handles).
     """
+    # 这里 num_gpus_per_engine 只参与副本分组，公共 actor 构建器不给 HFEngine 传 TP 度数；
+    # 总卡数不能整除时 floor 除法会留下余量，当前函数不替上层补建零散副本。
     num_gpus_total = getattr(args, "inference_num_gpus", 1)
     num_gpus_per_engine = getattr(args, "inference_num_gpus_per_engine", 1)
     num_gpus_per_node = getattr(args, "inference_num_gpus_per_node", 8)
@@ -199,6 +209,8 @@ def _prepare_hf_engines(args, pg, mooncake_config=None, engine_group: int = 0) -
 # 等待 HF 初始化引用，采用较长模型加载超时后返回可调用引擎。
 def _init_hf_engines(args, pg, mooncake_config=None, engine_group: int = 0) -> list:
     """Initialize HF engines with Ray placement groups."""
+    # 只在阻塞工厂链路使用；固定1200秒作用于整组 ray.get，
+    # 不是每个 actor 依次获得1200秒的独立预算。
     engines, init_handles = _prepare_hf_engines(args, pg, mooncake_config, engine_group)
     _wait_for_init(init_handles, "HF", timeout=1200)
     return engines
@@ -224,6 +236,8 @@ def _prepare_sgl_engines(
         (head + worker) that must be waited on before use.
     """
 
+    # 多节点副本必须同时发 init，返回 refs 覆盖 head 和 worker；
+    # 仅把 head 交给 InferenceManager 是因为所有节点协作执行同一请求，而非每节点独立处理一个样本。
     nnodes = getattr(args, "sglang_nnodes", 1)
     num_gpus_total = getattr(args, "inference_num_gpus", 1)
 
@@ -354,6 +368,8 @@ def _prepare_sgl_engines(
 # 等待 head 和 worker 全部完成 SGLang 初始化；超时依据配置及单/多节点默认值决定。
 def _init_sgl_engines(args, pg, mooncake_config=None, engine_group: int = 0) -> list:
     """Initialize SGLang engines with Ray placement groups (blocking)."""
+    # 此函数不创建第二套 actor，只对 prepare 已返回的 refs 等待；
+    # 超时向上抛出，没有在本层 ray.kill 或关闭 _alive_worker_engines 中的节点。
     head_engines, init_handles = _prepare_sgl_engines(args, pg, mooncake_config, engine_group)
     nnodes = getattr(args, "sglang_nnodes", 1)
     init_timeout = getattr(args, "sglang_init_timeout", 300 if nnodes == 1 else 600)
@@ -380,6 +396,8 @@ def _prepare_vllm_engines(
         accept generate() calls. init_handles are ObjectRefs for ALL engines
         (head + worker) that must be waited on before use.
     """
+    # 工厂 rank 连续编号，node_rank 按 i%nnodes 分组；
+    # 两副本各2节点时 actor0/2是head，actor1/3是follower，只有前两者意义上的head列表接请求。
     nnodes = getattr(args, "vllm_nnodes", 1)
     num_gpus_total = getattr(args, "inference_num_gpus", 1)
 
@@ -499,6 +517,8 @@ def _prepare_vllm_engines(
 # 同步等待全部 vLLM 节点就绪，再只返回请求入口列表。
 def _init_vllm_engines(args, pg, mooncake_config=None, engine_group: int = 0) -> list:
     """Initialize vLLM engines with Ray placement groups (blocking)."""
+    # init_handles 比 head_engines 可能更多，因为 follower 也要装载其分区；
+    # 等待失败时不能只检查 head 数量来判断哪些模型副本已完整就绪。
     head_engines, init_handles = _prepare_vllm_engines(args, pg, mooncake_config, engine_group)
     nnodes = getattr(args, "vllm_nnodes", 1)
     init_timeout = getattr(args, "vllm_init_timeout", 300 if nnodes == 1 else 600)
@@ -521,6 +541,8 @@ def _prepare_trtllm_engines(
     Returns:
         Tuple of (engines, init_handles).
     """
+    # TP=1 时去掉 NOSET 环境覆盖，让 Ray 给单卡 CUDA_VISIBLE_DEVICES；
+    # TP>1 的0.2 GPU只是actor调度占位，实际连续GPU块由 TrtllmEngine.init 为MPI workers配置。
     nnodes = getattr(args, "trtllm_nnodes", 1)
     if nnodes > 1:
         raise NotImplementedError(
@@ -587,6 +609,8 @@ def _prepare_trtllm_engines(
 # 等待 TRT-LLM 自身 MPI worker 初始化完成，超时使用该后端配置。
 def _init_trtllm_engines(args, pg, mooncake_config=None, engine_group: int = 0) -> list:
     """Initialize TensorRT-LLM engines with Ray placement groups (blocking)."""
+    # TRT 的子MPI启动在各actor内部完成，工厂等待的是最终 init RPC；
+    # 这个超时并不直接向MPI子进程发送终止信号。
     engines, init_handles = _prepare_trtllm_engines(args, pg, mooncake_config, engine_group)
     init_timeout = getattr(args, "trtllm_init_timeout", 600)
     _wait_for_init(init_handles, "Trtllm", timeout=init_timeout)
@@ -598,6 +622,8 @@ def _prepare_tokenspeed_engines(
     args, pg, mooncake_config=None, engine_group: int = 0
 ) -> tuple[list, list]:
     """Create single-node TokenSpeed engine actors."""
+    # 生成的所有 actor 都是单节点 head；nnodes!=1 在创建 actor 前拒绝，
+    # 因此返回值不依赖 _alive_worker_engines 保活。
     nnodes = getattr(args, "tokenspeed_nnodes", 1)
     if nnodes != 1:
         raise NotImplementedError(
@@ -654,6 +680,8 @@ def _prepare_tokenspeed_engines(
 
 # 在非阻塞准备之后等待所有 TokenSpeed init 引用，避免尚未加载模型就分发请求。
 def _init_tokenspeed_engines(args, pg, mooncake_config=None, engine_group: int = 0) -> list:
+    # prepare 发出的所有 init_refs 成功后才返回；
+    # 用户设定的 tokenspeed_init_timeout 仅影响等待预算，不更改 Engine 内部加载参数。
     engines, init_refs = _prepare_tokenspeed_engines(args, pg, mooncake_config, engine_group)
     timeout = getattr(args, "tokenspeed_init_timeout", 600)
     _wait_for_init(init_refs, "TokenSpeed", timeout=timeout)
@@ -687,6 +715,8 @@ def _create_and_init_actors(
     Returns:
         Tuple of (engines list, init_handles list).
     """
+    # 目前 HF prepare 复用此函数，专用后端各自创建 actor 以传拓扑参数；
+    # extra_kwargs.update 可覆盖同名构造参数，调用方须确保覆写后仍与 placement 位置一致。
     pg_obj, reordered_bundle_indices, reordered_gpu_ids = pg
 
     engines = []
@@ -740,6 +770,8 @@ def _wait_for_init(init_handles: list, engine_label: str, timeout: int = 300):
         engine_label: Label for log messages (e.g. "HF", "Sgl").
         timeout: Timeout in seconds.
     """
+    # ray.get 列表传播任何 actor 初始化异常；GetTimeoutError 只是驱动等待超时，
+    # 不是 worker 的取消令牌，诊断 ray.wait 不会使仍在加载的模型自动退出。
     try:
         logger.info(
             f"Waiting for {len(init_handles)} {engine_label} engines to initialize "
