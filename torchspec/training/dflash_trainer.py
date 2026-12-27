@@ -307,6 +307,10 @@ class DFlashTrainer(Trainer):
         # 例如 12 维/3 层得到 3 片各 4 维；13 维/3 层却会 split 出 4,4,4,1，
         # 所以“函数返回 list”本身不能证明它恰好包含 num_target_layers 个合法层。
         per_layer_dim = total_dim // self.num_target_layers
+        # 可把每个 token 想成一行。若两层各有两个通道，两个 token 的存储依次为
+        # [a0,a1,b0,b1]、[a2,a3,b2,b3]，第一片应为 [[a0,a1],[a2,a3]]。
+        # 直接 reshape 成 [层,时间,通道] 会把第一行的 b0,b1 误当作下一时刻的 a2,a3。
+        # 对连续输入，切出的每片相邻时间行仍跨 4 个元素，最后一维宽 2 不代表整片连续。
         return list(hidden_states.split(per_layer_dim, dim=-1))
 
     # 将 token、mask、辅助特征搬到 CUDA，并按目标需要读取/归一化末层 teacher 特征。
@@ -324,6 +328,10 @@ class DFlashTrainer(Trainer):
         Tuple[torch.Tensor, torch.Tensor],
     ]:
         device = torch.device("cuda")
+        # 这里保留原序列 A B C D。若块从 B 开始、块长为 3，草稿槽输入是 [B,MASK,MASK]，
+        # 后两个槽监督 C、D，首槽 B 已知。标签位置由模型按 anchor+offset 收集。
+        # 若同时做分布蒸馏，预测 C 对应的是教师读完 B 的末层行。这个减一发生在模型取教师行时，
+        # 在 trainer 再统一移一次就会错位。辅助层列表仍描述原时间轴上的完整上下文。
         input_ids = batch["input_ids"].to(device, non_blocking=True)
         hidden_states = batch["hidden_states"].to(device, non_blocking=True)
 
@@ -539,6 +547,9 @@ class DFlashTrainer(Trainer):
             if not pairs:
                 continue
             keys.append(key)
+            # 每个分子、分母先 reshape(()) 成标量，内层 stack 把两者配成 [2]。
+            # 外层把同一组件的微批排成 [M,2]。例如 [[6,3],[5,1]] 沿第 0 轴求和得 [11,4]，
+            # 之后跨 rank 仍传递这两个可加的量。若过早除成 2.75，其他 rank 就不知道它代表多少监督。
             totals.append(
                 torch.stack(
                     [

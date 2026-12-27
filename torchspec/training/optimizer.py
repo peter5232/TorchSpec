@@ -162,6 +162,9 @@ class BF16Optimizer:
         with torch.no_grad():
             # 回写会按模型参数 dtype 转换；因此模型中的 BF16 值可被视为 master 的计算副本。
             # 清模型 p.grad 释放当前图的梯度引用，下一累积窗口从空梯度开始，不能误跨窗口累积。
+            # 例如 BF16 在 [1,2) 内相邻数间距为 1/128。假设 master 从 1.0 开始每步净增 0.001，
+            # 前 3 步转回 BF16 仍为 1.0，第 4 步 1.004 已超过中点，转回约为 1.0078125。
+            # 保留 FP32 主副本让微小更新能逐步积累，不能只看一次 BF16 权重差来判断优化器是否执行。
             _copy_tensors_(self.model_params, self.fp32_params)
             for p in self.model_params:
                 p.grad = None

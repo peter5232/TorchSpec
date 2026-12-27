@@ -178,6 +178,9 @@ class DSparkModel(DFlashModel):
         )
         eval_bool = block_keep_mask.unsqueeze(-1) & valid_label_mask & (target_loss_mask > 0.5)
         # 从第一个不可监督位置起整条后续前缀清零；例如 [True,False,True] 变 [True,False,False]。
+        # 这里判断的是标签能否连续使用，尚未检查预测是否命中。若标签都有效、第一词预测错，
+        # 第二槽仍会用真实第一词作前驱并计入准确率。推理时验证连续草稿，第一词被拒后，
+        # 这一轮就不能直接沿用后面的词，因此逐槽准确率不能相加当成平均接受长度。
         eval_bool = eval_bool.to(torch.int32).cumprod(dim=-1).bool()
         eval_mask = eval_bool.float()  # [B, nb, bs]
 

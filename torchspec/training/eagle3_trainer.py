@@ -312,21 +312,36 @@ class Eagle3Trainer(Trainer):
         List[torch.Tensor],
         List[torch.Tensor],
     ]:
+        # 先在纸上把原序列写成 A B C D，记 h_B 为教师看完 A B 后的末层输出。
+        # 因果语言模型用 head(h_B) 预测 C。训练第 0 行要模拟“已经知道 B，再猜 C”，
+        # 所以同时取原第 1 行的 B 和 h_B，草稿的上下文起点仍是原第 0 行 A 的辅助特征。
+        # 这两个 padding 都从同一份原始 batch 取值，移位一次。若把辅助特征也左移，
+        # 草稿提前拿到的就会是读过 B 的教师特征，和从 A 开始自行推进的推理过程错位。
         input_ids = padding(batch["input_ids"], left=False).cuda()
         target_hidden_states = padding(batch["last_hidden_states"], left=False).cuda()
 
+        # 推理后端截取的 h 可能位于 final norm 之前。以单位权重 RMSNorm、忽略 eps 为例，
+        # [3,4] 会除以 sqrt(12.5)。即使 head 取单位矩阵、最大项仍是第二项，softmax 的
+        # 概率也已改变。蒸馏要匹配整行分布，必须按捕获点决定是否补这一次归一化。
         if self.verifier_norm is not None:
             with torch.no_grad():
                 target_hidden_states = self.verifier_norm(target_hidden_states)
 
         # loss_mask 保留原位置布局，具体各展开深度的可监督位置由 Eagle wrapper 处理。
         # 这里仅移除兼容输入的末尾单例维，不能像 input_ids 一样无条件再左移一次。
+        # 接上例，若原 mask=[0,1,1,0]，第 0 行即使有 h_B 也不计入该轮损失。
+        # 反过来，若原末槽为 1，左移后该槽的教师向量已补零，不能靠 padding 自动把监督关掉。
+        # 检查数据对齐时先对照三列原始行号，再看模型是否用词表覆盖条件进一步筛掉位置。
         loss_mask = batch["loss_mask"]
         if loss_mask.dim() == 3:
             loss_mask = loss_mask.squeeze(-1)
         loss_mask = loss_mask.cuda()
 
         # t2d 标识目标词表中保留的 token；裁剪后的监督概率与 draft head 的输出维必须一致。
+        # 看显存时追踪最后一维。设 H=4096、完整词表 V=128000，每个位置的完整 logits
+        # 元素数是 hidden 的 31.25 倍。全词表路径把投影推迟到 loss 选出有效行之后。
+        # 裁剪路径还要判断教师最优词能否被草稿表示，因此先分块看全词表，再保留窄分布。
+        # 两路都沿时间轴留尾部空间，供后续深度取窗口，词表轴并不随深度增长。
         if self.t2d is not None:
             target = compute_target_p_padded(
                 target_hidden_states=target_hidden_states,
@@ -427,6 +442,9 @@ class Eagle3Trainer(Trainer):
         if not all_step_metrics:
             return {}
 
+        # 设两次 eval_forward 各产出三个深度的标量。stack 得 [2,3]，第 0 轴是批次，
+        # 第 1 轴是往未来推了几步。沿 dim=0 聚合后仍可比较第 1 步和第 3 步的退化。
+        # 这里不会把同一个请求生成的三个 token 当成三次独立的模型调用计时。
         avg_vlosses = torch.stack([m["vlosses"] for m in all_step_metrics]).mean(dim=0)
         # Weight by acc_counts (valid-token count per eval-cache chunk) rather than
         # averaging per-chunk accuracies directly — chunks can have very different
@@ -507,6 +525,9 @@ class Eagle3Trainer(Trainer):
         num_batches: int,
     ) -> dict:
         plosses, vlosses, acces, acc_counts, alphas = self._forward(batch)
+        # 一个微批只有一次 backward。各深度会复用同一套草稿参数，后续深度还可能依赖前轮状态。
+        # 先把图上的各项加权合成标量，再把日志副本 detach。若提前把 plosses 转为 Python 数，
+        # 反向图就断了。下方 stack 供跨批聚合，raw 列表保留调试文件逐项读取的接口。
         total_loss = self._backward(plosses, accumulation_steps=accumulation_steps)
 
         return {
@@ -654,6 +675,9 @@ class Eagle3Trainer(Trainer):
         metric_step: int,
         learning_rate: float,
     ) -> dict:
+        # 用两个深度手工解包 [2,3, 6,1, 8,2, 5,0.8, 0.4]。前两项来自 avg_vlosses，
+        # 后面三对依次是正确数、有效数、alpha 加权和，最后是梯度范数。得到 acc=[.75,.5]，
+        # alpha=[.625,.4]。拼包按指标分段，若 reshape 为每深度一行直接读，会把相邻深度混在一起。
         ploss_values = metric_values[:num_depths]
         acc_correct_values = metric_values[num_depths : 2 * num_depths]
         acc_counts_values = metric_values[2 * num_depths : 3 * num_depths]

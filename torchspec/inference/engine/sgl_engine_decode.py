@@ -309,6 +309,10 @@ class SglDecodeEngineMixin:
             engine_kwargs["image_data"] = image_data
 
         # 只有这一调用真正产生 completion；前面的工作只是请求规范化和容量预检查。
+        # 用普通自回归说明生成顺序：prefill 读完 [a,b,c,d] 后由 d 行预测 e，同时缓存前四个位置
+        # 在各注意力层的 key/value。下一步只输入 e，用它的 query 看包括自己在内的五个位置，
+        # 再由 e 行预测 f。这里调用一次 generate，把持续推进请求和保留缓存的工作交给引擎。
+        # 开启投机解码时可在一次验证中接受多个 token，不能用 generate 次数或前向次数推算输出长度。
         results = self._engine.generate(**engine_kwargs)
         if len(results) != len(active_indices):
             raise RuntimeError(
@@ -319,6 +323,9 @@ class SglDecodeEngineMixin:
         # IMPORTANT: Must produce exactly one output per input result to match
         # the zip(entries, outputs, strict=True) in the inference manager.
         for result_index, result in enumerate(results):
+            # 假设原批次下标 [0,1,2] 中 1 超长，压缩后的 active_indices=[0,2]。
+            # 引擎返回的第 1 项对应原第 2 项，日志查 active_data_ids[1]，回填则写 outputs[2]。
+            # 只检查返回数量只能发现少项，仍依赖 generate 按请求顺序返回结果。
             i = active_indices[result_index]
             store_keys = result["meta_info"].get("spec_training_mooncake_store_keys", [])
             if not store_keys:
@@ -368,6 +375,9 @@ class SglDecodeEngineMixin:
             # 这里处理数据长度；draft 多步训练中的进一步位置平移仍由训练模型负责。
             # 手算 prompt=[a,b,c,d]、completion=[e,f,g]：声明6行，packed mask 展开为000011。
             # 此处只依据计数声明协议，没有取回张量检查实际 token 内容；不是把7行在 actor 中切成6行。
+            # 接上例，f 行已经能预测 g，生成到 g 就停止时无需再把 g 当输入跑一次。
+            # 所以读者应核对后端写入的是否为 [a,b,c,d,e,f] 对应的特征。仅有 prefill 补丁中
+            # 按 origin_input_ids 切出的四行并不够，这里的长度计算也无法替后端补出 e、f 两行。
             seq_len = prompt_tokens + completion_tokens - 1
             logger.debug(
                 f"SglEngine rank {self.rank}: decode mode - "
@@ -413,6 +423,9 @@ class SglDecodeEngineMixin:
             # 替换成 append 会丢掉预筛/失败占位，破坏上层严格zip的样本对应。
             outputs[i] = output_dict
 
+        # 这里数的是可交给训练的请求数。例如三条请求中两条拿到了可用键，就记 2。
+        # 它与 spec_accept_rate 的单位不同。即使某个请求的草稿词全部被教师拒绝，
+        # 教师自己生成的序列也可能足够长，仍可产生一条有效训练样本。
         accepted_count = sum(output is not None for output in outputs)
         logger.debug(
             f"SglEngine rank {self.rank}: decode generated {accepted_count} mooncake keys "
@@ -441,6 +454,9 @@ class SglDecodeEngineMixin:
 
         # 这是磁盘路径上的 draft 权重热更新请求，不是 optimizer.step，也不在这里传教师权重。
         # 返回 success/message 仅反馈后端请求结果；调用方仍负责与训练 checkpoint 及并发请求协调。
+        # 即便 token 前缀完全相同，草稿更新前算的 K=xW_K、V=xW_V 也可能与新权重下不同。
+        # 这里同时请求 flush_cache，避免继续用旧状态计算新分数。具体清理哪些缓存由后端实现，
+        # 不能据此推断已发布到 Mooncake 的历史样本也被删除。
         obj = UpdateWeightFromDiskReqInput(
             model_path=model_path,
             update_draft_model=True,

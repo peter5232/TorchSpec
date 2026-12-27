@@ -128,6 +128,9 @@ class VanillaMarkov(nn.Module):
     ) -> torch.Tensor:
         if base_logits.size(2) == 0:
             return base_logits
+        # 例：某槽前驱查到 [2,-1]，w2 的三行是 [1,0]、[0,1]、[1,1]，偏置即 [2,-1,1]。
+        # 基础分 [0,2,0] 加完得到 [2,1,1]，首选词从 1 变为 0。每个槽独立查自己的前驱，
+        # 所以训练时有真实前驱就能并行算完，不必等上一槽的 argmax。
         return base_logits + self.compute_step_bias(token_ids)
 
 

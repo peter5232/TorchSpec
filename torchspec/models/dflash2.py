@@ -125,6 +125,8 @@ class DFlash2Model(DFlashModel):
         batch, num_blocks, block_size = target_ids.shape
         hidden = draft_hidden.reshape(batch, num_blocks, block_size, -1)[..., 1:, :]
         unary_logits = logits.reshape(batch, num_blocks, block_size, -1)[..., 1:, :]
+        # 若块内容是 [10,41,7]，两次候选打分对应 10→41、41→7。
+        # 第二次用槽 2 的 hidden 与真实前驱 41，即使槽 1 的首选是 9，也不会把 9 喂进来。
         predecessor_ids = target_ids[..., :-1]
         successor_ids = target_ids[..., 1:]
 
@@ -138,6 +140,9 @@ class DFlash2Model(DFlashModel):
         eligible_weights = objective_weights[..., 1:]
         # 例如监督权重 [1,0,0.5] 变成 [1,0,0]：中间断开后不再训练后续链候选选择。
         eligible_weights = eligible_weights * (eligible_weights > 0).cumprod(dim=-1)
+        # 若第二次的候选 ID 为 [13,7,41]，matches=[假,真,假]，CE 标签是槽号 1。
+        # 若三个分数相等，损失是 log(3)。即使正确词靠训练时补入，也只比较这三个候选，
+        # 所以单看 selector CE 看不出原始 top-k 有没有召回词 7。
         target_indices = matches.to(torch.int64).argmax(dim=-1)
         selector_ce = F.cross_entropy(
             scores.reshape(-1, scores.shape[-1]),
@@ -145,6 +150,8 @@ class DFlash2Model(DFlashModel):
             reduction="none",
         ).reshape_as(eligible_weights)
         selector_num = (selector_ce * eligible_weights).sum()
+        # 去掉首槽后权重为 [1,0,0.5]，仅第一个预测槽参与 selector，假设它的 CE 为 2。
+        # 单块日志为 2/1，父类总损失中它贡献 selector_loss_alpha × 2/1.5，分母仍含第三个预测槽。
         selector_den = eligible_weights.sum().detach()
         return self.selector_loss_alpha * selector_num, {
             "selector_loss": (selector_num.detach(), selector_den),

@@ -499,10 +499,16 @@ class AsyncInferenceManager:
         packed_loss_mask_list = [e.packed_loss_mask for e in entries]
         data_ids = [e.data_id for e in entries]
         multimodal_inputs = [e.multimodal_inputs for e in entries]
+        # 这里维护的是请求顺序，还没有补成 [B,S]。例如 A 有图、B 纯文本、C 有图，
+        # 媒体列表必须保留 [图A,None,图C]。若提前删除 None，引擎按下标取媒体时会把图 C 配给 B。
+        # 整批都没有媒体时才省掉整列，变长 token 序列也可留给引擎各自处理。
         has_multimodal = any(m is not None for m in multimodal_inputs)
 
         if self._defer_tokenization:
             input_ids_ref = None
+            # 引擎分词前，格式化文本中的字符位置还没有稳定的 token 下标。例如一个图片占位符
+            # 可能展开为多行特征，后面的回答起点随之移动。此处不发送旧段长，最终监督要沿着
+            # 返回的真实 token 与下游 resolve_loss_mask 检查，不能按字符串长度自行推断。
             packed_loss_mask_list = None
             assert all(e.formatted_prompt is not None for e in entries), (
                 "formatted_prompt is required when defer_tokenization is True"
@@ -541,6 +547,9 @@ class AsyncInferenceManager:
             try:
                 if self._enable_perf_metrics:
                     t0 = time.time()
+                # 对已有 A B C 做 prefill 时，一次因果前向即可得到三个前缀对应的特征，供训练重用。
+                # decode 还要从最后一个前缀选出新 token，再把新 token 作为后续计算的输入。
+                # 这里仅选择远程方法，生成停止条件和哪些新位置参与监督要看具体引擎的返回协议。
                 generate_method = (
                     engine.generate_with_decode if self._train_with_decode else engine.generate
                 )
@@ -604,6 +613,8 @@ class AsyncInferenceManager:
             mooncake_key=output["mooncake_key"],
             tensor_shapes=output.get("tensor_shapes", {}),
             tensor_dtypes=output.get("tensor_dtypes", {}),
+            # dict.get 的默认值仅在缺键时生效。缺键会沿用原 mask，显式返回 None 则清空原值。
+            # 例如生成后序列变长，若仍沿用旧段长，解包时新增尾部只会补零，不会自动成为训练标签。
             packed_loss_mask=output.get("packed_loss_mask", entry.packed_loss_mask),
             metadata=metadata,
         )

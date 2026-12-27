@@ -200,6 +200,10 @@ def compiled_lk_alpha_loss(
     # q=[0.6,0.4] 时 alpha=min(0.5,0.6)+min(0.2,0.4)=0.7；第三词的 q 为零。
     # 此处的 alpha 是分布重合质量，不是这批 token top-1 准确率，也不是实际接受长度。
     tp = tp_tilde * coverage.unsqueeze(-1)
+    # 为什么 min 能表示接受率？按 q 抽到词 v 后，验证时以 min(1,p[v]/q[v]) 的概率接受。
+    # 乘上抽到该词的概率 q[v]，就得到 min(q[v],p[v])。q[v]=0 的词抽不到，贡献也是 0。
+    # 例如全词表 p=[0.8,0.2]、q=[0.6,0.4]，抽到第一词必收，第二词只收一半。
+    # 两边首选词相同，correct=1，但平均接受概率只有 0.6×1+0.4×0.5=0.8。
     alpha = torch.min(tp, q).sum(-1)
     # clamp 防止 log(0)；低于阈值的区间经过 clamp 后不再提供 alpha 方向的梯度。
     # alpha 是逐 token 的 [N]，先取 -log 再求和；不等同于对平均 alpha 取一次 -log。
@@ -266,6 +270,8 @@ def compiled_lk_lambda_loss(
     kl = F.kl_div(log_q, tp_tilde, reduction="none").sum(-1)
     # 裁剪路径这里仅计算子词表上的绝对差；完整词表 TV 还含子词表外固定质量的一半。
     # 这部分对 draft 参数是常数，当前实现不加它，因此不能把该 tv 标量直接当完整分布 TV。
+    # 沿用裁剪例，tp=[0.5,0.2]、q=[0.6,0.4]，这里算出 (0.1+0.2)/2=0.15。
+    # 把被删词的差 |0.3-0| 也计入，完整 TV 才是 0.3，等于 1-alpha。
     tv = 0.5 * (tp - q).abs().sum(-1)
     token_loss = lam * kl + (1.0 - lam) * tv
 

@@ -47,6 +47,9 @@ def _candidates(seq_len: int, loss_mask: torch.Tensor, block_size: int, device: 
 
     # 只检查 a 和 a+1 都监督，不保证后面整块都监督。例 mask=[0,1,1,0,1,1,1,0]，
     # S=8,K=3 时候选为 a=1,4,5；a=1 后面会遇到断点，后续深度仍需模型自己的目标 mask。
+    # 共享条件只规定哪一行能开块，具体预测哪个词要看调用方。取 a=2、K=3，
+    # DFlash 的首槽放已知 x2，另两槽学 x3、x4。DSpark 从首槽开始学 x3、x4、x5。
+    # 锚点 EAGLE3 传入的是对齐教师分布的有效行掩码，首轮直接取目标表第 2 行。
     valid = (loss_mask[:, :num_candidates] > 0.5) & (loss_mask[:, 1 : num_candidates + 1] > 0.5)
     indices = torch.arange(num_candidates, device=device).unsqueeze(0).expand(bsz, -1)
     return num_candidates, valid, valid.sum(dim=1), torch.where(valid, indices, seq_len + 1)

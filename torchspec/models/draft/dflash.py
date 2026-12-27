@@ -294,6 +294,9 @@ class DFlashAttention(nn.Module):
         q = (q * cos_q) + (_rotate_half(q) * sin_q)
 
         # Apply RoPE to K (using full concatenated positions)
+        # 接上例，KV 第 3 列与第 9 列都查位置 3。前者来自教师，后者来自第一块的 MASK。
+        # 第一块有效且无滑窗时，q=1 可以读第 9 列，却不能读第 3 列（3 已越过锚点 2）。
+        # 两列旋转角相同，内容和可见性仍然不同，这就是还需传入 block_mask 的原因。
         cos_k = cos.squeeze(1).squeeze(0)[full_position_ids].unsqueeze(1)
         sin_k = sin.squeeze(1).squeeze(0)[full_position_ids].unsqueeze(1)
         k = (k * cos_k) + (_rotate_half(k) * sin_k)

@@ -550,6 +550,9 @@ def process_token_dict_to_mappings(
             f"{len(token_dict) - draft_vocab_size} tokens will be dropped from the vocab mapping."
         )
     total_frequency = sum(token_dict.values())
+    # 这里按语料里实际出现的标签次数排名。例如 10 次监督中有 8 次落入选中词表，
+    # 统计覆盖率是 80%。即便如此，教师在某一位置可能只给这些词 30% 的概率。
+    # 后者由 compute_target_p_padded 逐行计算，用于恢复接受概率，不能拿全局 80% 代替。
     top_N = token_dict.most_common(draft_vocab_size)
     top_N_frequency_sum = sum(freq for key, freq in top_N)
 
@@ -569,6 +572,10 @@ def process_token_dict_to_mappings(
     # 如果拿 d2t[j] 直接当 tokenizer ID，除第零列外都会产生错映射；配套使用方必须遵守编码。
     d2t = used_arr - torch.arange(len(used_arr))
     t2d = torch.zeros(target_vocab_size, dtype=torch.bool)
+    # 沿用入选 ID [2,5,9]。假设词频排名为 [9,2,5]，布尔索引 teacher_head[t2d]
+    # 仍然按原矩阵行序取出 W[2]、W[5]、W[9]，这就是上面必须排序的原因。
+    # 若不排序，草稿第 0 列对齐到教师词 2，解码却会按频率表把同一列读成词 9。
+    # t2d[5] 只能回答“词 5 在不在”，对应草稿列号 1 要由选中行的次序确定。
     t2d[used_arr] = True
 
     return d2t, t2d

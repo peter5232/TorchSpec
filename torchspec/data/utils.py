@@ -313,6 +313,9 @@ def resolve_loss_mask(
             return None
         if input_ids.dim() == 2:
             input_ids = input_ids.squeeze(0)
+        # 样本级 False 也有意义。例如全局只训练最后一轮，但本条明确允许所有轮，
+        # 用 per_sample or last_turn_loss_only 就会把 False 丢掉。这里只在 None 时才取全局值。
+        # 若到这里仍是字符串 "auto"，下方按非 bool 处理，不会因非空字符串而强制只选最后一轮。
         per_sample = data.get("last_turn_loss_only")
         last_turn_only = per_sample if per_sample is not None else last_turn_loss_only
         if not isinstance(last_turn_only, bool):
@@ -329,6 +332,9 @@ def resolve_loss_mask(
         data["loss_mask"] = mask
         return mask
 
+    # 注意这里没有 data["loss_mask"] = ...。返回的 [1] 只占一个元素，不能表示长度 S 的完整监督。
+    # 若上游也没写入 mask，且调用者未触发置零分支，collator._get_loss_mask 仍可能因缺字段报错。
+    # 排查这类错误要同时看返回值和 data 中实际保存的字段。
     return torch.ones(1)
 
 

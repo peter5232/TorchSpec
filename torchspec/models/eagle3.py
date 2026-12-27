@@ -205,6 +205,8 @@ class Eagle3Model(nn.Module):
 
         # 预计算路径已经有 [B,T+depth,Vdraft] 分布，只切当前偏移并展平；不要重新 softmax 破坏 coverage 语义。
         if isinstance(target, PrecomputedTarget):
+            # 例如 T=4、idx=1，切片取每条序列的 [1,2,3,补零]。先切再展平能保留样本边界，
+            # 若先把未补零的 B*T 行拉平再整体挪一行，第一条样本的末槽会读到第二条样本的首行。
             target_p_step = target.target_p_padded[:, idx : idx + seq_length, :]
             tp_flat = target_p_step.reshape(-1, target_p_step.shape[-1])
             args = (hs_flat, tp_flat, valid_idx, norm_weight, lm_head_weight, lm_head_up, norm_eps)
@@ -500,6 +502,9 @@ class Eagle3Model(nn.Module):
                 # 例如当前 token 行 [a,b,c,d]，左移成 [b,c,d,0]，同一隐藏态槽下一轮改为更远一步预测。
                 # target 切片也前移 idx，mask 同步移动，因此尾部补零不会被当成有效监督。
                 input_ids = padding(input_ids, left=False)
+                # 第 d 轮槽 t 读初始 mask[t+d]，越过初始 mask 右端才保证为零。
+                # 训练器在进模型前已左移 token 和教师末层状态，却未同步左移 loss_mask。
+                # 所以初始末槽是否有效取决于传入的 mask，这里的移位不会消除已有的尾部监督。
                 mask = padding(mask, left=False)
         return plosses, vlosses, acces, acc_counts, alphas
 

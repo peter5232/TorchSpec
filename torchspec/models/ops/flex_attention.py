@@ -393,6 +393,8 @@ def build_eagle3_block_mask(
     # 对边界 PARTIAL 块执行精确 token 级判断：首轮因果，后续按 Q_LEN 余数匹配同槽。
     # BlockMask 持有此闭包供 attention 处理 PARTIAL 块；与解析生成的块列表必须描述同一 causal+suffix 关系。
     def mask_mod(b, h, q, kv):
+        # 回看 Q_LEN=8 的例子，q=5 在 PARTIAL 块 2、3、6、7 中分别保留 [4,5]、[]、[13]、[]。
+        # 同块的 q=7 却能读到 6、7 和 15。块表只确定哪些块值得算，块内还要逐行筛选。
         causal = (kv < Q_LEN) & (q >= kv)
         suffix = (kv >= Q_LEN) & ((kv - q) % Q_LEN == 0)
         return causal | suffix

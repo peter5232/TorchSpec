@@ -489,11 +489,18 @@ class SglEngine(SglDecodeEngineMixin, InferenceEngine, RayActor):
 
         # prefill 的 token 是完整已知训练文本，例如 [a,b,c,d] 只捕获这四个位置；
         # max_new_tokens=0 不表示省略 forward，表示此入口没有新增 completion 的训练监督。
+        # 以因果模型为例，给定 [a,b,c,d]，可以并行计算四行表示，因为每个输入 token 都已知。
+        # 因果掩码让 b 行只能看 a、b，故即使 c、d 也在同一次前向里，b 行仍可用于预测 c。
+        # 仓库的 SGLang v0.5.14 补丁在训练用 extend 分支保留所有行，跳过词表投影和采样，
+        # 给调度器一个占位 EOS。它不属于 origin_input_ids，也不会给训练特征多加一行。
         results = self._engine.generate(**engine_kwargs)
 
         # Extract mooncake keys and construct shapes based on actual sequence length
         outputs = []
         for i, result in enumerate(results):
+            # 看补丁的 _append_prefill_hidden_states：若两条完整请求长度为 3、2，且从偏移 0 开始，
+            # 拼在一起的五行先切 [0:3]、再切 [3:5]，末层特征也沿用相同偏移。这里的 i=1 对应
+            # 第二条请求的键，不能拿它当作隐藏张量的起始行。键由后端在 data_id 后追加随机串生成。
             store_keys = result["meta_info"].get("spec_training_mooncake_store_keys", [])
             # 缺键会少返回一项；InferenceManager 随后发现数量不等，整批标失败。
             # 若未来改写这里，不能只删除 B 的回包却让 [A,C] 与输入 [A,B,C] 按位置配对。

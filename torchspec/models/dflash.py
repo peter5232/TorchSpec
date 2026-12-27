@@ -501,6 +501,9 @@ class DFlashModel(nn.Module):
             l1_per_token = (draft_probs - target_probs).abs().sum(dim=-1)
             loss_per_token = loss_per_token + self.l1_loss_alpha * l1_per_token
 
+        # 若标签是 A，教师 p(A,B)=[0.6,0.4]，把草稿从 [0.6,0.4] 推到 [0.9,0.1]，
+        # CE 从 -log(0.6) 降到 -log(0.9)，L1 却从 0 升到 0.6。前者只看样本中出现的词，
+        # 后者还约束其余词的概率。下面逐位置日志只记录 CE，因此它和总损失的走势可能不同。
         loss_per_token_by_position = ce_per_token.view(bsz, n_blocks, self.block_size)
 
         # 优化权重从合法监督集合开始，再乘 decay 或 D-PACE；逐位置准确率不乘这些偏好权重。
@@ -519,6 +522,10 @@ class DFlashModel(nn.Module):
             if self.block_size > 1:
                 with torch.no_grad():
                     # hard CE=-log q(correct)，因此 exp(-CE) 正好是正确 token 的概率，用它估计连续预测成功的权重。
+                    # 此处取的是纯 CE，加入 L1 后仍用同一置信度。连乘前也未按 weight_mask 删槽。
+                    # 若三个预测槽的 mask 为 [1,0,1]，alpha=0，置信度 [0.8,0.5,0.5]，
+                    # 前缀积为 [0.8,0.4,0.2]，反向累加得 [1.4,0.6,0.2]，最终权重为 [1.4,0,0.2]。
+                    # 中间槽没有直接损失，但其置信度仍影响其他槽的权重。
                     target_confidences = torch.exp(-loss_per_token_by_position[..., 1:].float())
                     dpace_pred_weights = _dpace_position_weights(
                         target_confidences,

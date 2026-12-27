@@ -71,6 +71,10 @@ def compute_mtp_objective(
         return MTPObjective(loss=hidden_states.sum() * 0.0, num_targets=0)
     # 布尔索引将 [B,S-2,H] 收成 [N,H]，先筛行再过大词表 head，避免计算所有 [B,S,V]。
     # 倒数第二行虽有输入 token，却没有 x[t+2]；最后一行还会遇到移位卷回，两者都不监督。
+    # 再加一条同长样本，若 valid 为 [[1,0,1],[0,1,0]]，两次布尔索引都会按
+    # (样本0,行0)、(样本0,行2)、(样本1,行1) 的顺序取值，对应原标签列 2、4、3。
+    # 先按样本切掉两端再筛选很重要。若先把两条序列展平后整体错开两格，
+    # 样本 0 尾部就可能错误地拿到样本 1 开头的标签。
     logits = model.compute_logits(hidden_states[:, :-2][valid])
     if normalizer is None:
         loss = F.cross_entropy(logits.float(), targets)

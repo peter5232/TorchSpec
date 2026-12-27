@@ -305,6 +305,8 @@ class VllmEngine(InferenceEngine, RayActor):
             "distributed_executor_backend": "mp",
             "disable_custom_all_reduce": True,
             "speculative_config": {
+                # 这里借用 vLLM 的投机配置传递捕获层号。connector 从下面的 hf_config 读列表，
+                # 并不据 num_speculative_tokens 截取 token。比如输入长 128，捕获每层仍需 128 行。
                 "method": "extract_hidden_states",
                 "num_speculative_tokens": 1,
                 "draft_model_config": {
@@ -347,6 +349,9 @@ class VllmEngine(InferenceEngine, RayActor):
                 )
 
         # 完整训练样本需要每个 token 的辅助层，不能仅计算未命中缓存的后缀。
+        # 例如先算 [a,b,c]，再算 [a,b,d]。若第二次只算 d，普通注意力可复用 a、b 的 K/V，
+        # 但 K/V 是各层对输入做投影后的结果，不能直接当作训练需要的 a、b 两行残差流特征。
+        # 关闭跨请求的前缀复用后，单个请求内部仍然可以使用分页缓存。
         engine_kwargs["enable_prefix_caching"] = False
 
         # Prefill-only: no decode graphs needed and piecewise adds launch

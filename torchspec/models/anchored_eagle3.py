@@ -91,6 +91,9 @@ def anchored_bool_mask(
     context = (kv < ctx_len) & (kv <= anchor_positions.unsqueeze(-1))
     if window is not None:
         context &= kv > anchor_positions.unsqueeze(-1) - window
+    # 例 S=8、anchors=[5,2]、depth=2、window=2。槽 1 这轮的位置已到 4，
+    # 可读的上下文仍是 1、2，另可读链键 9、11。上下文键 3 和链键 9 虽同在位置 3，
+    # 前者用教师辅助特征，后者用上一轮预测特征。若让上下文上界随 depth 右移，就会引入未来教师信息。
     chain = (kv >= ctx_len) & (((kv - ctx_len) % num_anchors) == slot)
     return ((context | chain) & keep_mask.unsqueeze(-1)).unsqueeze(1)
 
@@ -271,6 +274,9 @@ class AnchoredEagle3Model(Eagle3Model):
         plosses, vlosses, acces, acc_counts, alphas = [], [], [], [], []
         # 采样器选定锚点后，整条链一直使用同一个槽；位置随 depth 前进，链身份不变。
         for depth in range(self.length):
+            # 锚点是 Eagle3Trainer 左移后的行号。原序列 x0…x7，取 a=2 时，
+            # depth=0 融合 f2 和 x3，拟合教师 h3 对 x4 的分布。depth=1 融合反馈状态和 x4，
+            # 拟合 h4 对 x5 的分布。采样器检查的 a、a+1 是这两轮的 mask 行号。
             positions = (anchors + depth).clamp(max=seq_len - 1)
             fused, residual = fuse_layer_input(layer, _gather(embeddings, positions), current)
 

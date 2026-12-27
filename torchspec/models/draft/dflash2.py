@@ -431,6 +431,8 @@ class DFlashGroupedConv(nn.Module):
         output = torch.zeros_like(blocks)
         for offset in range(self.kernel_size):
             # 最外层已合并 B 与块号，padding 发生在各块自己的槽维，最后一槽不会卷入下一个块。
+            # 只看一个通道，两块为 [1,2,3] 和 [4,5,6]。offset=1 时读到 [0,1,2] 和 [0,4,5]。
+            # 若各槽当前项系数为 1、前项系数为 2，第二块首项就是 4+2×0=4，不受上一块末项 3 影响。
             values = blocks if offset == 0 else F.pad(blocks[:, :-offset], (0, 0, 0, 0, offset, 0))
             # 对槽 t：y[t,g,c]=sum_o coeff[t,o,g,c]*x[t-o,g,c]；越过本块左边界的 x 视作零。
             # 系数来自目的槽 t，不是来源槽 t-o；这区别于把每个输入先乘动态系数再做固定卷积。
@@ -515,6 +517,9 @@ class CandidateSelector(nn.Module):
         # 同一候选 token 因前驱或 hidden 不同可获不同修正；这是候选分数，不是已归一化概率。
         successor = self.successor_codebook[candidate_ids]
         # 只对 K 个候选做秩 R 内积，成本随 K*R 而非 V² 增长；unary logits 仍参与梯度。
+        # 接上例，若前驱码 [2,1] 乘 hidden=[1,-1] 得 [2,-1]，候选 [3,2,9] 的码为
+        # [[3,0],[0,1],[0,0]]，则修正量为 [6,-1,0]，总分从 [1,6,5] 变为 [7,5,5]。
+        # 最高分槽从 1 变为 0，查 candidate_ids 才知道对应的词从 2 变为 3。
         scores = unary_logits + torch.einsum("...r,...kr->...k", predecessor, successor)
         # 返回的是原候选槽对应的分数与 ID，没有按新 scores 排序，也没执行 argmax 解码。
         # wrapper 用 candidate_ids 找正确词所在槽，再对 K 维做 CE；它使用真实前驱而非采样前驱。

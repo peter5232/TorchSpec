@@ -63,7 +63,7 @@ class HostBuffer:
         # 按层切出的 [S,H] 常跨过同 token 的其他层，stride 可能是 [L*H,1]。
         # 先 contiguous 才能按逻辑顺序发送；view(uint8) 重解释位模式，不把浮点数转换成整数值。
         # EagleMooncakeStore._stage_tensors_into_buffer 依次传入累计 offset；返回值供下一字段递增，
-        # 不会为 dtype 自动插入对齐空隙，读写双方须采用同一字段次序和字节偏移。
+        # 不会为 dtype 自动插入对齐空隙，提交时每个键都要配上自己那一段的地址和长度。
         tensor = tensor.contiguous()
         nbytes = tensor.numel() * tensor.element_size()
 

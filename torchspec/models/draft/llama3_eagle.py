@@ -289,6 +289,8 @@ def repeat_kv(hidden_states: torch.Tensor, n_rep: int) -> torch.Tensor:
 # 标准与多模态 RoPE helper 共用；输出只是旋转方向分量，真正的角度由调用者的 cos/sin 控制。
 def rotate_half(x):
     """Rotates half the hidden dims of the input."""
+    # 例如 x=[1,2,3,4]，配对为 (1,3)、(2,4)，这里返回 [-3,-4,1,2]。
+    # 若第一对的角度为 π/2，第二对为 0，代入下方 cos/sin 公式得到 [-3,2,1,4]。
     x1 = x[..., : x.shape[-1] // 2]
     x2 = x[..., x.shape[-1] // 2 :]
     return torch.cat((-x2, x1), dim=-1)
@@ -303,6 +305,9 @@ def apply_rotary_pos_emb(q, k, cos, sin, position_ids, unsqueeze_dim=1):
     sin = sin.squeeze(1).squeeze(0)  # [seq_len, dim]
     cos = cos[position_ids].unsqueeze(unsqueeze_dim)  # [bs, 1, seq_len, dim]
     sin = sin[position_ids].unsqueeze(unsqueeze_dim)  # [bs, 1, seq_len, dim]
+    # 对任一对通道，位置 m、n 分别旋转 mω、nω。若两向量原本都是 [1,0]，
+    # 旋转后点积为 cos(mω)cos(nω)+sin(mω)sin(nω)=cos((m-n)ω)。
+    # 两个位置一起平移不改变这项打分，单独将查询往后移一轮则改变它与旧键的相对距离。
     q_embed = (q * cos) + (rotate_half(q) * sin)
     k_embed = (k * cos) + (rotate_half(k) * sin)
     return q_embed, k_embed
@@ -342,6 +347,8 @@ def apply_multimodal_rotary_pos_emb(q, k, cos, sin, mrope_section, unsqueeze_dim
     Returns:
         `tuple(torch.Tensor)` comprising of the query and key tensors rotated using the Rotary Position Embedding.
     """
+    # 列表 [1,1,2] 乘 2 得到 [1,1,2,1,1,2]。8 个通道依次取 时、高、宽、宽、时、高、宽、宽。
+    # 这样 rotate_half 配对的通道 0 和 4 都查时间坐标，2 和 6 都查宽度坐标。
     mrope_section = mrope_section * 2
     cos = torch.cat(
         [m[i % 3] for i, m in enumerate(cos.split(mrope_section, dim=-1))], dim=-1
@@ -1491,6 +1498,8 @@ class LlamaAttention(nn.Module):
                 cache_keys = torch.cat([cache_keys, key_states.unsqueeze(2)], dim=2)
                 cache_values = torch.cat([cache_values, value_states.unsqueeze(2)], dim=2)
 
+            # 刚追加第 3 轮时，lck 从位置偏移 2 变成缓存轮数 3。下面 range(1,3) 含当前轮 2，
+            # 所以每个槽也能读自己刚算出的 V，类似普通因果注意力保留主对角线。
             lck = cache_keys.shape[2]
             # 设 S=4、当前深度为2：query 槽1可看 k0 的位置0..1，以及 k1[1]、k2[1]。
             # 它不能看 k1[0] 或 k2[0]，这些属于其他训练起点的预测链。
@@ -1602,6 +1611,9 @@ class LlamaFlexAttention(LlamaAttention):
             )
 
         # Concatenate along sequence dimension: [bsz, num_kv_heads, total_seq_len, head_dim]
+        # 若 position_ids=[0,1,2,3]，三轮 K 的位置依次为 [0,1,2,3]、[1,2,3,4]、[2,3,4,5]。
+        # 第三轮 q=1 的位置为 3。缓存列 3、6、9 也都在位置 3，但它只能读其中的 9。
+        # 列 3 是首轮未来槽，列 6 属于从槽 2 出发的另一条链。只比较位置大小会放行二者。
         # 追加整个 S 长度的新轮；这些键仍保留梯度链，后续 loss 可以回传到更早深度的预测特征。
         if cache_keys is not None:
             key_cache = torch.cat([cache_keys, key_states], dim=2)
@@ -2158,6 +2170,8 @@ class _FlashCachedMergeFunc(torch.autograd.Function):
             dq += (d_lse_i.unsqueeze(-1) * scale * ki).reshape_as(q)
             # 一个 KV 头被多个 query heads 共享，对组维求和把所有头对同一参数的贡献合并。
             dcache_k[:, i] += (d_lse_i.unsqueeze(-1) * scale * q_expanded).sum(dim=3)
+            # 例如两个 Q 头共用一个 V，链键权重分别为 0.2、0.5，该通道上游梯度为 3、4。
+            # 共享 V 的梯度为 0.2×3+0.5×4=2.6；前向广播了几份，反向就汇总几份贡献。
             dcache_v[:, i] += d_out_i.sum(dim=3)
 
         # 返回的是整个 cache 张量的梯度：torch.cat 的 autograd 再把它分回各历史轮，

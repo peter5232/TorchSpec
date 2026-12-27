@@ -488,6 +488,8 @@ def _prepare_vllm_engines(
                 )
 
     # 返回值保留所有节点的初始化引用；只等待 head 不足以证明 follower 已进入通信组。
+    # 先把所有 init.remote 都发出去，再由调用方统一等待。若在循环内立即等待 head 的初始化结果，
+    # head 可能在分布式初始化中等 follower 加入，而提交线程还没机会发出 follower 的 init。
     init_handles = []
     for i, engine in enumerate(engines):
         replica_idx = i // nnodes if nnodes > 1 else i

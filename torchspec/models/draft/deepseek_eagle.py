@@ -85,6 +85,8 @@ def _apply_rotary_pos_emb_interleaved(q, k, cos, sin, position_ids, unsqueeze_di
     cos = cos[position_ids].unsqueeze(unsqueeze_dim)
     sin = sin[position_ids].unsqueeze(unsqueeze_dim)
     half = cos.shape[-1] // 2
+    # 例：角度表 [a,b,a,b] 对应的余弦在此重排为 [cos(a),cos(a),cos(b),cos(b)]。
+    # x=[1,2,3,4] 时旋转方向为 [-2,1,-4,3]。若保留原表，第一对的两项会用到不同角度。
     cos = cos[..., :half].repeat_interleave(2, dim=-1)
     sin = sin[..., :half].repeat_interleave(2, dim=-1)
     q_embed = (q * cos) + (_rotate_half_interleaved(q) * sin)
@@ -210,6 +212,9 @@ class DeepSeekMLAAttention(nn.Module):
         )
 
         # KV up projection
+        # 只看一个 token，设 2 头、压缩宽度 3、位置宽度 2、内容键宽度 2、值宽度 1。
+        # 上面 5 个数拆成 3+2，前 3 个投影到 6 个数，先按头排成 [[a,b,c],[d,e,f]]，
+        # 再按末维切出内容键 [[a,b],[d,e]] 和值 [[c],[f]]。直接把前 4 个数当键会混入 c。
         kv = self.kv_b_proj(self.kv_a_layernorm(kv_compressed))
         kv = kv.view(bsz, q_len, self.num_heads, self.qk_nope_head_dim + self.v_head_dim)
         k_nope, value = torch.split(kv, [self.qk_nope_head_dim, self.v_head_dim], dim=-1)
@@ -256,6 +261,8 @@ class DeepSeekMLAAttention(nn.Module):
         k_rope = k_rope.expand(-1, self.num_heads, -1, -1)
 
         query_states = torch.cat([q_nope, q_rope], dim=-1)
+        # 接上例，若旋转后共享位置键为 [u,v]，最终两头 K 分别为 [a,b,u,v]、[d,e,u,v]。
+        # 第一头打分前的点积为 q0*a+q1*b+q2*u+q3*v，注意力加权时取的值仍只有 c。
         key_states = torch.cat([k_nope, k_rope], dim=-1)
 
         return query_states, key_states
@@ -387,6 +394,8 @@ class DeepSeekMLAFlexAttention(DeepSeekMLAAttention):
 
         # Concatenate along seq dimension
         if cache_keys is not None:
+            # 沿用两头的例子，每轮 4 槽，追加第 3 轮后 K=[B,2,12,4]、V=[B,2,12,1]。
+            # 这里缓存的是已展开、已旋转的键和对应值，下一轮无需再对旧槽做投影和 RoPE。
             key_cache = torch.cat([cache_keys, key_states], dim=2)
             value_cache = torch.cat([cache_values, value_states], dim=2)
         else:

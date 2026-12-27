@@ -118,6 +118,8 @@ class EagleMooncakeStore(MooncakeHiddenStateStore):
             # 主机路径借用下一块预注册内存；取到缓冲并不表示它空闲，下一步必须查旧 Future。
             buf = self._host_buffer_pool.get_buffer()
             self._async_put_manager.check_last_error()
+            # 轮转选择不检查哪块最快空闲。即使 B 的 put 已结束，轮到 A 时若 A 仍在发送，
+            # 这里仍会阻塞提交线程。下方 put 文档里“所有缓冲都在途才阻塞”只是理想情况。
             self._async_put_manager.wait_for_buffer(buf.ptr)
 
             # Offline replay tensors are already on the host, so CUDA event and
@@ -173,7 +175,7 @@ class EagleMooncakeStore(MooncakeHiddenStateStore):
         max_seq_length: Optional[int],
     ) -> Dict[str, Any]:
         # SGLang 后端按环境中 SP/ring 参数选择此协议；同一个 key_uspN 里的 token 与 hidden
-        # 必须用同一次 split_usp_batch 结果，不能分别按原始 S 均分，TTT 重叠行会使分片长度不同。
+        # 必须用同一次 split_usp_batch 结果，不能分别按原始 S 均分，每片还要保留 TTT 尾部并补齐到等长。
         self._ensure_initialized()
         logger.debug("put_usp_shards: starting for key=%s, sp_size=%s", key, sp_size)
 
@@ -230,6 +232,10 @@ class EagleMooncakeStore(MooncakeHiddenStateStore):
             )
 
             # rank 写进键空间，把同一逻辑样本的不同序列切片区分开；字段后缀仍沿用 Eagle 协议。
+            # 例如单条长度 7、SP=2、ttt_length=1、未截断，主块长 ceil(7/2)=4。
+            # _usp0_ids 存位置 [0,1,2,3,4]，_usp1_ids 存 [4,5,6,补零,补零]。两份形状均为 [1,5]。
+            # 训练端 _local_usp_shapes 用相同参数反推读取大小，_local_usp_loss_and_position
+            # 根据真实监督范围重建 mask，因此上面的全一 dummy_loss_mask 不会覆盖用户的监督选择。
             shard_key = f"{key}_usp{sp_rank}"
             keys = [f"{shard_key}_hs", f"{shard_key}_ids"]
             tensors = [shard_hidden_states, shard_input_ids]
@@ -533,6 +539,9 @@ class EagleMooncakeStore(MooncakeHiddenStateStore):
         # 把每字段排到同一连续字节区；shape 决定元素数，dtype 决定每元素字节数。
         for _, shape, dtype in tensor_specs:
             size = self._compute_tensor_size(shape, dtype)
+            # 例如按 _hs、_ids、_lhs 接收 [3,8] BF16、[3] int64、[3,4] BF16，
+            # 字节数是 48、24、24，起点依次为 0、48、72。发端即使分三次写入，收端仍可
+            # 自行决定这些偏移，因为远端按键取对象，双方不共享同一个进程的指针。
             buffer_ptrs.append(self._gpu_receive_buffer.ptr + offset)
             sizes.append(size)
             offsets.append(offset)

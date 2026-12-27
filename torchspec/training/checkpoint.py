@@ -234,9 +234,16 @@ def _upgrade_to_eagle4(tensors: dict, expected: dict) -> dict:
         # 将 Q/K/V 按输出行堆叠，分解为 UΣVh；Vh 前 rank 行作为共享输入投影，
         # UΣ 前 rank 列按原 Q/K/V 输出行数拆回三个投影。
         # 若保留 rank 小于矩阵真实秩，这就是低秩近似，warm start 后仍需训练适应。
+        # 用 H=4、两个 Q 头共享一组 KV 举例。旧输入宽 8，Q/K/V 的输出宽分别为 4、2、2，
+        # 按行拼成 W[8,8]。只保留 4 个方向，得到 A=(UΣ)[:, :4] 和 B=Vh[:4]。
+        # PyTorch Linear 的权重按 [out,in] 保存，所以 x @ W.T ≈ (x @ B.T) @ A.T。
+        # 先用 B 将每个 token 从 8 维压到 4 维，再把 A 按 [4,2,2] 拆行就能分别生成 Q/K/V。
+        # 三个投影必须共享同一组输入方向，这也是先堆叠再分解的原因。该等式只解释线性权重初始化。
         u, s, vh = torch.linalg.svd(torch.cat([tensors[k] for k in qkv]).float(), False)
         rank = expected[eh_proj].shape[0]
         tensors[eh_proj] = vh[:rank]
+        # s[:rank] 是一维向量，广播对齐 U 的最后一维，即每列按对应奇异值缩放。
+        # split(sizes) 默认沿 dim=0 切输出通道，保留共享的输入宽度，兼容 Q 与 KV 头数不同。
         tensors.update(zip(qkv, (u[:, :rank] * s[:rank]).split(sizes)))
         tensors["midlayer.pre_attention_layernorm.weight"] = torch.ones(rank)
 

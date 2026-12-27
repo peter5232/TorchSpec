@@ -329,6 +329,9 @@ class HFRunner:
 
             # 例 S=5、H=16、捕获3层：aux=[1,5,48]，last=[1,5,16]，token=[1,5]。
             # 全一 attention_mask 只是没有 padding；实际因果性由目标模型实现，不是这里改成双向。
+            # 这里的 generate_eagle3_data 只跑一次教师 forward。use_cache=False 省去为下一步
+            # 保留 K/V，注意力在这一次计算中仍然使用 K/V。output_hidden_states=False 也不妨碍
+            # forward hook 读取选定 block 的输出，例如索引 1 就挂到 layers[1]，即第二个 block。
             output = self.target_model.generate_eagle3_data(
                 input_ids=ids,
                 attention_mask=attention_mask,

@@ -265,6 +265,10 @@ class MooncakeDataset(IterableDataset):
 
             # 末层 teacher 特征用于构造监督，不应混进多辅助层输入中。
             # role 区分这两类张量；若 manifest 缺末层或所有辅助层，下面会直接拒绝样本。
+            # 例子用三个片段说明 role 的作用。假设 token B 在两个辅助层上的向量是 [1,2]、[3,4]，
+            # 末层是 [5,6]。返回后 B 这一行的 hidden_states 应为 [1,2,3,4]，last_hidden_states
+            # 单独为 [5,6]。按 dim=0 拼接会把层数错算成序列长度，按 stack 则会多出一个层轴。
+            # DFlashTrainer._split_hidden_states 后续沿末维拆回两片，故层序也属于训练输入的含义。
             if entry["role"] == "last_hidden_states":
                 last_hidden_states = layer_hidden
             else:
@@ -272,6 +276,8 @@ class MooncakeDataset(IterableDataset):
 
             fragment_keys.append(key)
 
+        # 这条检查只要求至少一份辅助特征和一份末层特征。若两条记录都标成末层，
+        # 循环中的后一次赋值会覆盖前一次。即使所有 input_ids 相同，也无法靠 token 比较发现缺层或重复层。
         if not hidden_states or last_hidden_states is None or input_ids is None:
             raise RuntimeError(f"Invalid vLLM PP layer manifest for {sample.mooncake_key}")
 
@@ -348,6 +354,9 @@ class MooncakeDataset(IterableDataset):
             and isinstance(mask, torch.Tensor)
             and mask.sum() < self._min_loss_tokens
         )
+        # 例如两卡每卡这轮只取一条，卡 0 的有效标签数为 0、卡 1 为 8。卡 0 若直接跳过，
+        # 卡 1 在同步参数或梯度时就缺一个参与者。保留样本并置零监督让两边进入同次计算。
+        # 输入仍会前向，零 mask 也不表示整次 optimizer.step 被取消。
         if not neutralize:
             return neutralized_count
 
@@ -410,6 +419,8 @@ class MooncakeDataset(IterableDataset):
                 data, item.mooncake_key, neutralized_count
             )
 
+            # 沿当前 EAGLE3 路径核对下面的旧说明。collator 只补齐并拼接已有字段，
+            # 从 last_hidden_states 构造教师目标的地方是 Eagle3Trainer._forward。
             # Note: target is computed in the collator from last_hidden_states for sglang mode
 
             # Add batch dimension if missing (sglang stores without batch dim)

@@ -102,6 +102,8 @@ class MegatronMTPModel(nn.Module):
             )
         # transpose 只换轴、不移动 token：真正的一位移位由 Megatron 原生 MTP 完成。
         # 未传 padding/分段 mask，也没有 KV cache 输入；这是完整训练序列接口，不是逐 token 推理循环。
+        # 沿用五词例，输出行 0、1、2 分别预测 c、d、e。行 3 能读到真实的 e，却缺少 e 后的标签，
+        # 行 4 连下一词输入都已越界。故硬标签训练用输出 [:,:-2] 配 token 和 mask 的 [:,2:]。
         hidden_states, _, _, _ = self.mtp_layer(
             input_ids=input_ids,
             position_ids=position_ids,

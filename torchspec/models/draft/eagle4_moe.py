@@ -162,6 +162,8 @@ class Eagle4MoE(nn.Module):
         # 当前没有显式校验这些条件；不要把被掩码的 -inf 当作不足 top_k 时的自动降级策略。
         if self.n_group > 1:
             groups = biased.unflatten(-1, (self.n_group, -1))
+            # 例如两组校正后分数为 [.95,.10,.05]、[.70,.65,.01]，组分分别为 1.05、1.35。
+            # 只留一组时，单项最高的专家 0 也会被排除。若 top_k=2，最终选全局编号 3、4。
             best = groups.topk(2, dim=-1).values.sum(-1).topk(self.topk_group, dim=-1).indices
             dropped = torch.ones_like(groups[..., 0], dtype=torch.bool).scatter_(1, best, False)
             biased = groups.masked_fill(dropped[..., None], float("-inf")).flatten(1)
@@ -197,6 +199,8 @@ class Eagle4MoE(nn.Module):
         offs = counts.cumsum(0).int()
         h = self.fc1_latent_proj(x) if self.latent else x
         up, down = (self.experts[name] for name in self.expert_names)
+        # 接上例，排序后第 2、3 行分别是 h[0]、h[1]，都乘专家 2 的 up 矩阵。
+        # 若有第四个专家且无人选它，offs=[1,2,4,4]，最后一段 [4,4) 为空，不用补假 token。
         inner = F.grouped_mm(h[tokens], up.transpose(1, 2), offs=offs)
         if self.latent:
             inner = self.act_fn(inner)
@@ -206,6 +210,8 @@ class Eagle4MoE(nn.Module):
         out = F.grouped_mm(inner, down.transpose(1, 2), offs=offs)
 
         # Weight each expert output and sum it back onto its token.
+        # 沿用 order=[1,2,0,3]，若原权重为 [[.7,.3],[.4,.6]]，排序后为 [.3,.4,.7,.6]。
+        # 某通道专家输出若依次为 [10,20,30,40]，按 tokens 回填得到 [3+21,8+24]=[24,32]。
         out = out * weights.flatten()[order, None].to(out.dtype)
         # 同一 token 可能路由到多个专家，必须加和而非 index_copy 覆盖；路由权重已在上一步乘入。
         out = h.new_zeros(h.shape).index_add_(0, tokens, out)

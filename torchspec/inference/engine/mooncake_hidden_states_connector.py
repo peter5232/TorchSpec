@@ -89,6 +89,8 @@ def _extract_from_kv_cache(
     # 只在 staging 回退的 _pending_save_tensors 使用；传入 slot_mapping 已按请求逻辑位置
     # 展开，因此这里不再做排序，物理页号大小与训练序列先后无关。
     block_size = kv_cache.shape[2]
+    # 例页长 4，逻辑页表 [5,2] 中第 5 个 token（下标 4）的 slot 是 8。
+    # 它取 cache[2,:,0,:]，紧跟在 cache[5,:,3,:] 之后。换页时物理地址可以往回跳。
     return kv_cache[
         slot_mapping // block_size,
         :,
@@ -167,6 +169,9 @@ def _cache_layer_fragments(
         tokens_in_block = min(block_size, remaining)
         # 块号决定物理页起点，layer_position 选择页内捕获层；乘 element_size 后才从元素偏移变成字节地址。
         element_offset = block_id * kv_cache.stride(0) + layer_position * kv_cache.stride(1)
+        # 若缓存连续且 L=3、P=4、H=8，则 stride=(96,32,8,1)。取第 2 号页的
+        # 第 1 号捕获槽要跳过 2×96+32=224 个元素，即 BF16 的 448 字节。
+        # data_ptr() 已指向这个视图的首元素，即便它是大分配中的切片也无需再加 storage_offset。
         ptrs.append(base_ptr + element_offset * element_size)
         sizes.append(tokens_in_block * hidden_size * element_size)
         remaining -= tokens_in_block
@@ -671,6 +676,8 @@ class MooncakeHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
                 hidden_ptrs.append(ptrs)
                 hidden_sizes.append(sizes)
                 id_keys.append(f"{layer_key}_ids")
+                # 同一请求的多层在这里重复引用一份 ID 张量，发布后每层却各有独立的 _ids 键。
+                # 训练端 _load_vllm_pp_layers 会逐层用 torch.equal 核对 ID，防止把不同序列拼到一起。
                 id_tensors.append(input_ids)
 
         if hidden_keys:
@@ -828,6 +835,9 @@ class MooncakeHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
             # token-major packed object for TP-only engines. The metadata key is
             # retained for compatibility with existing readers.
             # 每个捕获层独立列出物理键和角色；最终槽从辅助层集合分离，供消费者重建 last_hidden_states。
+            # 例如捕获 [2,4,8]、模型共 8 层。读者对 layer8 仍请求 _hs 和 _ids，
+            # 读完才按 role 把这份 _hs 放进 last_hidden_states，并不去找 layer8_lhs。
+            # 对同一位置 t，辅助输入是 cat([h2[t],h4[t]])，拼接顺序由清单决定，与哪层先写完无关。
             self._req_metadata[new_req.req_id]["pp_layer_manifest"] = [
                 {
                     "layer_id": layer_id,
