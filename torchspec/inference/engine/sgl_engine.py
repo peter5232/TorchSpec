@@ -282,6 +282,10 @@ class SglEngine(SglDecodeEngineMixin, InferenceEngine, RayActor):
                 "model_path": self.args.target_model_path,
                 "disable_radix_cache": True,
                 "enable_return_hidden_states": True,
+                # 特征回流｜Qwen3 的 set_eagle3_layers_to_capture 把 [2,4,6] 映射到 [3,5,7]。
+                # 它沿用 Qwen2Model.forward，在执行第 i 个块之前采 hidden_states + residual，
+                # 所以 i=3 正好拿到块 2 的输出。三个 [127,4096] 沿通道拼成 [127,12288]。
+                # 最终 norm 后的 [127,4096] 是另一路。开启辅助层和允许返回特征并不负责筛选有效行。
                 "enable_aux_hidden_states": True,
                 "aux_hidden_state_layer_ids": self.aux_hidden_state_layer_ids,
                 "enable_spec_training_mooncake": True,

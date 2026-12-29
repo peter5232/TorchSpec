@@ -308,6 +308,13 @@ class EagleMooncakeStore(MooncakeHiddenStateStore):
         if target is not None and target.dtype != HIDDEN_STATES_STORAGE_DTYPE:
             target = target.to(HIDDEN_STATES_STORAGE_DTYPE)
 
+        # 特征回流｜local_000000 的非 USP 路径。SGLang 补丁的 _send_hidden_states_to_mooncake
+        # 经 _put_spec_training_mooncake 调用此处的 put，传入原提示 ID 和 prefill 切片。
+        # 若只写 P=127 行，调用方忽略下方返回的 shapes，decode 适配器可按 P+C−1 另报 135 行。
+        # 下列字节数依次为写入量、读端期望量和差额，K 代表回包中的 store_keys[0]。
+        # K_hs  每行 12288×2 字节，3121152 → 3317760，缺 196608。
+        # K_ids 每行 1×8 字节，1016 → 1080，缺 64。
+        # K_lhs 若保存末层，每行 4096×2 字节，1040384 → 1105920，缺 65536。此例不写 K_tgt。
         # 必需字段先建立键/张量配对；可选 target 与最后隐状态只有非 None 才真实写入。
         keys = [f"{key}_hs", f"{key}_ids"]
         tensors = [hidden_states, input_ids]
@@ -346,6 +353,9 @@ class EagleMooncakeStore(MooncakeHiddenStateStore):
         return {"shapes": shapes, "dtypes": dtypes}
 
     # 等待所有异步 put 并前后检查缓存异常；因此失败不会在 drain 的日志中被悄悄吞掉。
+    # 特征回流｜SGLang 的 output_streamer 在发出键列表之前调用。即使 K 的 prefill 写入
+    # 全部完成，req.hidden_states 里另存的 5+3 行也不会随 flush 自动加入这些对象。
+    # 要判断是否完整，先追踪有无提交生成段的 put，再核对每个键的实际字节数。
     def flush(self) -> None:
         """Block until all in-flight async puts have completed.
 
@@ -483,6 +493,9 @@ class EagleMooncakeStore(MooncakeHiddenStateStore):
         # previously existed only in the host-buffer fallback.
         # 贯穿样本｜MooncakeDataset._load_from_mooncake 交来 K 和形状表，重建相同的三个键。
         # 监督串 "28,96" 留在 TrainSample 中，无须等第四个 mask 键。下面走主机读取分支。
+        # 特征回流｜两轮验证分别保留 5、3 行，C=9 时 MooncakeDataset._load_from_mooncake
+        # 按 127+5+3=135 行调用 get。若声明了 K_lhs 却没写，正超时到期会抛 TimeoutError。
+        # 若键齐全但都只有 127 行，此处仍放行。监督串 "127,8" 无法补齐位置 127–134。
         self.wait_for_keys(keys)
 
         # 两条字节传输路径共享同一 keys/specs；GPU Direct 失败可以回退，不改变逻辑张量语义。
@@ -564,6 +577,8 @@ class EagleMooncakeStore(MooncakeHiddenStateStore):
                 if r < 0:
                     logger.warning("batch_get_into failed for %s with error code: %s", k, r)
                     return None
+                # 特征回流｜若 K_hs 返回正数 3121152，此处只告警。返回 0 也无法核实实际长度。
+                # 若未触发回退，下面仍按 135 行建立视图，未写入的 8 行可能含接收区旧数据。
                 if r != 0 and r != sizes[i]:
                     logger.warning(
                         "batch_get_into for %s: unexpected return %s (expected 0 or %s)",
@@ -667,6 +682,8 @@ class EagleMooncakeStore(MooncakeHiddenStateStore):
 
             buf_size = buf.size()
             # 长度不一致常见于捕获 token 数或精度协议错配；拒绝 reshape 错误字节比生成静默错误样本更可靠。
+            # 特征回流｜主机路径拿齐对象后先检查 K_hs。3121152 ≠ 3317760 时立即抛
+            # RuntimeError，不按缺键重试，也不会继续检查 K_ids 和 K_lhs。
             if buf_size != expected_size:
                 actual_elements = buf_size // element_size if element_size > 0 else 0
                 logger.error(

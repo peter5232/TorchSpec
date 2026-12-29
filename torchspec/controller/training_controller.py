@@ -472,6 +472,9 @@ class AsyncTrainingController:
         if train_results:
             with self._pool_lock:
                 for result in train_results:
+                    # 特征回流｜假设 local_000000 报 P=127、C=9，启用末层存储。按声明的 135 行，
+                    # 两份 BF16 特征加 int64 ID 共 135×((12288+4096)×2+8)=4424760 字节。
+                    # sample_pool 据此记账，即使后端实际只写了 127 行，这里也不会发现。
                     sample_bytes = estimate_tensor_bytes(
                         result.tensor_shapes or {},
                         result.tensor_dtypes or {},
@@ -656,6 +659,9 @@ class AsyncTrainingController:
             for result in results:
                 metadata = getattr(result, "metadata", {}) or {}
                 last_turn_loss_only = metadata.get("has_thinking")
+                # 特征回流｜try_dispatch_batch 从 sample_pool 取出这条记录后，普通 DP 队列
+                # 传给 MooncakeDataset 的是键 K、形状、类型和 "127,8" 等字段。训练端用 K
+                # 找本次生成的特征，同一条 local_000000 再生成时可以对应另一把键。
                 sample = TrainSample(
                     mooncake_key=result.mooncake_key,
                     tensor_shapes=result.tensor_shapes,

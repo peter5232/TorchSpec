@@ -179,6 +179,12 @@ class MooncakeDataset(IterableDataset):
         if pp_manifest is not None:
             result = self._load_vllm_pp_layers(sample, pp_manifest, dtypes)
         else:
+            # 特征回流｜假设完整写入，EagleMooncakeStore.get 按 K_hs、K_ids、K_lhs
+            # 取 [135,12288]、[135]、[135,4096]。wait_for_keys 等三键可见，若设了正的
+            # 等待上限，超时抛 TimeoutError。键齐全仍可能短读，当前 SGLang 补丁只展示
+            # prefill 的 127 行，若按 135 行读取，BF16 的 K_hs 就少 8×12288×2=196608 字节。
+            # 主机路径发现长度不符会抛 RuntimeError，未走到下面的清理和 mask 处理。
+            # GPUDirect 若返回正的短读字节数，只警告并按声明形状建视图，尾部可能是旧值。
             tensors = self.mooncake_store.get(
                 key=sample.mooncake_key,
                 shapes=sample.tensor_shapes,
@@ -422,6 +428,9 @@ class MooncakeDataset(IterableDataset):
             # 再往下到 DataCollatorWithPadding 看 4 个尾部零。此处还没发生预测目标的移位。
             data = self._load_from_mooncake(item)
 
+            # 特征回流｜完整读回且沿用显式 "127,8" 时，loss_mask 为 127 个 0 接 8 个 1。
+            # 若 min_loss_tokens > 8，这里会把整条 mask 清零，仍把样本交给 collator。
+            # 普通单样本按 128 对齐时，DataCollatorWithPadding 将 135 行右补到 256 行。
             neutralized_count = self._resolve_and_neutralize_loss_mask(
                 data, item.mooncake_key, neutralized_count
             )

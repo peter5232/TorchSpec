@@ -322,6 +322,11 @@ class Eagle3Trainer(Trainer):
         # 教师读完 question 才预测 about，因此用 head(h[32]) 会把已给出的 question 再教一遍。
         # [1,128] 和 [1,128,4096] 都只换内容不换形状，单看 shape 无法发现这种错位。
         # 另看槽 123，原 mask 仍开着，但已移入第 124 行的零。后续的 LazyTarget 会保留这行。
+        # 特征回流｜若 local_000000 真的写全 135 行，单样本补到 256 行后，self.model
+        # 收到的辅助特征 [1,256,12288] 保持原位。看第 0 轮槽 131，取 Great 的 f131，
+        # 配左移来的 question（3405）和 h132，教师用 h132 预测 about（911）。
+        # 若 "127,8" 的八个标志保留，槽 134 也开着，但左移取到的是补零的第 135 行，
+        # 最后生成的 2219 没有输入特征。八个标志里只有前七个有真实的下一行。
         input_ids = padding(batch["input_ids"], left=False).cuda()
         target_hidden_states = padding(batch["last_hidden_states"], left=False).cuda()
 

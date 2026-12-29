@@ -7,6 +7,9 @@ from torchspec.inference.engine.sgl_engine_decode import SglDecodeEngineMixin
 
 # 替代原生 SGLang 引擎。按预设 token 长度、completion IDs 与样本键合成生成元数据，并记录 kwargs。
 # 没有真实的采样、tokenizer 算法、视觉模型或 store。
+# 特征回流｜替身直接交付键和计数，跳过真实 LogitsProcessor 及 Mooncake。
+# 这些用例能核对 P+C−1、过滤和下标，不能证明 K_hs 的物理行数等于声明值。
+# 完整核查和 127 行按 135 行读取的例子见 docs/reading-guide/zh/decode-hidden-states.md。
 class FakeSglEngine:
     def __init__(self, completion_tokens: int = 3, output_ids=None, prompt_lengths=None):
         # prompt_lengths 的简化 tokenizer 仅接受位置参数，可让生产调用走 TypeError 后的兼容分词路径。

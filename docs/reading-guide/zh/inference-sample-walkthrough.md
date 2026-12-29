@@ -105,7 +105,7 @@ TorchSpec 的 [SglEngine.init](../../../torchspec/inference/engine/sgl_engine.py
 
 **回包契约**　若后端返回了完整轨迹的存储键、P=127 和 C=9，[适配器](../../../torchspec/inference/engine/sgl_engine_decode.py) 以 P+C−1=135 声明 ID `[135]`、辅助特征 `[135,12288]` 和启用末层存储时的 `[135,4096]`。位置 135 的 2219 已生成，但不需要它的输入特征。新 mask 为 `"127,8"`，只打开 127–134。接回 [Eagle3Trainer._forward](../../../torchspec/training/eagle3_trainer.py) 后，槽 131 以 f131 配 x132=question，监督取 h132。由此可以对照上篇槽 32。训练端仍会左移 h，最后一个开着的槽 134 可能取到补零目标，不能把八个标志都理解成有真实后继特征。
 
-**后端限制**　[当前补丁](../../../patches/sglang/v0.5.14/sglang.patch) 中 `_append_prefill_hidden_states` 按 `len(req.origin_input_ids)` 取行，`_send_hidden_states_to_mooncake` 写原提示 ID。纯 prefill 的 logits 分支还会返回占位 EOS。补丁注释提到 EAGLE worker 在 decode 时关闭训练标志，但补丁没有修改该 worker，也没有展示将每轮有效行拼入同一键的完整过程。仅凭本地适配器无法确认已部署后端能生成并写全 135 行。若实际只写 127 行，辅助张量就少 8×12288×2=196608 字节。排查顺序是核对生成 ID、每轮有效行、键对应对象的实际长度，最后再看 mask。参见[补丁逐段导读](patches-walkthrough.md#sglang)。
+**后端核查**　[从验证行到训练样本](decode-hidden-states.md) 对照了固定提交及实际应用后的补丁。普通 eager 分支带训练标记时，教师和草稿可能拿不到生成所需的 logits。单独看存储，上游把验证行加到请求的 CPU 列表，补丁的 Mooncake 写入只找到 prefill 路径。按 135 行读取 127 行的缓冲已在 CPU 上复现长度错误。本文的两轮表格用于解释算法，不能据此判定现有补丁已支持完整回流。
 
 **权重如何回来**　[训练入口](../../../torchspec/train_entry.py) 在没有指定草稿路径时先导出初始参数。[控制循环](../../../torchspec/controller/loop.py) 每 15 个优化步尝试再导出并通知引擎更新。训练学到的投影、注意力和输出头随权重导出，具体请求的 KV 不随之导出。当前 YAML 指定辅助层 `[2,4,6]`，上篇 HF 默认取 `[1,17,32]`。两者虽同为 12288 维，复用权重前仍要核对实际捕获层和归一化位置。
 

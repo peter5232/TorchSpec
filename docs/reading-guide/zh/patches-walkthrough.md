@@ -109,6 +109,8 @@
 
 [`sglang.patch`](../../../patches/sglang/v0.5.14/sglang.patch) 的基准头为 `49e384ce9d`，本地版本文件固定到同一提交。适配器纯 prefill 调用已安装的 `Engine.generate`，给每条请求传 `spec_training_data_id`，token-ID 模式还传已有的 `packed_loss_mask` 字符串。它启用全隐状态和 aux 捕获、Mooncake、关闭 radix cache，并将 `chunked_prefill_size` 设为 `-1`，以便完整序列布局可供读取。使用 `formatted_prompts` 时，下游根据后端实际 token 数处理样本。 [基准提交](../../../docker/sglang/v0.5.14/SGLANG_COMMIT)、[SglEngine](../../../torchspec/inference/engine/sgl_engine.py)
 
+**继续追踪 decode**　[生成特征如何回流](decode-hidden-states.md) 逐段核对训练标志、占位 EOS、验证行筛选和 Mooncake 读写。示例还原了按 135 行读取 127 行对象时的字节错误。
+
 ### 请求字段和捕获 hunk
 
 以下上游路径都相对于 `python/sglang/srt/`。括号是原文件 hunk 起点范围，便于按应用目标定位。

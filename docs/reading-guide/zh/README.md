@@ -8,6 +8,8 @@
 
 接着读 [同一条对话的推理过程](inference-sample-walkthrough.md)，用两轮验证分清教师读过的词、已经交付的词和仍待验证的草稿。
 
+第三篇 [从验证行到训练样本](decode-hidden-states.md) 对照打过补丁的 SGLang，跟踪 hidden states 的去向，解释为什么有键仍可能读不到完整特征。
+
 ## 1. 先把仓库放进你熟悉的训练框架
 
 你熟悉的监督训练可以写成：

@@ -606,6 +606,9 @@ class AsyncInferenceManager:
     # _forward_results 对每个非异常回包调用；新 metadata 字典避免直接改写原 entry，返回 None 表示过滤而非重试。
     def _parse_engine_output(self, entry: InferenceInput, output: dict) -> InferenceOutput | None:
         """Convert engine output dict to InferenceOutput."""
+        # 特征回流｜local_000000 若没有返回存储键，generate_with_decode 在原下标留下 None。
+        # 这里返回后，_forward_results 不会把它交给 push_inference_results，训练队列也收不到
+        # 这条占位。训练队列里的 None 另有含义，会让 MooncakeDataset 结束迭代。
         if not isinstance(output, dict) or "mooncake_key" not in output:
             logger.debug(
                 f"Skipping invalid engine output for data_id={entry.data_id}: {type(output)}"

@@ -314,6 +314,10 @@ class SglDecodeEngineMixin:
                 f"shapes: {[len(ids) for ids in input_ids_list_of_lists]}"
             )
             engine_kwargs = {
+                # 特征回流｜在补丁的 ScheduleBatch.init_new 中，训练 ID 会把 rid 登记到
+                # spec_training_info。ForwardBatch.init_new 据此置 has_spec_training=True。
+                # 这个标志对整批生效。return_hidden_states=True 还会让上游尝试收集普通返回列表，
+                # 两者职责不同。仅删 ID 会同时失去按请求写 Mooncake 和回传键的依据。
                 "input_ids": input_ids_list_of_lists,
                 "spec_training_data_id": active_data_ids,
                 "packed_loss_mask": active_packed_loss_mask_list,
@@ -355,6 +359,13 @@ class SglDecodeEngineMixin:
         # 单链的通过部分已经连续，越过 134 的试写不进入有效前缀，预留槽可再用，无须清零整块显存。
         # ⑤ _draft_extend_for_decode 用教师特征与右边三个输出重新配对，固定六槽计算后选行 3−1=2。
         # 这一行用 algorithms 的教师特征配新词 2219，给出下一轮首猜。它替换了从 what 继续的错误路径。
+        # 特征回流｜上面的两轮是算法推演。固定基线加 v0.5.14 补丁时，先查更早的分支。
+        # 普通 eager EXTEND 中，LogitsProcessor.forward 判断 has_spec_training 且 is_extend()，
+        # 返回 skip_sampling_next_token_ids 和空 logits。EAGLEWorkerV2 设 FULL 只改变捕获范围，
+        # 未见它按补丁注释所说清除训练标志。ModelRunner.sample 先预处理分数再判断占位 ID，
+        # min_new_tokens=2 的惩罚若对 None 执行 add_ 会提前报错。即使没有惩罚，草稿复用
+        # 该批次做 prefill 时仍需要非空 logits 才能 softmax。TARGET_VERIFY 也满足 is_extend()。
+        # 所以不能假定本调用一定返回一个 EOS，或必然已经发布 127 行。详见 decode-hidden-states.md。
         results = self._engine.generate(**engine_kwargs)
         if len(results) != len(active_indices):
             raise RuntimeError(
@@ -390,6 +401,12 @@ class SglDecodeEngineMixin:
                 logger.debug(metrics_msg)
 
             # decode 每条输入只返回一个槽，当前取第一把键，不展开多个键；与普通 prefill 分支不同。
+            # 特征回流｜分开跟两条路径。补丁在 process_batch_result_prefill 里按原提示切片，
+            # 用 data_id 加 UUID 前 8 位创建 K，写 K_hs、K_ids 和可选 K_lhs。输出前 flush 只等已提交的写。
+            # 若能正常验证，process_batch_result_decode 按 start=i×6、n=len(next_token_id) 切行。
+            # 第二轮 n=3，批内 i=1 时拿 [6:9]，对应根和两个通过的候选。上游把它们追加到
+            # req.hidden_states 的 CPU 列表，未见再调用上述写端。Mooncake 活跃时普通列表还会被省略。
+            # 这里仅读第一把键。即便某后端分别返回 127、5、3 行的三把键，也不会在此拼成 135 行。
             key = store_keys[0]
             prompt_tokens = meta_info.get("prompt_tokens", 0)
             completion_tokens = meta_info.get("completion_tokens", 0)
