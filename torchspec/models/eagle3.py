@@ -511,6 +511,10 @@ class Eagle3Model(nn.Module):
             if not is_last:
                 # 例如当前 token 行 [a,b,c,d]，左移成 [b,c,d,0]，同一隐藏态槽下一轮改为更远一步预测。
                 # target 切片也前移 idx，mask 同步移动。本轮新增的右端槽会关掉，原有的监督随之左移。
+                # 推理样本｜回看上篇槽 32。d=2 给 algorithms 后，训练比较整行分布，
+                # 即使草稿首选 what(1128)，d=3 也从文本拿 2219。推理提出五个候选时还没有
+                # 教师的纠正，第四个候选 you 是接在 what 后算的。一旦第三个被拒，you 即失去依据。
+                # 训练保留的 128×多轮缓存用来并行模拟许多起点，服务端只延长当前请求已确认的前缀。
                 input_ids = padding(input_ids, left=False)
                 # 第 d 轮槽 t 读初始 mask[t+d]，越过初始 mask 右端才保证为零。
                 # 训练器在进模型前已左移 token 和教师末层状态，却未同步左移 loss_mask。

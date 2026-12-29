@@ -86,6 +86,9 @@ def _maybe_sync_draft_weights(args, completed_steps, train_group, inference_engi
     tmp_dir = tempfile.mkdtemp(prefix="draft_weight_sync_")
     try:
         logger.info(f"Step {completed_steps}: saving draft model to {tmp_dir}")
+        # 推理样本｜Qwen3 decode 配置每 15 个优化步尝试刷新草稿。第 15 步更新的是模型参数，
+        # 一次 verify 从 132 行推进到 135 行更新的是该请求的 KV。即使两次验证之间没有权重同步，
+        # 同一份草稿权重也会因上下文和教师反馈不同而给出不同候选。
         train_group.save_draft_model_for_serving(tmp_dir)
 
         logger.info(f"Step {completed_steps}: updating {len(inference_engines)} engine(s)")

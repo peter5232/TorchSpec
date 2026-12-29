@@ -456,6 +456,9 @@ def compiled_forward_kl_loss_from_hs(
 
     logits = _project(norm_hs, lm_head_weight, lm_head_up)
 
+    # 推理样本｜设教师对 about 给 .8 且草稿也把它排第一，下面的 correct 为 1。
+    # SGLang 固定基线的 CUDA target-only 单链在默认阈值下若抽到 .9，仍会拒绝 about。
+    # 反过来，排第二的候选只要有概率也可能通过。训练的 argmax 一致率不等于请求接受率。
     # 贯穿样本｜把槽 32 的全词表缩成两词演算，假设教师 p=[0.75,0.25]、草稿 q=[0.5,0.5]。
     # 这一行贡献 -sum(p*log q)=ln 2，两个 argmax 都为 0，故 correct=1，与文本真值无关。
     # 对草稿 logits 的梯度 q-p=[-0.25,0.25]，计入本轮均值和深度权重时乘 0.8**idx/96。

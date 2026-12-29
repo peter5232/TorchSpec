@@ -288,6 +288,9 @@ def _tokenize_single(args):
 
     # 贯穿样本：原回答以 Great question 开头，无思考内容，auto 得到 False。这里用 qwen
     # 模板处理整段对话；[messages] 外层长度为 1，内层有 user、assistant 两条消息。
+    # 推理样本：train_with_decode/sglang_qwen3_8b.yaml 也读 local_000000 的两条消息。
+    # train_with_decode=True 只要求模板追加生成头，未删掉已有回答。教师会在读完原问答后
+    # 再续写一轮，因此这条数据不能用来检验模型只看问题时能否答出 Great question。
     processed = _worker_state["preprocess"](
         _worker_state["tokenizer"],
         [messages],

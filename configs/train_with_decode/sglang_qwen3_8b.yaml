@@ -64,6 +64,9 @@ decode:
   temperature: 1.0
   speculative_algorithm: EAGLE3
   speculative_draft_model_path: null  # Auto-created from target model
+  # 推理样本｜见 docs/reading-guide/zh/inference-sample-walkthrough.md。
+  # 固定单链时，5 个新猜测加上已选定的根共 6 个验证输入。猜中前两个就能一次交付
+  # 两个候选和一个教师新词。eagle_topk 控制树宽，采样 top_k 另设，温度 1 仍可随机。
   speculative_num_steps: 5
   speculative_eagle_topk: 1
   speculative_num_draft_tokens: 6

@@ -213,6 +213,9 @@ def _maybe_create_scratch_draft(args, train_group):
         scratch_dir = os.path.join(getattr(args, "output_dir", "./outputs"), "scratch_draft_model")
         os.makedirs(scratch_dir, exist_ok=True)
         logger.info(f"Auto-creating scratch draft checkpoint at {scratch_dir}")
+        # 推理样本｜若沿用 SGLang Qwen3 配置，这里交付的是草稿参数及配置。比如 fc 的
+        # [4096,12288] 权重可以跨请求复用；local_000000 的 127 行上下文要等请求到达才算。
+        # 上篇 HF 示例用的辅助层与这里的 [2,4,6] 不同，不能只核对 fc 的输入宽度就认定特征一致。
         train_group.save_draft_model_for_serving(scratch_dir)
         args.decode_speculative_draft_model_path = scratch_dir
         logger.info(f"Set decode_speculative_draft_model_path = {scratch_dir}")

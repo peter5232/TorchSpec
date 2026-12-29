@@ -2906,6 +2906,11 @@ class LlamaForCausalLMEagle3(Eagle3DraftModel):
     # final norm 后执行 dense 或 low-rank head，输出与 fused loss 使用的 norm/head 参数一致。
     # 非 fused 的分布计算接口；Eagle3Model 的 fused loss 直接读取 norm/head 参数，因此二者应从相同 pre-norm hidden 开始。
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        # 推理样本｜用这个接口理解等价的词表打分。SGLang 在它自己的模型里执行前向。
+        # 取 Great 的教师特征投影和 question 的词向量过一层，若只保留末行，形状可写为
+        # [1,4096] → [1,151936]。假设最高分是 about(911)，单分支只带 911 往下走。
+        # 要给 algorithms 打分，还得让该行隐藏态和 911 的 embedding 再过一次共享层。
+        # 取最大值的是草稿提议阶段，教师验证可另用随机采样。
         norm_hidden_states = self.norm(hidden_states)
         return self.lm_head(norm_hidden_states)
 

@@ -519,6 +519,8 @@ class AsyncInferenceManager:
             # 两种传输通道用途不同，因此“控制面只传元数据”不应被误读成任何地方都不使用 Ray 传 tensor。
             # 贯穿样本：一次最多发 4 条。若 local_000000 在列表第 i 项，entries[i].input_ids 是 [1,124]，
             # packed_loss_mask_list[i] 是 "28,96"。列表允许各项长度不同，HFRunner 会逐条前向。
+            # 推理样本：SGLang decode 一批最多 12 条。按 data_ids[i]=local_000000 找到
+            # [1,127] 和 "28,96,3"。这里已传 ID，formatted_prompts 置空，由引擎直接按 ID 生成。
             input_ids_ref = ray.put([e.input_ids for e in entries])
             formatted_prompts = None
 
@@ -557,6 +559,9 @@ class AsyncInferenceManager:
                 )
                 # 贯穿样本：train_with_decode=False，走 HFEngine.generate。回答 token 已在输入中，
                 # 教师一次读完整条对话，把隐状态存入 Mooncake 并返回取数用的 key，无需逐词续写答案。
+                # 推理样本：await SglEngine.generate_with_decode 时事件循环可继续补充 prompt。
+                # 不同批次可能先发后回，批内则靠 outputs[i] 配回原请求。即使邻项被过滤，
+                # 也要保留它的 None 占位，否则 local_000000 可能拿到别人的存储键。
                 outputs = await generate_method.remote(
                     data_id=kwargs["data_ids"],
                     input_ids_ref=kwargs["input_ids_ref"],
@@ -607,6 +612,9 @@ class AsyncInferenceManager:
             )
             return None
 
+        # 推理样本：假设生成预算调到 9 且用满，回包报告 prompt_tokens=127、completion_tokens=9。
+        # 统计按 9 个生成 token 计数。若还返回 spec_accept_rate，flush 按有该字段的有效回包取平均，
+        # 不能从 9 个 token 反推接受率。被引擎过滤成 None 的请求在上面已返回，不计作接受率 0。
         self._metrics.record(output)
 
         metadata = dict(entry.metadata or {})
@@ -621,6 +629,8 @@ class AsyncInferenceManager:
             tensor_dtypes=output.get("tensor_dtypes", {}),
             # dict.get 的默认值仅在缺键时生效。缺键会沿用原 mask，显式返回 None 则清空原值。
             # 例如生成后序列变长，若仍沿用旧段长，解包时新增尾部只会补零，不会自动成为训练标签。
+            # 推理样本：上例末词已生成但没有对应的输入行，引擎声明 127+9−1=135 行。
+            # 回包 "127,8" 覆盖 "28,96,3"，只监督 [127,135)。原回答的 Great 仍是上下文。
             packed_loss_mask=output.get("packed_loss_mask", entry.packed_loss_mask),
             metadata=metadata,
         )

@@ -216,6 +216,9 @@ class GeneralParser(Parser):
         # format调用此可覆写钩子，ThinkingParser替换它以保留最后回答；
         # kwargs.setdefault保留调用方显式add_generation_prompt，不强行覆盖为False。
         kwargs.setdefault("add_generation_prompt", False)
+        # 推理样本：qwen 补入系统提示后，Qwen3-8B 模板保留原问答 [0,124)，包括
+        # Great（位置 32，ID 21396）和末尾 [151645,198]。再追加 <|im_start|>assistant\n
+        # 即 [151644,77091,198]，占 [124,127)。读到位置 126 后才预测新一轮的第一个词。
         conversation = self.tokenizer.apply_chat_template(messages, tokenize=False, **kwargs)
         return conversation
 

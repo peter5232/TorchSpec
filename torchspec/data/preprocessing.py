@@ -193,6 +193,9 @@ def preprocess_conversations(
         # produce zero gradients and waste training compute.
         # 即使 min_loss_tokens=0，仍至少要有 1 个监督 token。统计发生在截断之后，
         # 所以原始回答很长也可能因 prompt 占满 max_length 被过滤；不是按未截断字符数判断。
+        # 推理样本：原文无思考内容，auto 保留所有轮次。原回答匹配 [28,124)，新增助手头后
+        # 只匹配空区间 [127,127)，所以 96 ≥ max(1,0)，打包为 "28,96,3"。这一步发生在生成前。
+        # 若删去原回答只留问题，生成头后依然为空，28 个位置全为 0，样本在这里就会被丢弃。
         if loss_mask.sum() < max(1, min_loss_tokens):
             continue
 

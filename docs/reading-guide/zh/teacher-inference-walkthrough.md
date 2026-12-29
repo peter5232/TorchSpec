@@ -52,6 +52,8 @@ prefill 是让一个已知序列经过教师，捕获其各位置表示。decode
 
 `max_tokens=1` 是适配层传入的生成上限，不能读成实际必定生成一个 token。仓库内两份 vLLM 夜版 PP 补丁及 V2 路径使用 `prefill_only`，跳过 logits/采样，以空 sampled token 列表结束提取请求；详见[补丁导读](patches-walkthrough.md)。TRT 的 SaveHiddenStates 模式同样接收上限 1，但不能据此套用 vLLM 的补丁机制。两条适配器均按 prompt 长度返回训练特征，不属于 TorchSpec 的 completion 训练路径。
 
+完整的两轮推演见 [从 prefill 到 KV 更新](inference-sample-walkthrough.md)，其中区分了 SGLang 的候选验证、训练特征写入和回包声明。
+
 ### SGLang decode 的手算例子
 
 令 prompt 为 `[a,b,c,d]`，completion 为 `[e,f,g]`。适配器用后端计数声明 `S=4+3-1=6`，packed mask 段长 `[4,2]` 展开为 `000011`。这是存储数据的长度/监督约定，actor 没有下载七行张量再执行切片；实际捕获由后端完成，训练中的进一步目标对齐仍在训练模型里。

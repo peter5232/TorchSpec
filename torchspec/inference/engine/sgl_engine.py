@@ -631,6 +631,10 @@ class SglEngine(SglDecodeEngineMixin, InferenceEngine, RayActor):
         # Sglang concatenates hidden states from all specified layers along the last dimension
         # S=5、K=3、H=16、BF16：aux 有5*48*2=480字节，last另占5*16*2=160字节。
         # 这只计算字段payload，不含协议开销；错误地多加batch或层轴会改变消费者分配/解释的形状。
+        # 推理样本｜P=127、C=9，调用方报 S=135，需要 135×12288 个辅助特征元素。
+        # 核对写端时先看 patches/sglang/v0.5.14/sglang.patch 的 _append_prefill_hidden_states，
+        # 那里按 origin_input_ids 取 127 行。若只写了这部分就少 8×12288×2=196608 字节（BF16）。
+        # 下方只构造读端期望，无法补出生成段。不能凭返回了键就断言当前后端支持完整 decode 落盘。
         concat_hidden_size = num_aux_layers * hidden_size
 
         # IMPORTANT: Sglang stores tensors WITHOUT batch dimension in mooncake

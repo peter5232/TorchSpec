@@ -71,6 +71,11 @@ class SglDecodeEngineMixin:
             if (val := getattr(self.args, attr, None)) is not None:
                 engine_kwargs[kwarg] = val
 
+        # 推理样本：按 configs/train_with_decode/sglang_qwen3_8b.yaml 建引擎。
+        # SglEngine.init 已设置 Qwen/Qwen3-8B、TP=1、辅助层 [2,4,6] 和 context_length=2048。
+        # decode.speculative_algorithm 展平为 args.decode_speculative_algorithm，再以
+        # speculative_algorithm="EAGLE3" 传给 SGLang。YAML 中草稿路径为 null，正常启动时
+        # train_entry._maybe_create_scratch_draft 已导出初始权重并回填路径。
         spec_algorithm = getattr(self.args, "decode_speculative_algorithm", None)
         if not spec_algorithm:
             return
@@ -86,6 +91,9 @@ class SglDecodeEngineMixin:
         engine_kwargs["speculative_draft_model_path"] = spec_draft_path
         engine_kwargs["speculative_draft_model_quantization"] = "unquant"
 
+        # 推理样本：speculative_num_steps=5、speculative_eagle_topk=1、
+        # speculative_num_draft_tokens=6。按单链理解，每步保留一个分支，验证时可放根和
+        # 五个候选。training.ttt_length 恰好也是 5，只决定训练展开轮数，不经此表传给引擎。
         for attr, kwarg in self._DECODE_SPEC_KWARGS:
             if (val := getattr(self.args, attr, None)) is not None:
                 engine_kwargs[kwarg] = val
@@ -228,6 +236,10 @@ class SglDecodeEngineMixin:
         top_k = getattr(self.args, "decode_top_k", -1)
         if top_k > 0:
             sampling_params["top_k"] = top_k
+        # 推理样本：按原配置请求传 {"max_new_tokens": 512, "min_new_tokens": 2}。
+        # 下限来自 DecodeConfig。temperature=1.0 不触发上面的赋值，草稿分支宽度 1 也不会
+        # 把采样参数 top_k 设成 1。若估长为 2046 则刚好通过下方预筛，2047 则跳过。
+        # 通过仅说明还能容纳最短续写，这里没有给每条请求预留 512 个位置。
         logger.debug(f"SglEngine rank {self.rank}: decode sampling_params={sampling_params}")
 
         # 过滤不能改变批次对齐：例如输入 [甲, 乙, 丙] 只执行甲和丙，
@@ -287,6 +299,11 @@ class SglDecodeEngineMixin:
                     raise ValueError(f"Unexpected input_ids shape: {ids.shape}")
                 input_ids_list_of_lists.append(ids.tolist())
 
+            # 推理样本：默认提前分词，local_000000 所在项从 [1,P] 变成 P 个整数。
+            # 这里把传入的整串 ID 当提示，不会按原回答的 mask 删去 assistant 消息。
+            # 按 real-sample-walkthrough.md 的 Qwen3 模板，原问答 124 个 token，再加
+            # 3 个助手角色头 token 得到 P=127。原文位置 32 的 Great 属于提示。
+            # 随请求发送的旧 mask 到回包时会重新计算。
             active_packed_loss_mask_list = (
                 [packed_loss_mask_list[i] for i in active_indices]
                 if packed_loss_mask_list is not None
@@ -313,6 +330,31 @@ class SglDecodeEngineMixin:
         # 在各注意力层的 key/value。下一步只输入 e，用它的 query 看包括自己在内的五个位置，
         # 再由 e 行预测 f。这里调用一次 generate，把持续推进请求和保留缓存的工作交给引擎。
         # 开启投机解码时可在一次验证中接受多个 token，不能用 generate 次数或前向次数推算输出长度。
+        # 推理样本：以下是借 local_000000 的词做的一轮手算，候选和接受结果均为假设。
+        # 为便于核算，假设仅将 decode.max_new_tokens 从 512 改为 9。假定新生成的前四个
+        # token 是空思考段 [151667,271,151668,271]，第五个 Great(21396) 在位置 131。
+        # 教师也已选定下一词 question(3405)，用它作根。
+        # 草稿沿单链依次提议 about(911) → algorithms(25185) → what(1128) → you(498) → need(1184)。
+        # 教师读到 question 时检验 about，读到 about 时检验 algorithms，读到 algorithms 时
+        # 拒绝 what，改给 2219（!\n\n）。you 和 need 依赖已被拒的前缀，不能跳过 what 单独收下。
+        # 根已经确定，只计一次。本轮在根后新增 911、25185、2219，其中两枚来自草稿。
+        # 若还要生成，后续应接在 2219 后。候选的构造与验证都在 SGLang 内部完成，
+        # 此调用覆盖整批请求的完整生成过程，下面的回包处理没有逐轮候选或拒绝位置。
+        # 推理样本｜跨过这次调用到固定基线 49e384ce9d 的 speculative/eagle_worker_v2.py。
+        # 下面是正常生成路径的逻辑形状，忽略图填充。详见 docs/reading-guide/zh/inference-sample-walkthrough.md。
+        # ① forward_batch_generation 先跑教师 prefill，127 行只从尾行采第一个新词。草稿的
+        # _draft_extend_for_prefill 将 ID 左移并在末尾填该词，和未移位的教师特征逐行配对。
+        # ② 以下追第二次验证。假定前一次已把教师 KV 推到 132 行，刚选出 question，尚未算它的教师 KV。
+        # EagleDraftWorker.draft_forward 复用上次 extend 给出的 about，再跑 4 次单步前向。
+        # 把根放回第 0 列得 [1,6]，六个输入的逻辑位置是 132..137，教师给出 [6,151936] 分数。
+        # ③ verify → eagle_sample 在 CUDA 默认非贪心单链、两个阈值均为 1 时按教师概率检验。
+        # 假设前三个候选的教师概率依次为 .8、.6、.1，随机数为 .2、.4、.7，故前两项通过。
+        # 第三项被拒后，从该行去掉 what 的剩余概率中另抽一个词。若 2219 原有 .72，条件概率是 .72/.9=.8。
+        # ④ accept_lens=[3]。教师保留输入 [3405,911,25185]，本轮输出却是 [911,25185,2219]。
+        # 前者成为 KV 的 132..134 行，后者交给调用者。2219 的教师 KV 要等它作为下一轮根才有。
+        # 单链的通过部分已经连续，越过 134 的试写不进入有效前缀，预留槽可再用，无须清零整块显存。
+        # ⑤ _draft_extend_for_decode 用教师特征与右边三个输出重新配对，固定六槽计算后选行 3−1=2。
+        # 这一行用 algorithms 的教师特征配新词 2219，给出下一轮首猜。它替换了从 what 继续的错误路径。
         results = self._engine.generate(**engine_kwargs)
         if len(results) != len(active_indices):
             raise RuntimeError(
@@ -378,6 +420,14 @@ class SglDecodeEngineMixin:
             # 接上例，f 行已经能预测 g，生成到 g 就停止时无需再把 g 当输入跑一次。
             # 所以读者应核对后端写入的是否为 [a,b,c,d,e,f] 对应的特征。仅有 prefill 补丁中
             # 按 origin_input_ids 切出的四行并不够，这里的长度计算也无法替后端补出 e、f 两行。
+            # 推理样本：假设生成到 2219 刚好用完预算。若 meta_info 报 prompt_tokens=127、
+            # completion_tokens=9，则声明 127+9−1=135 行，压缩串为 "127,8"。跳过提示后，
+            # 行 127–130 对应空思考段，131–134 依次是 Great、question、about、algorithms。
+            # 行 134 可预测 2219，无需再为它声明行 135。若继续生成，2219 也会成为输入，
+            # 只在整段末尾减一，每轮验证结束都减一次会少算。
+            # 三个辅助层各宽 4096，_get_tensor_shapes 声明 hidden_states [135,12288]、
+            # input_ids [135]，启用最后层存储时还有 last_hidden_states [135,4096]。
+            # 三者均不带批次维，读取时要用 store_keys[0]。
             seq_len = prompt_tokens + completion_tokens - 1
             logger.debug(
                 f"SglEngine rank {self.rank}: decode mode - "
@@ -426,6 +476,9 @@ class SglDecodeEngineMixin:
         # 这里数的是可交给训练的请求数。例如三条请求中两条拿到了可用键，就记 2。
         # 它与 spec_accept_rate 的单位不同。即使某个请求的草稿词全部被教师拒绝，
         # 教师自己生成的序列也可能足够长，仍可产生一条有效训练样本。
+        # 推理样本：上例若拿到键且通过过滤，accepted_count 只加 1。五个候选中接受两个
+        # 只描述假设的这一轮，不能据此填写整条请求的 spec_accept_rate 或 spec_accept_length。
+        # 上面仅透传后端实际提供的字段，日志中的百分比还要求回包带 e2e_latency。
         accepted_count = sum(output is not None for output in outputs)
         logger.debug(
             f"SglEngine rank {self.rank}: decode generated {accepted_count} mooncake keys "
